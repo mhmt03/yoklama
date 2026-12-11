@@ -817,15 +817,29 @@ export function BankDetailScreen({ bankId, onBack, onCartUpdated }: Props) {
         </TouchableOpacity>
       </View>
 
-      <QuestionEditorModal
-        visible={editorVisible}
-        initialSoru={editingSoru}
-        prefilledImage={prefilledImage}
-        prefilledMeta={prefilledMeta}
-        dersler={bank.dersler}
-        konular={bank.konular}
-        kazanimlar={bank.kazanimlar}
-        onClose={() => setEditorVisible(false)}
+      {(() => {
+        const navList = filteredSorular.length > 0 ? filteredSorular : bank.sorular;
+        const editIdx = editingSoru ? navList.findIndex((s) => s.id === editingSoru.id) : -1;
+        return (
+          <QuestionEditorModal
+            visible={editorVisible}
+            initialSoru={editingSoru}
+            prefilledImage={prefilledImage}
+            prefilledMeta={prefilledMeta}
+            dersler={bank.dersler}
+            konular={bank.konular}
+            kazanimlar={bank.kazanimlar}
+            totalBankQuestions={bank.sorular.length}
+            editPositionText={editIdx >= 0 ? `${editIdx + 1}/${navList.length}` : undefined}
+            canPrev={editIdx > 0}
+            canNext={editIdx >= 0 && editIdx < navList.length - 1}
+            onPrev={() => {
+              if (editIdx > 0) setEditingSoru(navList[editIdx - 1]);
+            }}
+            onNext={() => {
+              if (editIdx >= 0 && editIdx < navList.length - 1) setEditingSoru(navList[editIdx + 1]);
+            }}
+            onClose={() => setEditorVisible(false)}
         onSave={handleSaveQuestion}
         onAddDers={async (adi) => {
           const nextId = bank.dersler.reduce((m, d) => Math.max(m, d.id), 0) + 1;
@@ -852,6 +866,8 @@ export function BankDetailScreen({ bankId, onBack, onCartUpdated }: Props) {
           return yeni;
         }}
       />
+        );
+      })()}
       <PdfQuestionModal
         visible={pdfModalVisible}
         dersler={bank.dersler}

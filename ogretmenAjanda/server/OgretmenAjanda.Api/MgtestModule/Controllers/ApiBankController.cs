@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using mgtest.Data;
 using mgtest.Models;
@@ -13,17 +13,20 @@ namespace mgtest.Controllers
         private readonly ServerDbContext _serverDbContext;
         private readonly ISqliteFileService _sqliteService;
         private readonly IEncryptionService _encryptionService;
+        private readonly IExportService _exportService;
         private readonly IConfiguration _configuration;
 
         public ApiBankController(
             ServerDbContext serverDbContext,
             ISqliteFileService sqliteService,
             IEncryptionService encryptionService,
+            IExportService exportService,
             IConfiguration configuration)
         {
             _serverDbContext = serverDbContext;
             _sqliteService = sqliteService;
             _encryptionService = encryptionService;
+            _exportService = exportService;
             _configuration = configuration;
         }
 
@@ -92,32 +95,62 @@ namespace mgtest.Controllers
                     });
                     await db.SaveChangesAsync();
 
+                    var dersIds = new HashSet<int>();
                     if (req.Dersler != null && req.Dersler.Any())
                     {
                         foreach (var d in req.Dersler)
                         {
-                            db.Dersler.Add(new Ders { Id = d.Id, DersAdi = d.DersAdi, EklemeTarihi = DateTime.Now });
+                            if (d.Id <= 0 || dersIds.Contains(d.Id)) continue;
+                            dersIds.Add(d.Id);
+                            db.Dersler.Add(new Ders { Id = d.Id, DersAdi = string.IsNullOrWhiteSpace(d.DersAdi) ? "Genel" : d.DersAdi, EklemeTarihi = DateTime.Now });
                         }
-                        await db.SaveChangesAsync();
                     }
+                    if (dersIds.Count == 0)
+                    {
+                        dersIds.Add(1);
+                        db.Dersler.Add(new Ders { Id = 1, DersAdi = "Genel", EklemeTarihi = DateTime.Now });
+                    }
+                    await db.SaveChangesAsync();
+                    int fallbackDersId = dersIds.First();
 
+                    var konuMap = new Dictionary<int, int>();
                     if (req.Konular != null && req.Konular.Any())
                     {
                         foreach (var k in req.Konular)
                         {
-                            db.Konular.Add(new Konu { Id = k.Id, DersId = k.DersId, KonuAdi = k.KonuAdi, EklemeTarihi = DateTime.Now });
+                            if (k.Id <= 0 || konuMap.ContainsKey(k.Id)) continue;
+                            int validDersId = dersIds.Contains(k.DersId) ? k.DersId : fallbackDersId;
+                            konuMap[k.Id] = validDersId;
+                            db.Konular.Add(new Konu { Id = k.Id, DersId = validDersId, KonuAdi = string.IsNullOrWhiteSpace(k.KonuAdi) ? "Genel Konu" : k.KonuAdi, EklemeTarihi = DateTime.Now });
                         }
-                        await db.SaveChangesAsync();
                     }
+                    if (konuMap.Count == 0)
+                    {
+                        konuMap[1] = fallbackDersId;
+                        db.Konular.Add(new Konu { Id = 1, DersId = fallbackDersId, KonuAdi = "Genel Konu", EklemeTarihi = DateTime.Now });
+                    }
+                    await db.SaveChangesAsync();
+                    int fallbackKonuId = konuMap.Keys.First();
 
+                    var kazanimIds = new HashSet<int>();
                     if (req.Kazanimlar != null && req.Kazanimlar.Any())
                     {
                         foreach (var kz in req.Kazanimlar)
                         {
-                            db.Kazanimlar.Add(new Kazanim { Id = kz.Id, DersId = 1, KonuId = kz.KonuId, KazanimAdi = kz.KazanimAdi, EklemeTarihi = DateTime.Now });
+                            if (kz.Id <= 0 || kazanimIds.Contains(kz.Id)) continue;
+                            int validKonuId = konuMap.ContainsKey(kz.KonuId) ? kz.KonuId : fallbackKonuId;
+                            int validDersId = konuMap[validKonuId];
+                            kazanimIds.Add(kz.Id);
+                            db.Kazanimlar.Add(new Kazanim { Id = kz.Id, DersId = validDersId, KonuId = validKonuId, KazanimAdi = string.IsNullOrWhiteSpace(kz.KazanimAdi) ? "Genel Kazanım" : kz.KazanimAdi, EklemeTarihi = DateTime.Now });
                         }
-                        await db.SaveChangesAsync();
                     }
+                    if (kazanimIds.Count == 0)
+                    {
+                        kazanimIds.Add(1);
+                        db.Kazanimlar.Add(new Kazanim { Id = 1, DersId = konuMap[fallbackKonuId], KonuId = fallbackKonuId, KazanimAdi = "Genel Kazanım", EklemeTarihi = DateTime.Now });
+                    }
+                    await db.SaveChangesAsync();
+                    int fallbackKazanimId = kazanimIds.First();
 
                     if (req.Sorular != null)
                     {
@@ -126,6 +159,10 @@ namespace mgtest.Controllers
                         {
                             if (!Enum.TryParse<ZorlukSeviye>(s.ZorlukSeviye, true, out var zorluk))
                                 zorluk = ZorlukSeviye.orta;
+
+                            int dId = dersIds.Contains(s.DersId) ? s.DersId : fallbackDersId;
+                            int kId = konuMap.ContainsKey(s.KonuId) ? s.KonuId : fallbackKonuId;
+                            int kzId = kazanimIds.Contains(s.KazanimId) ? s.KazanimId : fallbackKazanimId;
 
                             db.Sorular.Add(new Soru
                             {
@@ -140,9 +177,9 @@ namespace mgtest.Controllers
                                 DSikkiMetni = s.Siklar?.D ?? "",
                                 ESikkiMetni = s.Siklar?.E ?? "",
                                 ZorlukSeviye = zorluk,
-                                DersId = s.DersId > 0 ? s.DersId : 1,
-                                KonuId = s.KonuId > 0 ? s.KonuId : 1,
-                                KazanimId = s.KazanimId > 0 ? s.KazanimId : 1,
+                                DersId = dId,
+                                KonuId = kId,
+                                KazanimId = kzId,
                                 Kaynak = s.Kaynak ?? "",
                                 Etiket = s.Etiket ?? "",
                                 Aciklama = s.Aciklama ?? "",
@@ -360,6 +397,37 @@ namespace mgtest.Controllers
                 }
                 catch { }
             }
+        }
+
+        [HttpPost("export-cart")]
+        [HttpPost("/mgtest/ExportCart")]
+        public async Task<IActionResult> ExportCartWord([FromBody] ExportCartRequest req)
+        {
+            if (req?.Sorular == null || req.Sorular.Count == 0)
+            {
+                return BadRequest(new { message = "Dışa aktarılacak soru bulunamadı." });
+            }
+
+            var options = new ExportOptions
+            {
+                HeaderMetni = req.Baslik ?? "SINAV",
+                FooterMetni = req.AltBilgi ?? string.Empty,
+                SutunSayisi = Math.Clamp(req.SutunSayisi, 1, 3),
+                AnahtarEkle = req.AnahtarEkle,
+                DetayliCevapAnahtari = req.DetayliCevapAnahtari,
+                GosterOgrenciBilgi = req.GosterOgrenciBilgi,
+                GosterSayfaNo = req.GosterSayfaNo,
+                GosterUstAltBilgi = req.GosterUstAltBilgi,
+                Hizalama = string.IsNullOrWhiteSpace(req.Hizalama) ? "left" : req.Hizalama,
+                ResimBoyutu = string.IsNullOrWhiteSpace(req.ResimBoyutu) ? "optimize" : req.ResimBoyutu,
+                SoruBoslukSatir = req.SoruBoslukSatir,
+                AnahtarKonum = string.IsNullOrWhiteSpace(req.AnahtarKonum) ? "yeniSayfa" : req.AnahtarKonum,
+                LogoBase64 = req.LogoBase64
+            };
+
+            var bytes = await _exportService.ExportToDocx(req.Sorular, options);
+            var safeTitle = string.Join("_", (req.Baslik ?? "Sinav").Split(Path.GetInvalidFileNameChars()));
+            return File(bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", $"{safeTitle}.docx");
         }
     }
 }

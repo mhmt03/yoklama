@@ -4,8 +4,8 @@
  * Uygulamanın dahili versiyon bilgisi.
  * Yeni her APK derlemesinde bu değerler bir artırılır.
  */
-export const CURRENT_APP_VERSION = '3.0.1';
-export const CURRENT_VERSION_CODE = 32;
+export const CURRENT_APP_VERSION = '3.0.3';
+export const CURRENT_VERSION_CODE = 34;
 
 export const UPDATE_SERVER_BASE_URL = 'https://ogretmenajanda.runasp.net';
 export const UPDATE_JSON_URL = `${UPDATE_SERVER_BASE_URL}/version.json`;

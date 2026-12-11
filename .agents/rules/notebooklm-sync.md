@@ -6,7 +6,7 @@ Bu çalışma alanındaki (`f:\mehmetg_gmail\developing\react`) üç ana proje i
    - Mevcut Ana Yapı Source ID: `108d5fb9-2337-4c79-80e2-64c280c4729c`
 2. **ozdetaweb** (`ozdetaWeb`)
    - Notebook ID: `aa365501-0cda-4771-b0a1-5d0e3ec229f1`
-   - Mevcut Ana Yapı Source ID: `299452eb-304b-4a56-ac13-8e9788b9f510`
+   - Mevcut Ana Yapı Source ID: `6101ced8-c6e2-4cc3-879c-1cf3b7a829fd`
 3. **ogretmenajanda** (`ogretmenAjanda`)
    - Notebook ID: `554d2c47-3da9-4526-bee7-c3f7b58933d0`
    - Mevcut Ana Yapı Source ID: `6b2599ba-2217-4000-ba0d-0dec0b9c78f8`

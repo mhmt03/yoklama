@@ -41,6 +41,12 @@ interface Props {
   onAddDers: (adi: string) => Promise<Ders>;
   onAddKonu: (dersId: number, adi: string) => Promise<Konu>;
   onAddKazanim: (konuId: number, adi: string) => Promise<Kazanim>;
+  totalBankQuestions?: number;
+  editPositionText?: string;
+  canPrev?: boolean;
+  canNext?: boolean;
+  onPrev?: () => void;
+  onNext?: () => void;
 }
 
 const HARFLER: DogruSik[] = ['A', 'B', 'C', 'D', 'E'];
@@ -112,6 +118,12 @@ export function QuestionEditorModal({
   onAddDers,
   onAddKonu,
   onAddKazanim,
+  totalBankQuestions,
+  editPositionText,
+  canPrev,
+  canNext,
+  onPrev,
+  onNext,
 }: Props) {
   const [soruMetni, setSoruMetni] = useState('');
   const [soruResmi, setSoruResmi] = useState<string | null>(null);
@@ -133,6 +145,7 @@ export function QuestionEditorModal({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [resizingImage, setResizingImage] = useState(false);
+  const [defaultResWidth, setDefaultResWidth] = useState<0 | 1200 | 900 | 600>(1200);
 
   const imageBytes = estimateImageBytes(soruResmi);
   const isLargeImage = imageBytes > LARGE_IMAGE_BYTES;
@@ -226,7 +239,14 @@ export function QuestionEditorModal({
             const reader = new FileReader();
             reader.onload = async () => {
               if (typeof reader.result === 'string') {
-                const compressed = await resizeImageDataOrUri(reader.result, 1200, 0.82);
+                const compressed =
+                  defaultResWidth > 0
+                    ? await resizeImageDataOrUri(
+                        reader.result,
+                        defaultResWidth,
+                        defaultResWidth <= 600 ? 0.65 : defaultResWidth <= 900 ? 0.74 : 0.82
+                      )
+                    : reader.result;
                 applyImageWithSizeCheck(compressed);
               }
             };
@@ -332,12 +352,16 @@ export function QuestionEditorModal({
       const asset = res.assets[0];
 
       if (Platform.OS !== 'web' && asset.uri) {
-        const compressed = await resizeImageDataOrUri(
-          asset.uri,
-          Math.min(asset.width || 1200, 1200),
-          0.85
-        );
-        applyImageWithSizeCheck(compressed);
+        if (defaultResWidth > 0) {
+          const compressed = await resizeImageDataOrUri(
+            asset.uri,
+            Math.min(asset.width || defaultResWidth, defaultResWidth),
+            defaultResWidth <= 600 ? 0.65 : defaultResWidth <= 900 ? 0.74 : 0.85
+          );
+          applyImageWithSizeCheck(compressed);
+        } else {
+          applyImageWithSizeCheck(asset.base64 ? `data:image/jpeg;base64,${asset.base64}` : asset.uri);
+        }
         return;
       }
 
@@ -346,8 +370,16 @@ export function QuestionEditorModal({
         : asset.uri;
 
       if (Platform.OS === 'web' && rawDataUrl && typeof document !== 'undefined') {
-        const compressed = await resizeImageDataOrUri(rawDataUrl, 1200, 0.82);
-        applyImageWithSizeCheck(compressed);
+        if (defaultResWidth > 0) {
+          const compressed = await resizeImageDataOrUri(
+            rawDataUrl,
+            defaultResWidth,
+            defaultResWidth <= 600 ? 0.65 : defaultResWidth <= 900 ? 0.74 : 0.82
+          );
+          applyImageWithSizeCheck(compressed);
+        } else {
+          applyImageWithSizeCheck(rawDataUrl);
+        }
         return;
       }
 
@@ -428,7 +460,8 @@ export function QuestionEditorModal({
     if (!ok) return;
 
     if (initialSoru) {
-      onClose();
+      setSavedNotice('Soru güncellendi! Oklarla diğer sorulara geçebilirsiniz.');
+      setTimeout(() => setSavedNotice(null), 3000);
     } else {
       // Yeni soru eklemede modalı açık tut, sonraki soru için görsel/metin alanlarını temizle
       setSoruMetni('');
@@ -483,11 +516,84 @@ export function QuestionEditorModal({
       <View style={styles.root}>
         <View style={styles.header}>
           <Text style={styles.headerTitle}>
-            {initialSoru ? `Soru Düzenle (#${initialSoru.id})` : 'Yeni Soru Ekle'}
+            {initialSoru ? `Soru Düzenle (#${initialSoru.id})${editPositionText ? ` • ${editPositionText}` : ''}` : 'Yeni Soru Ekle'}
           </Text>
-          <TouchableOpacity onPress={handleRequestClose} disabled={saving} style={styles.closeBtn}>
-            <Ionicons name="close" size={24} color="#fff" />
-          </TouchableOpacity>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {initialSoru && (
+              <>
+                <TouchableOpacity
+                  onPress={onPrev}
+                  disabled={!canPrev || saving}
+                  style={[styles.closeBtn, { opacity: canPrev ? 1 : 0.35, backgroundColor: 'rgba(255,255,255,0.18)', borderRadius: 8 }]}
+                >
+                  <Ionicons name="chevron-back" size={20} color="#fff" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={onNext}
+                  disabled={!canNext || saving}
+                  style={[styles.closeBtn, { opacity: canNext ? 1 : 0.35, backgroundColor: 'rgba(255,255,255,0.18)', borderRadius: 8 }]}
+                >
+                  <Ionicons name="chevron-forward" size={20} color="#fff" />
+                </TouchableOpacity>
+              </>
+            )}
+            <TouchableOpacity onPress={handleRequestClose} disabled={saving} style={styles.closeBtn}>
+              <Ionicons name="close" size={24} color="#fff" />
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <View
+          style={{
+            backgroundColor: '#eff6ff',
+            borderBottomWidth: 1,
+            borderBottomColor: '#bfdbfe',
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Ionicons name="layers-outline" size={16} color="#1e3a8a" />
+            <Text style={{ fontSize: 12, fontWeight: '800', color: '#1e3a8a' }}>
+              Bankadaki Toplam Soru: {totalBankQuestions ?? 0}
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+            <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569', marginRight: 2 }}>
+              Varsayılan Çözünürlük:
+            </Text>
+            {([
+              { label: 'Orijinal', val: 0 },
+              { label: '1200px', val: 1200 },
+              { label: '900px', val: 900 },
+              { label: '600px', val: 600 },
+            ] as const).map((opt) => {
+              const active = defaultResWidth === opt.val;
+              return (
+                <TouchableOpacity
+                  key={opt.label}
+                  onPress={() => setDefaultResWidth(opt.val)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    backgroundColor: active ? '#1d4ed8' : '#fff',
+                    borderWidth: 1,
+                    borderColor: active ? '#1d4ed8' : '#cbd5e1',
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: active ? '#fff' : '#334155' }}>
+                    {opt.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         </View>
 
         <ScrollView style={styles.body} contentContainerStyle={{ paddingBottom: 32 }}>
