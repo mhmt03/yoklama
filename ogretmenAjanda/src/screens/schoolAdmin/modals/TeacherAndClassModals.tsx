@@ -19,6 +19,18 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { Colors } from '../../../theme/colors';
 import {
+  isClassicExamEvaluation,
+  getClassicExamTypeLabel,
+  parseClassicExamQuestionBreakdown,
+  parseClassicExamContentBreakdown,
+} from '../../../utils/classicExamHelpers';
+import {
+  PERMISSION_PRESETS,
+  getGroupedPermissionCatalog,
+  resolveEffectivePermissions,
+  togglePermissionWithDependencies,
+} from '../../../utils/permissionCatalog';
+import {
   DEFAULT_GEMINI_API_KEY,
   DEFAULT_GEMINI_MODEL,
   PRESET_GEMINI_MODELS,
@@ -46,6 +58,8 @@ import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
 export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
     addDutyModalVisible,
+    setPermissionsModalVisible,
+    setPermissionsModalInitialTab,
     editingDutyId,
     setEditingDutyId,
     setAddDutyModalVisible,
@@ -151,6 +165,7 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
     studentLocalNotes,
     studentLocalGrades,
     studentLocalQuizzes,
+    studentClassicExams = [],
     credentialsModalVisible,
     setCredentialsModalVisible,
     selectedStudentForCreds,
@@ -596,7 +611,144 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
               />
 
               {/* YETKİ VE KISITLAMA AYARLARI */}
-              <Text style={styles.permissionSectionTitle}>🔒 Yetki ve Özellik Kısıtlamaları</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginTop: 14, marginBottom: 8 }}>
+                <Text style={[styles.permissionSectionTitle, { marginTop: 0, marginBottom: 0 }]}>
+                  🔒 Detaylı Yetki Matrisi & Görev Şablonları
+                </Text>
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    backgroundColor: '#EEF2FF',
+                    borderWidth: 1,
+                    borderColor: '#A5B4FC',
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                  }}
+                  onPress={() => {
+                    setEditTeacherModalVisible(false);
+                    if (setPermissionsModalInitialTab) setPermissionsModalInitialTab('templates');
+                    if (setPermissionsModalVisible) setPermissionsModalVisible(true);
+                  }}
+                >
+                  <Ionicons name="options-outline" size={14} color="#4338CA" />
+                  <Text style={{ fontSize: 11, fontWeight: '800', color: '#4338CA' }}>
+                    📋 Şablonları Düzenle / Tümüne Uygula
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* Hızlı Rol / Görev Şablonları */}
+              <View style={{ marginBottom: 12, gap: 6 }}>
+                <Text style={{ fontSize: 11.5, color: '#475569', fontWeight: '700' }}>
+                  ⚡ Hızlı Yetki Şablonu Uygula (Örn: Rehber Öğretmen, Sınav Sorumlusu):
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {PERMISSION_PRESETS.map((preset) => {
+                    const isSelectedPreset = editingTeacher?.permissions?.presetName === preset.permissions.presetName;
+                    return (
+                      <TouchableOpacity
+                        key={preset.id}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: 8,
+                          backgroundColor: isSelectedPreset ? preset.badgeColor : preset.badgeBg,
+                          borderWidth: 1,
+                          borderColor: preset.badgeColor,
+                        }}
+                        onPress={() => {
+                          setEditingTeacher({
+                            ...editingTeacher,
+                            role: preset.recommendedRole || editingTeacher?.role || 'TEACHER',
+                            permissions: {
+                              ...(editingTeacher?.permissions || {}),
+                              ...preset.permissions,
+                            },
+                          });
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '800',
+                            color: isSelectedPreset ? '#FFFFFF' : preset.badgeColor,
+                          }}
+                        >
+                          {preset.title}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+
+              {/* Kategorize Edilmiş Detaylı Yetki Listesi */}
+              {(() => {
+                const effPerms = resolveEffectivePermissions(
+                  editingTeacher?.role || 'TEACHER',
+                  editingTeacher?.permissions,
+                  false
+                );
+                return getGroupedPermissionCatalog().map((group) => (
+                  <View
+                    key={group.grup}
+                    style={{
+                      marginBottom: 10,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: '#E2E8F0',
+                      backgroundColor: '#FFFFFF',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <View
+                      style={{
+                        backgroundColor: '#F8FAFC',
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderBottomWidth: 1,
+                        borderBottomColor: '#E2E8F0',
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#1E293B' }}>{group.grup}</Text>
+                    </View>
+                    {group.items.map((perm) => {
+                      const isEnabled = effPerms[perm.anahtar] !== false;
+                      return (
+                        <TouchableOpacity
+                          key={perm.anahtar}
+                          style={[styles.permissionRow, { paddingHorizontal: 10 }]}
+                          onPress={() => {
+                            const updated = togglePermissionWithDependencies(
+                              effPerms,
+                              perm.anahtar,
+                              !isEnabled,
+                              editingTeacher?.role || 'TEACHER'
+                            );
+                            setEditingTeacher({
+                              ...editingTeacher,
+                              permissions: updated,
+                            });
+                          }}
+                        >
+                          <View style={styles.permissionLabelWrap}>
+                            <Text style={styles.permissionLabel}>{perm.baslik}</Text>
+                            <Text style={styles.permissionSublabel}>{perm.aciklama}</Text>
+                          </View>
+                          <Ionicons
+                            name={isEnabled ? 'checkbox' : 'square-outline'}
+                            size={24}
+                            color={isEnabled ? '#4F46E5' : '#94A3B8'}
+                          />
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                ));
+              })()}
 
               {/* Mesajlaşma İzinleri */}
               <View style={styles.permissionRow}>
@@ -1244,13 +1396,15 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
                             </Text>
                           </View>
                         )}
-                        <TouchableOpacity
-                          style={styles.adminDetailCameraBadge}
-                          onPress={() => handlePickAndUploadPhoto(selectedAdminStudent)}
-                          activeOpacity={0.8}
-                        >
-                          <Ionicons name="camera" size={18} color="#fff" />
-                        </TouchableOpacity>
+                        {Platform.OS === 'web' && (
+                          <TouchableOpacity
+                            style={styles.adminDetailCameraBadge}
+                            onPress={() => handlePickAndUploadPhoto(selectedAdminStudent)}
+                            activeOpacity={0.8}
+                          >
+                            <Ionicons name="camera" size={18} color="#fff" />
+                          </TouchableOpacity>
+                        )}
                       </View>
 
                       <View style={{ alignItems: 'center', marginTop: 10 }}>
@@ -1338,7 +1492,7 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
                   }> = [];
 
                   for (const e of studentEvaluations) {
-                    if (e.type !== 'QUIZ') {
+                    if (e.type !== 'QUIZ' && !isClassicExamEvaluation(e)) {
                       combinedObservations.push({
                         id: `srv_${e.id}`,
                         author: e.teacherName || 'Öğretmen',
@@ -1426,82 +1580,230 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
                   const perfAvg = calcAvg([grades?.perf1, grades?.perf2, grades?.perf3]);
                   const overallAvg = calcAvg(validMainGrades);
 
+                  // Klasik Yazılı Sınav Notları ve Soru Puanlamaları
+                  const classicExamCards: Array<{
+                    id: string;
+                    courseName: string;
+                    title: string;
+                    teacherName?: string;
+                    date?: string;
+                    score: number;
+                    maxTotal: number;
+                    isAbsent: boolean;
+                    breakdown: Array<{ qNo: number; score: number; maxScore: number }>;
+                  }> = [];
+
+                  for (const ce of studentClassicExams || []) {
+                    const { breakdown, maxTotal } = parseClassicExamQuestionBreakdown(
+                      ce.scoresJson ?? ce.scores_json,
+                      ce.questionMaxScoresJson ?? ce.question_max_scores,
+                      ce.questionCount ?? ce.question_count
+                    );
+                    const typeLabel = getClassicExamTypeLabel(ce.examType ?? ce.exam_type, ce.examTitle ?? ce.exam_title);
+                    const termNum = ce.term || 1;
+                    classicExamCards.push({
+                      id: `ce_${ce.id || ce.courseName}_${termNum}_${ce.examType || ce.examTitle}`,
+                      courseName: ce.courseName || 'Ders',
+                      title: `${ce.courseName || 'Ders'} • ${termNum}. Dönem ${typeLabel}`,
+                      teacherName: ce.teacherName,
+                      date: ce.updatedAt,
+                      score: Number(ce.totalScore ?? ce.total_score) || 0,
+                      maxTotal: maxTotal > 0 ? maxTotal : 100,
+                      isAbsent: Boolean(ce.isAbsent),
+                      breakdown,
+                    });
+                  }
+
+                  // Yedek: Eğer ClassicExamConfigs kaydı yoksa StudentEvaluations içindeki yazılıları da göster
+                  for (const e of studentEvaluations) {
+                    if (!isClassicExamEvaluation(e)) continue;
+                    const normTitle = String(e.title || '').trim().toLowerCase();
+                    if (classicExamCards.some((c) => c.title.trim().toLowerCase() === normTitle)) continue;
+
+                    const { breakdown, maxTotal } = parseClassicExamContentBreakdown(e.content);
+                    classicExamCards.push({
+                      id: `eval_ce_${e.id}`,
+                      courseName: (e.title || '').split('•')[0]?.trim() || 'Yazılı',
+                      title: e.title || 'Yazılı Sınav',
+                      teacherName: e.teacherName,
+                      date: e.createdAt,
+                      score: Number(e.score) || 0,
+                      maxTotal: maxTotal > 0 ? maxTotal : 100,
+                      isAbsent: false,
+                      breakdown,
+                    });
+                  }
+
+                  const hasAnyGrade = classicExamCards.length > 0 || !!grades || validMainGrades.length > 0;
+                  const classicAvg =
+                    classicExamCards.filter((c) => !c.isAbsent).length > 0
+                      ? Math.round(
+                          (classicExamCards
+                            .filter((c) => !c.isAbsent)
+                            .reduce((acc, c) => acc + c.score, 0) /
+                            classicExamCards.filter((c) => !c.isAbsent).length) *
+                            10
+                        ) / 10
+                      : null;
+                  const badgeAvg = overallAvg ?? classicAvg;
+
                   return (
                     <View style={styles.adminSectionCard}>
                       <View style={styles.adminSectionHeader}>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                           <Ionicons name="school" size={16} color="#059669" />
-                          <Text style={styles.adminSectionTitle}>Ders Notları (Yazılı & Performans)</Text>
+                          <Text style={styles.adminSectionTitle}>Ders & Yazılı Notları</Text>
                         </View>
-                        {overallAvg !== null && (
+                        {badgeAvg !== null && (
                           <View style={[styles.adminSectionCountBadge, { backgroundColor: '#ECFDF5' }]}>
-                            <Text style={[styles.adminSectionCountText, { color: '#059669' }]}>Ort: {overallAvg}</Text>
+                            <Text style={[styles.adminSectionCountText, { color: '#059669' }]}>Ort: {badgeAvg}</Text>
                           </View>
                         )}
                       </View>
 
-                      {!grades && validMainGrades.length === 0 ? (
+                      {!hasAnyGrade ? (
                         <View style={styles.adminDetailEmptyBox}>
                           <Ionicons name="bar-chart-outline" size={28} color="#94A3B8" />
                           <Text style={styles.adminDetailEmptyText}>Bu öğrenciye ait kayıtlı yazılı veya performans notu bulunamadı.</Text>
                         </View>
                       ) : (
-                        <View>
-                          <View style={styles.adminGradeGrid}>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>1. Yazılı</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.exam1 !== null && grades?.exam1 !== undefined && { color: '#4F46E5' }]}>
-                                {grades?.exam1 ?? '-'}
-                              </Text>
-                            </View>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>2. Yazılı</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.exam2 !== null && grades?.exam2 !== undefined && { color: '#4F46E5' }]}>
-                                {grades?.exam2 ?? '-'}
-                              </Text>
-                            </View>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>3. Yazılı</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.exam3 !== null && grades?.exam3 !== undefined && { color: '#4F46E5' }]}>
-                                {grades?.exam3 ?? '-'}
-                              </Text>
-                            </View>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>1. Perf.</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.perf1 !== null && grades?.perf1 !== undefined && { color: '#059669' }]}>
-                                {grades?.perf1 ?? '-'}
-                              </Text>
-                            </View>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>2. Perf.</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.perf2 !== null && grades?.perf2 !== undefined && { color: '#059669' }]}>
-                                {grades?.perf2 ?? '-'}
-                              </Text>
-                            </View>
-                            <View style={styles.adminGradeCell}>
-                              <Text style={styles.adminGradeCellLabel}>3. Perf.</Text>
-                              <Text style={[styles.adminGradeCellValue, grades?.perf3 !== null && grades?.perf3 !== undefined && { color: '#059669' }]}>
-                                {grades?.perf3 ?? '-'}
-                              </Text>
-                            </View>
-                          </View>
+                        <View style={{ gap: 10 }}>
+                          {classicExamCards.length > 0 && (
+                            <View style={{ gap: 8 }}>
+                              {classicExamCards.map((ce) => {
+                                const scoreColor = ce.isAbsent
+                                  ? '#DC2626'
+                                  : ce.score >= 85
+                                    ? '#059669'
+                                    : ce.score >= 70
+                                      ? '#2563EB'
+                                      : ce.score >= 50
+                                        ? '#D97706'
+                                        : '#DC2626';
 
-                          <View style={styles.adminGradeSummaryRow}>
-                            <View style={styles.adminGradeSummaryItem}>
-                              <Text style={styles.adminGradeSummaryLabel}>Yazılı Ortalaması</Text>
-                              <Text style={[styles.adminGradeSummaryVal, { color: '#4F46E5' }]}>{examAvg ?? '-'}</Text>
+                                return (
+                                  <View
+                                    key={ce.id}
+                                    style={{
+                                      backgroundColor: '#F8FAFC',
+                                      borderRadius: 10,
+                                      padding: 10,
+                                      borderWidth: 1,
+                                      borderColor: '#E2E8F0',
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                      <View style={{ flex: 1 }}>
+                                        <Text style={{ fontSize: 13, fontWeight: '700', color: '#1E293B' }}>
+                                          📝 {ce.title}
+                                        </Text>
+                                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 3, flexWrap: 'wrap' }}>
+                                          {!!ce.teacherName && (
+                                            <Text style={{ fontSize: 11, color: '#64748B' }}>👤 {ce.teacherName}</Text>
+                                          )}
+                                          {!!ce.date && (
+                                            <Text style={{ fontSize: 11, color: '#64748B' }}>🕒 {formatDateToTR(ce.date)}</Text>
+                                          )}
+                                        </View>
+                                      </View>
+                                      <View style={[styles.adminQuizScoreBadge, { backgroundColor: `${scoreColor}15`, borderColor: scoreColor }]}>
+                                        <Text style={[styles.adminQuizScoreText, { color: scoreColor }]}>
+                                          {ce.isAbsent ? 'Girmedi' : `${ce.score} / ${ce.maxTotal}`}
+                                        </Text>
+                                      </View>
+                                    </View>
+
+                                    {!ce.isAbsent && ce.breakdown.length > 0 && (
+                                      <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                                        <Text style={{ fontSize: 11, fontWeight: '600', color: '#475569', marginBottom: 5 }}>
+                                          Soru Bazlı Puanlama:
+                                        </Text>
+                                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                                          {ce.breakdown.map((q) => (
+                                            <View
+                                              key={q.qNo}
+                                              style={{
+                                                backgroundColor: '#FFFFFF',
+                                                borderWidth: 1,
+                                                borderColor: '#CBD5E1',
+                                                borderRadius: 6,
+                                                paddingHorizontal: 7,
+                                                paddingVertical: 3,
+                                              }}
+                                            >
+                                              <Text style={{ fontSize: 11, fontWeight: '600', color: '#334155' }}>
+                                                S{q.qNo}: <Text style={{ color: '#4F46E5', fontWeight: '700' }}>{q.score}</Text>/{q.maxScore}
+                                              </Text>
+                                            </View>
+                                          ))}
+                                        </View>
+                                      </View>
+                                    )}
+                                  </View>
+                                );
+                              })}
                             </View>
-                            <View style={styles.adminGradeSummaryDivider} />
-                            <View style={styles.adminGradeSummaryItem}>
-                              <Text style={styles.adminGradeSummaryLabel}>Performans Ort.</Text>
-                              <Text style={[styles.adminGradeSummaryVal, { color: '#059669' }]}>{perfAvg ?? '-'}</Text>
+                          )}
+
+                          {(grades || validMainGrades.length > 0) && (
+                            <View>
+                              <View style={styles.adminGradeGrid}>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>1. Yazılı</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.exam1 !== null && grades?.exam1 !== undefined && { color: '#4F46E5' }]}>
+                                    {grades?.exam1 ?? '-'}
+                                  </Text>
+                                </View>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>2. Yazılı</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.exam2 !== null && grades?.exam2 !== undefined && { color: '#4F46E5' }]}>
+                                    {grades?.exam2 ?? '-'}
+                                  </Text>
+                                </View>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>3. Yazılı</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.exam3 !== null && grades?.exam3 !== undefined && { color: '#4F46E5' }]}>
+                                    {grades?.exam3 ?? '-'}
+                                  </Text>
+                                </View>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>1. Perf.</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.perf1 !== null && grades?.perf1 !== undefined && { color: '#059669' }]}>
+                                    {grades?.perf1 ?? '-'}
+                                  </Text>
+                                </View>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>2. Perf.</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.perf2 !== null && grades?.perf2 !== undefined && { color: '#059669' }]}>
+                                    {grades?.perf2 ?? '-'}
+                                  </Text>
+                                </View>
+                                <View style={styles.adminGradeCell}>
+                                  <Text style={styles.adminGradeCellLabel}>3. Perf.</Text>
+                                  <Text style={[styles.adminGradeCellValue, grades?.perf3 !== null && grades?.perf3 !== undefined && { color: '#059669' }]}>
+                                    {grades?.perf3 ?? '-'}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              <View style={styles.adminGradeSummaryRow}>
+                                <View style={styles.adminGradeSummaryItem}>
+                                  <Text style={styles.adminGradeSummaryLabel}>Yazılı Ortalaması</Text>
+                                  <Text style={[styles.adminGradeSummaryVal, { color: '#4F46E5' }]}>{examAvg ?? '-'}</Text>
+                                </View>
+                                <View style={styles.adminGradeSummaryDivider} />
+                                <View style={styles.adminGradeSummaryItem}>
+                                  <Text style={styles.adminGradeSummaryLabel}>Performans Ort.</Text>
+                                  <Text style={[styles.adminGradeSummaryVal, { color: '#059669' }]}>{perfAvg ?? '-'}</Text>
+                                </View>
+                                <View style={styles.adminGradeSummaryDivider} />
+                                <View style={styles.adminGradeSummaryItem}>
+                                  <Text style={styles.adminGradeSummaryLabel}>Genel Ortalama</Text>
+                                  <Text style={[styles.adminGradeSummaryVal, { color: '#7C3AED' }]}>{overallAvg ?? '-'}</Text>
+                                </View>
+                              </View>
                             </View>
-                            <View style={styles.adminGradeSummaryDivider} />
-                            <View style={styles.adminGradeSummaryItem}>
-                              <Text style={styles.adminGradeSummaryLabel}>Genel Ortalama</Text>
-                              <Text style={[styles.adminGradeSummaryVal, { color: '#7C3AED' }]}>{overallAvg ?? '-'}</Text>
-                            </View>
-                          </View>
+                          )}
                         </View>
                       )}
                     </View>
@@ -1519,7 +1821,7 @@ export function TeacherAndClassModals({ ctx }: { ctx: SchoolAdminCtx }) {
                   }> = [];
 
                   for (const e of studentEvaluations) {
-                    if (e.type === 'QUIZ') {
+                    if (e.type === 'QUIZ' && !isClassicExamEvaluation(e)) {
                       combinedQuizzes.push({
                         id: `srv_q_${e.id}`,
                         title: e.title || 'Quiz',

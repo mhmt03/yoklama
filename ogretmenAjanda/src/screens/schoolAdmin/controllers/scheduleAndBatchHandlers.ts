@@ -78,6 +78,11 @@ import {
 } from '../../../utils/geminiScheduleService';
 import { extractPhotosFromPdf, PdfExtractedStudentPhoto } from '../../../utils/pdfPhotoExtractor';
 import { extractPhotosFromDocx } from '../../../utils/docxPhotoExtractor';
+import {
+  loadWebPdfFromUri,
+  renderWebPdfPageToDataUrl,
+  extractPhotosHybridWebPdf,
+} from '../../../utils/webPdfHybridExtractor';
 import { isSameTeacher } from '../../../utils/counselorService';
 import * as XLSX from 'xlsx';
 import {
@@ -197,7 +202,18 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     setPhotoPickerTargetId,
     setPhotoPickerSearch,
     setPhotoPickerVisible,
-    photoPickerTargetId
+    photoPickerTargetId,
+    pdfRegionSession,
+    setPdfRegionSession,
+    setPdfRegionModalVisible,
+    setPdfRegionPage,
+    setPdfRegionPreviewUrl,
+    pdfRegionBox,
+    setPdfRegionBox,
+    pdfRegionUseAi,
+    setPdfRegionUseAi,
+    setPdfRegionExtracting,
+    setPdfRegionStatusText,
   } = ctx;
 
   const loadSchoolBatches = async (schoolId: string) => {
@@ -375,10 +391,10 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
 
       return prev.map((it: any) => {
         if (it.dayOfWeek === dayOfWeek && it.lessonHour === fromHour) {
-          return { ...it, lessonHour: toHour };
+        return { ...it, lessonHour: toHour };
         }
         if (toItem && it.dayOfWeek === dayOfWeek && it.lessonHour === toHour) {
-          return { ...it, lessonHour: fromHour };
+        return { ...it, lessonHour: fromHour };
         }
         return it;
       });
@@ -415,13 +431,13 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     if (!isNaN(parsedNum) && parsedNum >= 0) {
       setInspectingVerification((prev: any) => {
         if (prev) {
-          return {
+        return {
             ...prev,
             expectedWeeklyHours: parsedNum,
             isConsistent: parsedNum === inspectingItems.length,
           };
         }
-        return {
+      return {
           teacherName: inspectingTeacher,
           expectedWeeklyHours: parsedNum,
           extractedWeeklyHours: inspectingItems.length,
@@ -447,7 +463,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     const newVerifications = (parsedSchedule.teacherVerifications || []).map((v: any) => {
       if (norm(v.teacherName) === norm(inspectingTeacher)) {
         foundVerif = true;
-        return {
+      return {
           ...v,
           expectedWeeklyHours: expHours,
           extractedWeeklyHours: inspectingItems.length,
@@ -783,7 +799,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
         const lName = item.lessonName || item.lesson?.name || 'Ders';
         lessonsSet.add(lName);
 
-        return {
+      return {
           teacherName: tName,
           dayOfWeek: Number(item.dayOfWeek),
           lessonHour: Number(item.lessonHour),
@@ -1157,7 +1173,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
         return;
       }
 
-      // Nöbetçileri Excel ile yüklerken kontrol: Okul öğretmen listesinde olmayan isim varsa uyar ve işlemi iptal et
+      // Nöbetçileri Excel ile yüklerken kontrol: Okul öğretmen listesinde olmayan isim varsa eşleme modalını aç
       if (Array.isArray(teachers) && teachers.length > 0) {
         const unknownNames = Array.from(
           new Set(
@@ -1172,13 +1188,53 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
         );
 
         if (unknownNames.length > 0) {
-          const sampleList = unknownNames.slice(0, 8).map((n) => '• ' + n).join('\n');
-          const remainingCount = unknownNames.length - 8;
-          const moreText = remainingCount > 0 ? ('\n... ve ' + remainingCount + ' kişi daha') : '';
-          Alert.alert(
-            'Bilinmeyen Öğretmen - Yükleme İptal Edildi',
-            'Excel dosyasındaki aşağıdaki ' + unknownNames.length + ' öğretmen ismi okul öğretmen listesinde bulunamadı:\n\n' + sampleList + moreText + '\n\nLütfen öğretmen listesindeki isimlerle birebir aynı olacak şekilde Excel dosyasını kontrol edip tekrar yükleyiniz.'
-          );
+          // Basit benzerlik puanıyla en yakın öğretmeni otomatik öner
+          const normStr = (s: string) =>
+            String(s || '')
+              .toLocaleLowerCase('tr')
+              .replace(/ç/g, 'c')
+              .replace(/ğ/g, 'g')
+              .replace(/ı/g, 'i')
+              .replace(/ö/g, 'o')
+              .replace(/ş/g, 's')
+              .replace(/ü/g, 'u')
+              .replace(/[^a-z0-9\s]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+
+          const initialMap: Record<string, string> = {};
+          unknownNames.forEach((uName) => {
+            const uNorm = normStr(uName);
+            const uTokens = uNorm.split(' ').filter((w) => w.length >= 2);
+            let bestName = '';
+            let bestScore = 0;
+
+            teachers.forEach((t: any) => {
+              const tFull = String(t.fullName || t.name || '').trim();
+              if (!tFull) return;
+              const tNorm = normStr(tFull);
+              const tTokens = tNorm.split(' ').filter((w) => w.length >= 2);
+              let score = 0;
+              if (tNorm.includes(uNorm) || uNorm.includes(tNorm)) score += 3;
+              uTokens.forEach((ut) => {
+                if (tTokens.some((tt) => tt === ut)) score += 3;
+                else if (tTokens.some((tt) => tt.startsWith(ut) || ut.startsWith(tt))) score += 2;
+              });
+              if (score > bestScore && score >= 2) {
+                bestScore = score;
+                bestName = tFull;
+              }
+            });
+
+            if (bestName) {
+              initialMap[uName] = bestName;
+            }
+          });
+
+          ctx.setPendingDutyExcelBatch?.(batch);
+          ctx.setDutyExcelUnknownNames?.(unknownNames);
+          ctx.setDutyExcelMapping?.(initialMap);
+          ctx.setDutyExcelMappingModalVisible?.(true);
           return;
         }
       }
@@ -1197,6 +1253,64 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
       }
     } catch (e: any) {
       Alert.alert('Excel Okuma Hatası', 'Dosya işlenirken hata oluştu: ' + (e?.message || e));
+    } finally {
+      setImportingDutyExcel(false);
+    }
+  };
+
+  const handleConfirmDutyExcelMapping = async () => {
+    if (!selectedSchool) return;
+    const rawBatch: any[] = ctx.pendingDutyExcelBatch || [];
+    const unknownNames: string[] = ctx.dutyExcelUnknownNames || [];
+    const mapping: Record<string, string> = ctx.dutyExcelMapping || {};
+
+    const unresolved = unknownNames.filter((n) => !mapping[n]);
+    if (unresolved.length > 0) {
+      Alert.alert(
+        'Eksik Eşleme',
+        `Lütfen listedeki tüm isimler için bir öğretmen seçin veya "Atla (Yükleme)" seçeneğini işaretleyin.\n\nEksik: ${unresolved.slice(0, 5).join(', ')}`
+      );
+      return;
+    }
+
+    const mappedBatch = rawBatch
+      .map((item) => {
+        const rawName = String(item.teacherName || '').trim();
+        const mapped = mapping[rawName];
+        if (mapped === '__SKIP__') return null;
+        return {
+          ...item,
+          teacherName: mapped || rawName,
+        };
+      })
+      .filter(Boolean);
+
+    if (mappedBatch.length === 0) {
+      Alert.alert('Uyarı', 'Yüklenecek nöbet kaydı kalmadı.');
+      ctx.setDutyExcelMappingModalVisible?.(false);
+      return;
+    }
+
+    setImportingDutyExcel(true);
+    try {
+      const postRes = await apiRequest<any>(`schools/${selectedSchool.id}/duties/batch`, 'POST', {
+        overwriteExisting: true,
+        duties: mappedBatch,
+      });
+
+      if (postRes.success) {
+        ctx.setDutyExcelMappingModalVisible?.(false);
+        ctx.setPendingDutyExcelBatch?.([]);
+        ctx.setDutyExcelUnknownNames?.([]);
+        ctx.setDutyExcelMapping?.({});
+        Alert.alert('Başarılı ✅', `Eşleme uygulanarak ${mappedBatch.length} adet nöbetçi kaydı başarıyla aktarıldı.`);
+        await loadDuties(selectedSchool.id);
+        await patchLocalSchoolSnapshot(selectedSchool.id, { duties: mappedBatch as any });
+      } else {
+        Alert.alert('Hata', postRes.error || (postRes as any).message || 'Nöbetçiler kaydedilemedi.');
+      }
+    } catch (e: any) {
+      Alert.alert('Hata', e?.message || 'Nöbetçi eşleme yüklemesi sırasında hata oluştu.');
     } finally {
       setImportingDutyExcel(false);
     }
@@ -1431,6 +1545,10 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
   };
 
   const handlePickWordAndExtractPhotos = async () => {
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
     if (!selectedSchool) {
       Alert.alert('Uyarı', 'Lütfen önce aktif bir okul seçiniz.');
       return;
@@ -1505,6 +1623,10 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
   };
 
   const handlePickPdfAndExtractPhotos = async () => {
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
     if (!selectedSchool) {
       Alert.alert('Uyarı', 'Lütfen önce aktif bir okul seçiniz.');
       return;
@@ -1551,9 +1673,24 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
         asset.name?.toLowerCase().endsWith('.doc') ||
         asset.mimeType?.includes('word');
 
-      const res = isWord
-        ? await extractPhotosFromDocx(currentStudents, asset)
-        : await extractPhotosFromPdf(currentStudents, asset);
+      if (!isWord) {
+        setBulkPhotoProgress('PDF sayfaları önizleme için hazırlanıyor...');
+        const session = await loadWebPdfFromUri(asset.uri, asset.name || 'belge.pdf');
+        const firstPage = await renderWebPdfPageToDataUrl(session.pdfDoc, 1);
+        setPdfRegionSession(session);
+        setPdfRegionPage(1);
+        setPdfRegionPreviewUrl(firstPage.dataUrl);
+        setPdfRegionBox(null);
+        setPdfRegionUseAi(true);
+        setPdfRegionStatusText('');
+        setBulkPhotoModalVisible(false);
+        setUploadingBulkPhotos(false);
+        setBulkPhotoProgress('');
+        setPdfRegionModalVisible(true);
+        return;
+      }
+
+      const res = await extractPhotosFromDocx(currentStudents, asset);
       setBulkPhotoModalVisible(false);
       setUploadingBulkPhotos(false);
       setBulkPhotoProgress('');
@@ -1588,6 +1725,10 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
   };
 
   const handlePickAndExtractPhotosWithAi = async () => {
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
     if (!selectedSchool) {
       Alert.alert('Uyarı', 'Lütfen önce aktif bir okul seçiniz.');
       return;
@@ -1661,6 +1802,28 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
         return;
       }
 
+      const isPdf =
+        file.name?.toLowerCase().endsWith('.pdf') ||
+        file.mimeType?.includes('pdf');
+
+      if (isPdf) {
+        setBulkPhotoProgress('PDF sayfaları hibrit alan seçimi için hazırlanıyor...');
+        const session = await loadWebPdfFromUri(file.uri, file.name || 'belge.pdf');
+        const firstPage = await renderWebPdfPageToDataUrl(session.pdfDoc, 1);
+        setCachedPdfAsset(file);
+        setPdfRegionSession(session);
+        setPdfRegionPage(1);
+        setPdfRegionPreviewUrl(firstPage.dataUrl);
+        setPdfRegionBox(null);
+        setPdfRegionUseAi(true);
+        setPdfRegionStatusText('');
+        setBulkPhotoModalVisible(false);
+        setUploadingBulkPhotos(false);
+        setBulkPhotoProgress('');
+        setPdfRegionModalVisible(true);
+        return;
+      }
+
       setBulkPhotoProgress('Yapay Zeka (Gemini Vision) ile öğrenci fotoğrafları taranıyor...');
 
       const apiKey = (selectedSchool.geminiApiKey || (await getGeminiApiKey()) || DEFAULT_GEMINI_API_KEY).trim();
@@ -1702,7 +1865,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
           }) || null)
           : null;
 
-        return {
+      return {
           id: `ai_${idx}_${Date.now()}`,
           index: idx,
           tempUri: p.tempUri || p.photoBase64,
@@ -1736,7 +1899,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     setReviewPhotos((prev: any) =>
       prev.map((p: any) => {
         if (p.id === photoId) {
-          return { ...p, matchedStudent: null, detectedNumber: undefined };
+        return { ...p, matchedStudent: null, detectedNumber: undefined };
         }
         return p;
       })
@@ -1766,7 +1929,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     setReviewPhotos((prev: any) =>
       prev.map((p: any) => {
         if (p.id === studentPickerTargetId) {
-          return {
+        return {
             ...p,
             matchedStudent: {
               ...student,
@@ -1839,7 +2002,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     setReviewPhotos((prev: any) =>
       prev.map((p: any) => {
         if (p.id === photoPickerTargetId) {
-          return {
+        return {
             ...p,
             tempUri: selectedPhoto.tempUri,
             fileSize: selectedPhoto.fileSize,
@@ -1850,6 +2013,74 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     );
     setPhotoPickerVisible(false);
     setPhotoPickerTargetId(null);
+  };
+
+  const handleChangePdfRegionPage = async (pageNum: number) => {
+    if (!pdfRegionSession?.pdfDoc) return;
+    const clamped = Math.max(1, Math.min(pdfRegionSession.numPages, pageNum));
+    setPdfRegionPage(clamped);
+    try {
+      const rendered = await renderWebPdfPageToDataUrl(pdfRegionSession.pdfDoc, clamped);
+      setPdfRegionPreviewUrl(rendered.dataUrl);
+    } catch (err: any) {
+      Alert.alert('Sayfa Önizleme Hatası', err?.message || 'Sayfa görüntülenemedi.');
+    }
+  };
+
+  const handleRunHybridPdfExtraction = async () => {
+    if (!selectedSchool || !pdfRegionSession?.pdfDoc) return;
+    try {
+      setPdfRegionExtracting(true);
+      setPdfRegionStatusText('Hibrit PDF taraması başlatılıyor...');
+      let currentStudents = students;
+      if (!currentStudents || currentStudents.length === 0) {
+        const sRes = await apiRequest<any[]>(`sync/students?schoolId=${selectedSchool.id}`);
+        if (sRes.success && sRes.data) {
+          currentStudents = sRes.data;
+          setStudents(sRes.data);
+        }
+      }
+      const apiKey = (selectedSchool.geminiApiKey || (await getGeminiApiKey()) || DEFAULT_GEMINI_API_KEY).trim();
+      const model = (selectedGeminiModel || selectedSchool.geminiModel || (await getGeminiModel()) || DEFAULT_GEMINI_MODEL).trim();
+
+      const res = await extractPhotosHybridWebPdf({
+        pdfDoc: pdfRegionSession.pdfDoc,
+        students: currentStudents || [],
+        region: pdfRegionBox,
+        useAiFallback: pdfRegionUseAi,
+        schoolApiKey: apiKey,
+        schoolModel: model,
+        onProgress: (msg) => setPdfRegionStatusText(msg),
+      });
+
+      setPdfRegionExtracting(false);
+      setPdfRegionStatusText('');
+
+      if (!res.success) {
+        Alert.alert('PDF Fotoğraf Hatası', res.error || 'Fotoğraf çıkarılamadı.');
+        return;
+      }
+
+      const extracted = res.extractedPhotos || [];
+      if (extracted.length === 0) {
+        Alert.alert('Fotoğraf Bulunamadı', 'Seçilen alanda veya belgede vesikalık fotoğraf tespit edilemedi.');
+        return;
+      }
+
+      setPdfRegionModalVisible(false);
+      setCachedPdfPhotos(extracted);
+      setInitialReviewPhotos(extracted);
+      setPhotoHistoryStack([]);
+      setReviewPhotos(extracted);
+      setReviewPageFilter('all');
+      setReviewMatchFilter('all');
+      setReviewSearchQuery('');
+      setPhotoReviewModalVisible(true);
+    } catch (e: any) {
+      setPdfRegionExtracting(false);
+      setPdfRegionStatusText('');
+      Alert.alert('Hata', e?.message || 'Hibrit PDF analizi sırasında hata oluştu.');
+    }
   };
 
   return {
@@ -1876,6 +2107,7 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     handleEditDuty,
     handleDownloadDutyTemplate,
     handlePickAndParseDutyExcel,
+    handleConfirmDutyExcelMapping,
     handleExportTeachersExcel,
     handleExportStudentsExcel,
     handleExportClassesExcel,
@@ -1894,6 +2126,8 @@ export function createScheduleAndBatchHandlers(ctx: SchoolAdminCtx) {
     handleOpenStudentPicker,
     handleAssignStudentToPhoto,
     handleOpenPhotoPicker,
-    handleAssignPhotoToTarget
+    handleAssignPhotoToTarget,
+    handleChangePdfRegionPage,
+    handleRunHybridPdfExtraction,
   };
 }

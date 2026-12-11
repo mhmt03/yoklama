@@ -172,6 +172,64 @@ export const getFullClassGradebook = async (
     gradesMap.set(g.student_id, g);
   }
 
+  // Klasik sınav modülünden (classic_exam_scores) gelen yazılı/performans puanlarını boş slotlara birleştir
+  try {
+    const classicRows = await db.getAllAsync<{
+      student_id: number;
+      total_score: number;
+      exam_title: string;
+      term: number | null;
+      exam_type: string | null;
+    }>(
+      `SELECT sc.student_id, sc.total_score, cfg.exam_title, cfg.term, cfg.exam_type
+       FROM classic_exam_scores sc
+       INNER JOIN classic_exam_configs cfg ON cfg.id = sc.exam_config_id
+       WHERE cfg.class_id = ?`,
+      classId
+    );
+
+    const resolveSlot = (r: { exam_title: string; term: number | null; exam_type: string | null }) => {
+      const rTerm = r.term === 2 ? 2 : r.term === 1 ? 1 : (r.exam_title || '').includes('2. Dönem') ? 2 : 1;
+      if (rTerm !== term) return null;
+      const et = (r.exam_type || '').trim();
+      if (['exam1', 'exam2', 'exam3', 'perf1', 'perf2', 'perf3'].includes(et)) {
+        return et as 'exam1' | 'exam2' | 'exam3' | 'perf1' | 'perf2' | 'perf3';
+      }
+      const lower = (r.exam_title || '').toLowerCase();
+      if (lower.includes('3. yazılı') || lower.includes('3.yazılı')) return 'exam3';
+      if (lower.includes('2. yazılı') || lower.includes('2.yazılı')) return 'exam2';
+      if (lower.includes('2. performans') || lower.includes('2.performans')) return 'perf2';
+      if (lower.includes('1. performans') || lower.includes('1.performans') || lower.includes('performans')) return 'perf1';
+      return 'exam1';
+    };
+
+    for (const cr of classicRows) {
+      const slot = resolveSlot(cr);
+      if (!slot) continue;
+      let existing = gradesMap.get(cr.student_id);
+      if (!existing) {
+        existing = {
+          id: 0,
+          student_id: cr.student_id,
+          class_id: classId,
+          term,
+          exam1: null,
+          exam2: null,
+          exam3: null,
+          perf1: null,
+          perf2: null,
+          perf3: null,
+        } as StudentGrades;
+        gradesMap.set(cr.student_id, existing);
+      }
+      if (existing[slot] === null || existing[slot] === undefined) {
+        existing[slot] = Number(cr.total_score);
+      }
+    }
+  } catch {
+    // classic_exam_configs / classic_exam_scores henüz oluşturulmamışsa yoksay
+  }
+
   const quizScoresMap = new Map<string, number>();
   for (const qs of quizScoresList) {
     quizScoresMap.set(`${qs.quiz_id}_${qs.student_id}`, qs.score);

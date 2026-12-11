@@ -198,6 +198,8 @@ export const ClassDetailScreen: React.FC = () => {
   const [quickNotesList, setQuickNotesList] = useState<QuickNoteItem[]>([]);
 
   const [newNoteText, setNewNoteText] = useState('');
+  const [noteShareParent, setNoteShareParent] = useState(false);
+  const [noteShareStudent, setNoteShareStudent] = useState(false);
 
   const [loadingNotes, setLoadingNotes] = useState(false);
 
@@ -212,6 +214,8 @@ export const ClassDetailScreen: React.FC = () => {
   const [editingNote, setEditingNote] = useState<StudentNote | null>(null);
 
   const [editingNoteText, setEditingNoteText] = useState('');
+  const [editNoteShareParent, setEditNoteShareParent] = useState(false);
+  const [editNoteShareStudent, setEditNoteShareStudent] = useState(false);
 
   const [savingEditNote, setSavingEditNote] = useState(false);
 
@@ -397,6 +401,10 @@ export const ClassDetailScreen: React.FC = () => {
     setQuickNotesList,
     newNoteText,
     setNewNoteText,
+    noteShareParent,
+    setNoteShareParent,
+    noteShareStudent,
+    setNoteShareStudent,
     loadingNotes,
     setLoadingNotes,
     savingNote,
@@ -411,6 +419,10 @@ export const ClassDetailScreen: React.FC = () => {
     setEditingNote,
     editingNoteText,
     setEditingNoteText,
+    editNoteShareParent,
+    setEditNoteShareParent,
+    editNoteShareStudent,
+    setEditNoteShareStudent,
     savingEditNote,
     setSavingEditNote,
     selectionMode,
@@ -682,6 +694,7 @@ export const ClassDetailScreen: React.FC = () => {
                       style={[
                         styles.selectionActionBtn,
                         styles.deleteBtn,
+                        isSchoolTeacher && { display: 'none' },
                         selectedStudentIds.length === 0 && styles.btnDisabled,
                       ]}
                       disabled={selectedStudentIds.length === 0}

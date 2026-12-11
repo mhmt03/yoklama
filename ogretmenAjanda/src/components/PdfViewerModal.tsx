@@ -7,8 +7,8 @@ import {
   ActivityIndicator,
   StyleSheet,
   Alert,
-  StatusBar,
 } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -336,7 +336,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
       onRequestClose={onClose}
     >
       <View style={styles.modalRoot}>
-        <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" translucent={true} />
+        <StatusBar style="dark" />
 
         {/* HEADER */}
         <View style={[styles.modalHeader, { paddingTop: Math.max(insets.top, 10) + 8 }]}>

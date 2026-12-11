@@ -77,6 +77,10 @@ export interface UserSession {
   licenseExpiresAt?: string;
   assignedClasses?: string[] | string;
   assignedLessons?: string[] | string;
+  permissionsJson?: string;
+  permissions?: Record<string, any>;
+  isInstitutionAdmin?: boolean;
+  isIndependent?: boolean;
   affiliatedSchools?: AffiliatedSchool[];
 }
 
@@ -129,8 +133,40 @@ export async function clearAuthSession(): Promise<void> {
   await AsyncStorage.removeItem('active_teacher_name').catch(() => { });
 }
 
+const IMPERSONATION_BACKUP_KEY = '@ogretmen_ajanda_impersonator_backup';
+
+export interface ImpersonationBackup {
+  token: string;
+  user: UserSession;
+  role: string;
+  targetName: string;
+  targetRole: string;
+}
+
+export async function saveImpersonationBackup(backup: ImpersonationBackup): Promise<void> {
+  await AsyncStorage.setItem(IMPERSONATION_BACKUP_KEY, JSON.stringify(backup));
+}
+
+export async function getImpersonationBackup(): Promise<ImpersonationBackup | null> {
+  try {
+    const raw = await AsyncStorage.getItem(IMPERSONATION_BACKUP_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearImpersonationBackup(): Promise<void> {
+  await AsyncStorage.removeItem(IMPERSONATION_BACKUP_KEY).catch(() => { });
+}
+
+export function isLocalIndependentToken(token: string | null | undefined): boolean {
+  return token === 'independent_teacher_local' || token === 'independent_token';
+}
+
 export function isJwtExpired(token: string | null | undefined): boolean {
   if (!token || token === 'offline_token') return true;
+  if (isLocalIndependentToken(token)) return false;
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return false;
@@ -206,10 +242,9 @@ export async function pingSessionHeartbeat(): Promise<void> {
   if (now - lastPingTimestamp < 15 * 60 * 1000) return;
 
   const token = await getAuthToken();
-  if (!token || token === 'offline_token' || isJwtExpired(token)) return;
-
+  if (!token || token === 'offline_token' || isLocalIndependentToken(token) || isJwtExpired(token)) return;
   const session = await getActiveUserSession();
-  if (!session?.userId) return;
+  if (!session?.userId || session?.isIndependent) return;
 
   lastPingTimestamp = now;
   try {
@@ -235,9 +270,38 @@ export async function apiRequest<T = any>(
 
     const devInfo = getClientDeviceInfo();
     headers['X-Client-Device'] = devInfo.device;
-    headers['X-Client-Platform'] = devInfo.platform;
+    headers['X-Client-Platform'] = devInfo.platform
+      .replace(/ı/g, 'i')
+      .replace(/İ/g, 'I')
+      .replace(/ğ/g, 'g')
+      .replace(/Ğ/g, 'G')
+      .replace(/ü/g, 'u')
+      .replace(/Ü/g, 'U')
+      .replace(/ş/g, 's')
+      .replace(/Ş/g, 'S')
+      .replace(/ö/g, 'o')
+      .replace(/Ö/g, 'O')
+      .replace(/ç/g, 'c')
+      .replace(/Ç/g, 'C')
+      .replace(/[^\x20-\x7E]/g, '');
 
-    if (token && token !== 'offline_token') {
+    if (isLocalIndependentToken(token)) {
+      const cleanEp = endpoint.replace(/^\/+/, '').toLowerCase();
+      const isPublicEndpoint =
+        cleanEp.startsWith('version') ||
+        cleanEp.startsWith('auth/login') ||
+        cleanEp.startsWith('auth/student-login') ||
+        cleanEp.startsWith('auth/lookup-institution') ||
+        cleanEp.startsWith('health');
+      if (!isPublicEndpoint) {
+        return {
+          success: false,
+          error: 'Bağımsız yerel modda sunucu bağlantısı kullanılmaz.',
+        };
+      }
+    }
+
+    if (token && token !== 'offline_token' && !isLocalIndependentToken(token)) {
       if (isJwtExpired(token)) {
         await clearAuthSession();
         if (Platform.OS === 'web' && typeof window !== 'undefined') {
@@ -286,6 +350,12 @@ export async function apiRequest<T = any>(
         console.error(`[API HATA ${response.status}] ${method} ${url}:`, data?.message || data?.rawText || 'Detaysız yanıt');
       }
       if (response.status === 401) {
+        if (isLocalIndependentToken(token)) {
+          return {
+            success: false,
+            error: 'Bağımsız yerel modda sunucu oturumu gerekmez.',
+          };
+        }
         // Oturum süresi dolmuş veya token geçersiz
         await clearAuthSession();
         if (Platform.OS === 'web' && typeof window !== 'undefined') {

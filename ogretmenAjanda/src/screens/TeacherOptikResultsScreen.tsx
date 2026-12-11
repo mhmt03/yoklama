@@ -11,6 +11,7 @@ export const TeacherOptikResultsScreen: React.FC = () => {
   const navigation = useNavigation<any>();
   const insets = useSafeAreaInsets();
   const [schoolId, setSchoolId] = React.useState<string | undefined>(undefined);
+  const [canUseMgtest, setCanUseMgtest] = React.useState<boolean>(false);
 
   React.useEffect(() => {
     (async () => {
@@ -18,6 +19,8 @@ export const TeacherOptikResultsScreen: React.FC = () => {
       const session = await getActiveUserSession();
       const resolvedId = active?.id || session?.schoolId || session?.affiliatedSchools?.[0]?.id;
       if (resolvedId) setSchoolId(String(resolvedId));
+      const perms = (session as any)?.permissions || {};
+      setCanUseMgtest(Boolean(perms['optik.mgtest']));
     })();
   }, []);
 
@@ -43,7 +46,7 @@ export const TeacherOptikResultsScreen: React.FC = () => {
         contentContainerStyle={{ padding: 14, paddingBottom: insets.bottom + 24 }}
         keyboardShouldPersistTaps="handled"
       >
-        <OptikModuleView schoolId={schoolId} mode="teacher" />
+        <OptikModuleView schoolId={schoolId} mode="teacher" canUseMgtest={canUseMgtest} />
       </ScrollView>
     </View>
   );

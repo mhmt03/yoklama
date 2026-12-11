@@ -14,6 +14,7 @@ import {
   Linking,
   Platform,
   InteractionManager,
+  useWindowDimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,7 +25,8 @@ import * as Sharing from 'expo-sharing';
 import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import { Colors } from '../theme/colors';
 import { getActiveTeacherName } from '../utils/roleService';
-import { apiRequest, DEFAULT_API_URL, clearAuthSession, getActiveUserSession, getAuthToken } from '../services/apiClient';
+import { apiRequest, DEFAULT_API_URL, clearAuthSession, getActiveUserSession, getAuthToken, saveAuthToken, updateActiveUserSession } from '../services/apiClient';
+import { resolveEffectivePermissions, loadSavedPermissionPresets } from '../utils/permissionCatalog';
 import {
   parseMasterScheduleWithAi,
   saveMasterScheduleToServer,
@@ -134,7 +136,13 @@ import { MessagesTabView } from './schoolAdmin/tabs/MessagesTabView';
 import { AiSettingsTabView } from './schoolAdmin/tabs/AiSettingsTabView';
 import { ReportsTabView } from './schoolAdmin/tabs/ReportsTabView';
 import { RadarTabView } from './schoolAdmin/tabs/RadarTabView';
+import { WhoTeachesTabView } from './schoolAdmin/tabs/WhoTeachesTabView';
 import { DutyAssignmentTabView } from './schoolAdmin/tabs/DutyAssignmentTabView';
+import { SingleLessonDutyTabView } from './schoolAdmin/tabs/SingleLessonDutyTabView';
+import { DutyStatsTabView } from './schoolAdmin/tabs/DutyStatsTabView';
+import { YearTransitionTabView } from './schoolAdmin/tabs/YearTransitionTabView';
+import { AlumniTabView } from './schoolAdmin/tabs/AlumniTabView';
+import { AcademicYearItem, fetchAcademicYears } from '../services/academicYearService';
 import { TeacherAndClassModals } from './schoolAdmin/modals/TeacherAndClassModals';
 import { ScheduleAndSchoolModals } from './schoolAdmin/modals/ScheduleAndSchoolModals';
 import { LessonPlanAndExcelModals } from './schoolAdmin/modals/LessonPlanAndExcelModals';
@@ -152,6 +160,14 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
   const [selectedSchool, setSelectedSchool] = useState<any>(null);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('radar');
+  const scrollViewRef = useRef<ScrollView>(null);
+
+  // Eğitim-Öğretim Yılı & Arşiv Modu Durumu
+  const [academicYears, setAcademicYears] = useState<AcademicYearItem[]>([]);
+  const [activeAcademicYear, setActiveAcademicYear] = useState<string>('2026-2027');
+  const [viewingAcademicYear, setViewingAcademicYear] = useState<string>('2026-2027');
+  const [yearPickerVisible, setYearPickerVisible] = useState(false);
+  const [loadingArchiveYear, setLoadingArchiveYear] = useState(false);
 
   const [loading, setLoading] = useState(true);
 
@@ -163,11 +179,51 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
 
   const [currentUserSession, setCurrentUserSession] = useState<any>(null);
 
+  const { width: windowWidth } = useWindowDimensions();
+  const isWideDesktopHeader = Platform.OS === 'web' && windowWidth >= 1180;
+
   const isStaff = currentUserSession?.role === 'STAFF' || (currentUserSession?.role === 'SCHOOL_ADMIN' && !!currentUserSession?.schoolId && !currentUserSession?.isInstitutionAdmin);
+
+  const rawSessionPerms = useMemo(() => {
+    const p = currentUserSession?.permissions || currentUserSession?.permissionsJson;
+    if (!p) return {};
+    if (typeof p === 'string') {
+      try { return JSON.parse(p) || {}; } catch { return {}; }
+    }
+    return typeof p === 'object' ? p : {};
+  }, [currentUserSession]);
+
+  const isSuperAdminSession = ['SUPERADMIN', 'SUPER_ADMIN'].includes(String(currentUserSession?.role || '').toUpperCase());
+  const isAdminRoleSession = ['SCHOOL_ADMIN', 'INSTITUTION_ADMIN', 'SUPERADMIN', 'SUPER_ADMIN'].includes(
+    String(currentUserSession?.role || '').toUpperCase()
+  );
+
+  // Süper Admin tarafından yönetilen kritik admin yetkileri (varsayılan: açık, false ise kapalı)
+  const adminCaps = useMemo(() => ({
+    manageAdmins: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.manageAdmins'] !== false),
+    managePermissions: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.managePermissions'] !== false),
+    backups: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.backups'] !== false),
+    auditLogs: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.auditLogs'] !== false),
+    impersonate: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.impersonate'] !== false),
+    yearTransition: isSuperAdminSession || (isAdminRoleSession && rawSessionPerms['adminCap.yearTransition'] !== false),
+  }), [isSuperAdminSession, isAdminRoleSession, rawSessionPerms]);
+
+  const canImpersonate = adminCaps.impersonate;
+
+  const effectivePermissions = useMemo(
+    () =>
+      resolveEffectivePermissions(
+        currentUserSession?.role,
+        currentUserSession?.permissions || currentUserSession?.permissionsJson,
+        currentUserSession?.isInstitutionAdmin
+      ),
+    [currentUserSession]
+  );
 
   const adminDisplayName = currentUserSession?.fullName || currentUserSession?.username || '';
 
   const [permissionsModalVisible, setPermissionsModalVisible] = useState(false);
+  const [permissionsModalInitialTab, setPermissionsModalInitialTab] = useState<'admins' | 'teachers' | 'templates'>('admins');
 
   const [teachers, setTeachers] = useState<any[]>([]);
 
@@ -281,6 +337,14 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
 
   const [studentLocalQuizzes, setStudentLocalQuizzes] = useState<any[]>([]);
 
+  const [studentClassicExams, setStudentClassicExams] = useState<any[]>([]);
+
+  const [classClassicExams, setClassClassicExams] = useState<any[]>([]);
+
+  const [loadingClassClassicExams, setLoadingClassClassicExams] = useState(false);
+
+  const [classModalViewMode, setClassModalViewMode] = useState<'students' | 'exams'>('students');
+
   const [logs, setLogs] = useState<any[]>([]);
 
   const [loadingLogs, setLoadingLogs] = useState(false);
@@ -297,7 +361,9 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
 
   const [selectedLogAction, setSelectedLogAction] = useState<string>('all');
 
-  const [selectedLogTime, setSelectedLogTime] = useState<'all' | 'today' | 'last7' | 'month'>('all');
+  const [selectedLogTime, setSelectedLogTime] = useState<'all' | 'today' | 'last7' | 'month' | 'custom'>('all');
+  const [logCustomStartDate, setLogCustomStartDate] = useState<string>('');
+  const [logCustomEndDate, setLogCustomEndDate] = useState<string>('');
   const [selectedLogDevice, setSelectedLogDevice] = useState<'all' | 'pc' | 'mobil'>('all');
 
   const [logSearch, setLogSearch] = useState('');
@@ -517,6 +583,7 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
   const [cachedScheduleDoc, setCachedScheduleDoc] = useState<CachedScheduleDocInfo | null>(null);
 
   const [cachedScheduleDraft, setCachedScheduleDraft] = useState<ParsedScheduleResult | null>(null);
+  const [dutySubMode, setDutySubMode] = useState<'single_lesson' | 'all_day' | 'stats'>('all_day');
 
   const [reScanningTeacher, setReScanningTeacher] = useState(false);
 
@@ -854,6 +921,10 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
   const [savingDuty, setSavingDuty] = useState(false);
 
   const [importingDutyExcel, setImportingDutyExcel] = useState(false);
+  const [dutyExcelMappingModalVisible, setDutyExcelMappingModalVisible] = useState(false);
+  const [pendingDutyExcelBatch, setPendingDutyExcelBatch] = useState<any[]>([]);
+  const [dutyExcelUnknownNames, setDutyExcelUnknownNames] = useState<string[]>([]);
+  const [dutyExcelMapping, setDutyExcelMapping] = useState<Record<string, string>>({});
 
   const [downloadingDutyTemplate, setDownloadingDutyTemplate] = useState(false);
 
@@ -1083,11 +1154,29 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
 
   const [singleStudentPdfModalVisible, setSingleStudentPdfModalVisible] = useState(false);
 
+  const [singleStudentSourceModalVisible, setSingleStudentSourceModalVisible] = useState(false);
+
   const [singleStudentPdfTarget, setSingleStudentPdfTarget] = useState<any>(null);
 
   const [singleStudentPdfSearch, setSingleStudentPdfSearch] = useState('');
 
   const [singleStudentPdfUploading, setSingleStudentPdfUploading] = useState(false);
+
+  const [pdfRegionModalVisible, setPdfRegionModalVisible] = useState(false);
+
+  const [pdfRegionSession, setPdfRegionSession] = useState<any>(null);
+
+  const [pdfRegionPage, setPdfRegionPage] = useState(1);
+
+  const [pdfRegionPreviewUrl, setPdfRegionPreviewUrl] = useState<string | null>(null);
+
+  const [pdfRegionBox, setPdfRegionBox] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+
+  const [pdfRegionUseAi, setPdfRegionUseAi] = useState(true);
+
+  const [pdfRegionExtracting, setPdfRegionExtracting] = useState(false);
+
+  const [pdfRegionStatusText, setPdfRegionStatusText] = useState('');
 
   const serverBaseUrl = DEFAULT_API_URL.replace(/\/api\/?$/, '');
 
@@ -1403,6 +1492,76 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     });
   }, [students, studentSearch, selectedClassFilter, selectedGradeFilter]);
 
+  const handleImpersonateUser = async (
+    targetType: 'TEACHER' | 'STAFF' | 'STUDENT' | 'PARENT',
+    targetId: string,
+    displayName: string
+  ) => {
+    if (!selectedSchool?.id || !canImpersonate) return;
+    try {
+      const res = await apiRequest<any>('auth/impersonate', 'POST', {
+        targetId,
+        targetType,
+        schoolId: selectedSchool.id,
+      });
+      if (!res.success || !res.data?.token) {
+        Alert.alert('Hata', res.error || 'Kullanıcı oturumuna geçiş yapılamadı.');
+        return;
+      }
+      const d = res.data;
+      const { getAuthToken, getActiveUserSession, saveImpersonationBackup } = await import('../services/apiClient');
+      const { getActiveUserRole, setActiveTeacherName } = await import('../utils/roleService');
+      const prevToken = await getAuthToken();
+      const prevUser = await getActiveUserSession();
+      const prevRole = await getActiveUserRole();
+      if (prevToken && prevUser) {
+        await saveImpersonationBackup({
+          token: prevToken,
+          user: prevUser,
+          role: prevRole || 'admin',
+          targetName: d.fullName || displayName,
+          targetRole: String(d.role || targetType).toUpperCase(),
+        });
+      }
+
+      await saveAuthToken(d.token, {
+        userId: d.userId,
+        username: d.username,
+        fullName: d.fullName,
+        role: d.role,
+        schoolId: d.schoolId,
+        schoolCode: d.schoolCode,
+        schoolName: d.schoolName,
+        customerId: d.customerId,
+        relationId: d.relationId,
+        geminiApiKey: d.geminiApiKey,
+        licenseExpiresAt: d.licenseExpiresAt,
+        assignedClasses: d.assignedClassesJson,
+        assignedLessons: d.assignedLessonsJson,
+        permissionsJson: d.permissionsJson,
+        isInstitutionAdmin: d.isInstitutionAdmin,
+        affiliatedSchools: d.affiliatedSchools,
+      });
+      const roleMap: Record<string, any> = {
+        TEACHER: 'teacher',
+        STAFF: 'staff',
+        STUDENT: 'student',
+        PARENT: 'parent',
+      };
+      const nextRole = roleMap[String(d.role || targetType).toUpperCase()] || 'teacher';
+      if (nextRole === 'teacher' && (d.fullName || displayName)) {
+        await setActiveTeacherName(d.fullName || displayName);
+      }
+      if (onRoleChange) {
+        await onRoleChange(nextRole);
+      } else {
+        Alert.alert('Bilgi', `${displayName} kullanıcısı olarak oturum açıldı.`);
+      }
+    } catch (err: any) {
+      Alert.alert('Hata', err?.message || 'Kullanıcıya geçiş sırasında hata oluştu.');
+    }
+  };
+
   const ctx: SchoolAdminCtx = {
     navigation,
     onRoleChange,
@@ -1426,6 +1585,8 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     adminDisplayName,
     permissionsModalVisible,
     setPermissionsModalVisible,
+    permissionsModalInitialTab,
+    setPermissionsModalInitialTab,
     teachers,
     setTeachers,
     studentVisibleCount,
@@ -1534,6 +1695,14 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     setStudentLocalGrades,
     studentLocalQuizzes,
     setStudentLocalQuizzes,
+    studentClassicExams,
+    setStudentClassicExams,
+    classClassicExams,
+    setClassClassicExams,
+    loadingClassClassicExams,
+    setLoadingClassClassicExams,
+    classModalViewMode,
+    setClassModalViewMode,
     logs,
     setLogs,
     loadingLogs,
@@ -1552,6 +1721,10 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     setSelectedLogAction,
     selectedLogTime,
     setSelectedLogTime,
+    logCustomStartDate,
+    setLogCustomStartDate,
+    logCustomEndDate,
+    setLogCustomEndDate,
     selectedLogDevice,
     setSelectedLogDevice,
     logSearch,
@@ -1963,6 +2136,14 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     setSavingDuty,
     importingDutyExcel,
     setImportingDutyExcel,
+    dutyExcelMappingModalVisible,
+    setDutyExcelMappingModalVisible,
+    pendingDutyExcelBatch,
+    setPendingDutyExcelBatch,
+    dutyExcelUnknownNames,
+    setDutyExcelUnknownNames,
+    dutyExcelMapping,
+    setDutyExcelMapping,
     downloadingDutyTemplate,
     setDownloadingDutyTemplate,
     allKnownDutyPlaces,
@@ -2038,12 +2219,30 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     setPhotoPickerSearch,
     singleStudentPdfModalVisible,
     setSingleStudentPdfModalVisible,
+    singleStudentSourceModalVisible,
+    setSingleStudentSourceModalVisible,
     singleStudentPdfTarget,
     setSingleStudentPdfTarget,
     singleStudentPdfSearch,
     setSingleStudentPdfSearch,
     singleStudentPdfUploading,
     setSingleStudentPdfUploading,
+    pdfRegionModalVisible,
+    setPdfRegionModalVisible,
+    pdfRegionSession,
+    setPdfRegionSession,
+    pdfRegionPage,
+    setPdfRegionPage,
+    pdfRegionPreviewUrl,
+    setPdfRegionPreviewUrl,
+    pdfRegionBox,
+    setPdfRegionBox,
+    pdfRegionUseAi,
+    setPdfRegionUseAi,
+    pdfRegionExtracting,
+    setPdfRegionExtracting,
+    pdfRegionStatusText,
+    setPdfRegionStatusText,
     serverBaseUrl,
     exportingReportType,
     setExportingReportType,
@@ -2096,7 +2295,11 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     filteredSlotTeachers,
     tabPressTimestampRef,
     filteredTeachers,
-    filteredStudents
+    filteredStudents,
+    effectivePermissions,
+    canImpersonate,
+    adminCaps,
+    handleImpersonateUser,
   };
 
   Object.assign(ctx, createScheduleAndBatchHandlers(ctx));
@@ -2113,6 +2316,7 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     handleSelectSchool,
     handleCopyCode,
     handleManualSyncSnapshot,
+    handleAutoSyncSnapshot,
     loadAllSchedules,
     loadScheduleStats,
     loadDuties
@@ -2133,11 +2337,96 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
     };
   }, [aiParsing]);
 
+  const autoSyncRef = useRef(handleAutoSyncSnapshot);
+  autoSyncRef.current = handleAutoSyncSnapshot;
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !selectedSchool?.id) return;
+    const interval = setInterval(() => {
+      autoSyncRef.current?.();
+    }, 15 * 60 * 1000); // Web arayüzünde 15 dakikada bir sessiz veri güncelleme
+    return () => clearInterval(interval);
+  }, [selectedSchool?.id]);
+
   useEffect(() => {
     if (activeTab === 'messages' && selectedSchool?.id) {
       loadSchoolMessages(String(selectedSchool.id));
     }
   }, [activeTab, selectedSchool?.id]);
+
+  // Okul seçildiğinde eğitim-öğretim yıllarını yükle
+  useEffect(() => {
+    if (!selectedSchool?.id) return;
+    fetchAcademicYears(String(selectedSchool.id))
+      .then((res) => {
+        if (res.success && res.data) {
+          setAcademicYears(res.data.years || []);
+          const act = res.data.activeAcademicYear || '2026-2027';
+          setActiveAcademicYear(act);
+          setViewingAcademicYear(act);
+        }
+      })
+      .catch(() => { });
+  }, [selectedSchool?.id]);
+
+  const canViewArchiveYears =
+    !isStaff ||
+    Boolean(effectivePermissions?.['arsiv.view']) ||
+    Boolean((effectivePermissions as any)?.canViewPastAcademicYears);
+
+  const isArchiveMode =
+    Boolean(viewingAcademicYear) &&
+    Boolean(activeAcademicYear) &&
+    viewingAcademicYear !== activeAcademicYear;
+
+  const handleSelectViewingYear = async (yearCode: string) => {
+    setYearPickerVisible(false);
+    if (!selectedSchool?.id) return;
+    if (yearCode === activeAcademicYear) {
+      setViewingAcademicYear(activeAcademicYear);
+      await loadSchools();
+      return;
+    }
+    if (!canViewArchiveYears) {
+      Alert.alert('Yetki Gerekli', 'Geçmiş eğitim-öğretim yılları arşivini görüntüleme yetkiniz bulunmamaktadır.');
+      return;
+    }
+    setLoadingArchiveYear(true);
+    try {
+      const snap = await fetchAndCacheSchoolSnapshot(String(selectedSchool.id), yearCode);
+      if (snap) {
+        setViewingAcademicYear(yearCode);
+        setClasses(
+          (snap.classes || []).map((c: any) => ({
+            id: c.id,
+            grade: c.grade,
+            section: c.section,
+            className: c.className || `${c.grade}-${c.section}`,
+            academicYear: yearCode,
+          }))
+        );
+        setStudents(
+          (snap.students || []).map((s: any) => ({
+            id: s.id,
+            studentNumber: s.studentNumber,
+            fullName: s.fullName,
+            grade: s.grade,
+            section: s.section,
+            photoPath: s.photoPath,
+            parentName: s.parentName,
+            parentPhone: s.parentPhone,
+            studentPhone: s.studentPhone,
+          }))
+        );
+        setAllSchoolSchedules(snap.schedules || []);
+        setDutiesList(snap.duties || []);
+      } else {
+        Alert.alert('Uyarı', `${yearCode} dönemi verileri alınamadı.`);
+      }
+    } finally {
+      setLoadingArchiveYear(false);
+    }
+  };
 
   useEffect(() => {
     const elapsed = tabPressTimestampRef.current > 0 ? (Date.now() - tabPressTimestampRef.current) : 0;
@@ -2160,6 +2449,7 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
   }, [studentSearch, selectedClassFilter, activeTab]);
 
   useEffect(() => {
+    loadSavedPermissionPresets().catch(() => { });
     loadSchools();
     getActiveUserSession().then(async (session: any) => {
       const role = (session?.role || '').toUpperCase();
@@ -2169,23 +2459,200 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
         if (onRoleChange) onRoleChange(null);
         return;
       }
-      if (session) setCurrentUserSession(session);
+      if (session) {
+        setCurrentUserSession(session);
+        // Sunucudan en güncel yetki matrisini senkronize et
+        apiRequest<any>('permissions/me', 'GET')
+          .then(async (meRes) => {
+            if (meRes.success && meRes.data) {
+              const updated = await updateActiveUserSession((prev) => ({
+                ...prev,
+                role: meRes.data.role || prev.role,
+                permissionsJson: meRes.data.permissionsJson ?? prev.permissionsJson,
+                permissions: meRes.data.permissions ?? prev.permissions,
+              }));
+              if (updated) setCurrentUserSession(updated);
+            }
+          })
+          .catch(() => { });
+      }
     });
   }, []);
 
-  return (
-    <SafeAreaView style={styles.container}>
-      {/* 📌 Sabit Minimal Üst Çubuk (Sadece Sistemden Çıkış, Hamburger Menü ve Yetkiler Butonları) */}
-      <View style={styles.fixedTopBar}>
-        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center' }}>
-          <View style={styles.fixedBrandDot} />
-          <Text style={styles.fixedBrandText} numberOfLines={1}>
-            {selectedSchool?.name || 'Okul İdaresi'}
+  const renderAdminPanelControls = (compactInline: boolean = false) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        flexWrap: compactInline ? 'nowrap' : 'wrap',
+        gap: compactInline ? 6 : 8,
+        flexShrink: 1,
+      }}
+    >
+      <Text style={[styles.headeerTitle, { fontSize: compactInline ? 11.5 : 12 }]} numberOfLines={1}>
+        {isStaff ? '🛡️ Okul İdarecisi Paneli' : 'Yönetim Paneli'}
+      </Text>
+      {adminDisplayName ? (
+        <View style={styles.headerAdminPill}>
+          <Ionicons name="person-circle" size={11} color="#4F46E5" />
+          <Text style={styles.headerAdminPillText} numberOfLines={1}>
+            {adminDisplayName}
           </Text>
         </View>
+      ) : null}
+      <TouchableOpacity
+        style={[styles.headerSchoolDropdownBtn, { marginTop: 0, maxWidth: compactInline ? 210 : undefined }]}
+        onPress={() => setSchoolSelectModalVisible(true)}
+        activeOpacity={0.7}
+      >
+        {selectedSchool?.logoPath ? (
+          <Image
+            source={{ uri: `${DEFAULT_API_URL.replace(/\/api\/?$/, '')}${selectedSchool.logoPath}` }}
+            style={{ width: 18, height: 18, borderRadius: 4, resizeMode: 'contain' }}
+          />
+        ) : (
+          <Ionicons name="business" size={13} color="#4F46E5" />
+        )}
+        <Text style={styles.headerSchoolDropdownText} numberOfLines={1}>
+          {selectedSchool?.name || 'Okul Seçiniz'}
+        </Text>
+        <Ionicons name="chevron-down" size={13} color="#4F46E5" />
+      </TouchableOpacity>
 
-        {/* Sağ Butonlar: Yetkiler, Çıkış ve Menü */}
+      {/* 📅 Eğitim-Öğretim Yılı Seçici / Arşiv Modu Butonu */}
+      <TouchableOpacity
+        onPress={() => {
+          if (!canViewArchiveYears) {
+            Alert.alert('Bilgi', `Aktif Dönem: ${activeAcademicYear}. Geçmiş yılları görüntüleme yetkisi tanımlı değil.`);
+            return;
+          }
+          setYearPickerVisible(true);
+        }}
+        activeOpacity={0.7}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 5,
+          backgroundColor: isArchiveMode ? '#FEF3C7' : '#EEF2FF',
+          borderWidth: 1,
+          borderColor: isArchiveMode ? '#F59E0B' : '#C7D2FE',
+          paddingHorizontal: compactInline ? 8 : 10,
+          paddingVertical: 5,
+          borderRadius: 10,
+        }}
+      >
+        <Ionicons name="calendar-outline" size={13} color={isArchiveMode ? '#B45309' : '#4F46E5'} />
+        <Text style={{ fontSize: 12, fontWeight: '800', color: isArchiveMode ? '#92400E' : '#3730A3' }}>
+          {viewingAcademicYear || activeAcademicYear}
+        </Text>
+        {canViewArchiveYears && (
+          <Ionicons name="chevron-down" size={12} color={isArchiveMode ? '#B45309' : '#4F46E5'} />
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+
+  return (
+    <SafeAreaView style={styles.container}>
+      {/* 📌 Sabit Minimal Üst Çubuk (Geniş Masaüstünde İdareci/Dönem Kartını İçine Alır) */}
+      <View style={styles.fixedTopBar}>
+        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          <TouchableOpacity
+            style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 4, flexShrink: 1 }}
+            onPress={() => {
+              setActiveTab('radar');
+              if (allSchoolSchedules.length === 0) {
+                loadAllSchedules();
+              }
+              if (dutiesList.length === 0) {
+                loadDuties();
+              }
+              scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+            }}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Ana Sayfaya Dön"
+          >
+            <View style={styles.fixedBrandDot} />
+            <Text style={styles.fixedBrandText} numberOfLines={1}>
+              {selectedSchool?.name || 'Okul İdaresi'}
+            </Text>
+          </TouchableOpacity>
+
+          {isWideDesktopHeader && (
+            <>
+              <View style={{ width: 1, height: 20, backgroundColor: '#E2E8F0' }} />
+              {renderAdminPanelControls(true)}
+            </>
+          )}
+        </View>
+
+        {/* Sağ Butonlar: Verileri Güncelle, Çıkış ve Menü */}
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          {selectedSchool && (
+            <TouchableOpacity
+              onPress={handleManualSyncSnapshot}
+              disabled={syncingSnapshot}
+              style={[
+                styles.hamburgerBtn,
+                {
+                  backgroundColor: '#4F46E5',
+                  borderColor: '#4338CA',
+                  flexDirection: 'row',
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  width: 'auto',
+                },
+              ]}
+              activeOpacity={0.75}
+              accessibilityLabel="Verileri Güncelle"
+            >
+              {syncingSnapshot ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Ionicons name="sync" size={15} color="#FFFFFF" />
+              )}
+              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#FFFFFF' }}>
+                {syncingSnapshot ? 'Eşitleniyor...' : 'Verileri Güncelle'}
+              </Text>
+            </TouchableOpacity>
+          )}
+          {onRoleChange && currentUserSession?.role !== 'SUPERADMIN' && (
+            <TouchableOpacity
+              onPress={async () => {
+                try {
+                  const displayName = currentUserSession?.fullName || currentUserSession?.username || '';
+                  const { setActiveUserRole, setActiveTeacherName } = await import('../utils/roleService');
+                  if (displayName) {
+                    await setActiveTeacherName(displayName);
+                  }
+                  await setActiveUserRole('teacher');
+                  await onRoleChange('teacher');
+                } catch (e: any) {
+                  Alert.alert('Hata', e?.message || 'Öğretmen moduna geçilemedi.');
+                }
+              }}
+              style={[
+                styles.hamburgerBtn,
+                {
+                  backgroundColor: '#ECFDF5',
+                  borderColor: '#A7F3D0',
+                  flexDirection: 'row',
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  width: 'auto',
+                },
+              ]}
+              activeOpacity={0.75}
+              accessibilityLabel="Öğretmen Moduna Geç"
+            >
+              <Ionicons name="school-outline" size={15} color="#059669" />
+              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#047857' }}>
+                Öğretmen Modu
+              </Text>
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity
             onPress={handleLogout}
             style={[styles.hamburgerBtn, { backgroundColor: '#FEE2E2', borderColor: '#FCA5A5' }]}
@@ -2207,229 +2674,60 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
       </View>
 
       <ScrollView
+        ref={scrollViewRef}
         contentContainerStyle={styles.scrollContent}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); loadSchools(); }} />}
       >
-        {/* 📜 Sayfa İle Birlikte Kayan İdareci Başlık & Okul Dropdown Paneli */}
-        <View style={styles.scrollableHeaderCard}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, flex: 1 }}>
-            <Text style={styles.headerTitle}>
-              {isStaff ? '🛡️ Okul İdarecisi Paneli' : 'Okul Yönetim Paneli'}
-            </Text>
-            {adminDisplayName ? (
-              <View style={styles.headerAdminPill}>
-                <Ionicons name="person-circle" size={13} color="#4F46E5" />
-                <Text style={styles.headerAdminPillText} numberOfLines={1}>
-                  {adminDisplayName}
-                </Text>
-              </View>
-            ) : null}
-            <TouchableOpacity
-              style={[styles.headerSchoolDropdownBtn, { marginTop: 0 }]}
-              onPress={() => setSchoolSelectModalVisible(true)}
-              activeOpacity={0.7}
-            >
-              <Ionicons name="business" size={13} color="#4F46E5" />
-              <Text style={styles.headerSchoolDropdownText} numberOfLines={1}>
-                {selectedSchool?.name || 'Okul Seçiniz'}
+        {/* 📜 Sayfa İle Birlikte Kayan İdareci Başlık & Okul Dropdown Paneli (Geniş Masaüstünde Üst Çubukta Gösterilir) */}
+        {!isWideDesktopHeader && (
+          <View style={styles.scrollableHeaderCard}>
+            <View style={{ flex: 1 }}>
+              {renderAdminPanelControls(false)}
+            </View>
+          </View>
+        )}
+
+        {/* 📁 Arşiv Modu Uyarı Şeridi */}
+        {isArchiveMode && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              backgroundColor: '#FEF3C7',
+              borderWidth: 1,
+              borderColor: '#F59E0B',
+              borderRadius: 12,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              marginBottom: 10,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Ionicons name="archive" size={16} color="#B45309" />
+              <Text style={{ fontSize: 12, fontWeight: '800', color: '#92400E', flex: 1 }}>
+                Arşiv Modu (Salt Okunur): {viewingAcademicYear} dönemi verilerini görüntülüyorsunuz.
               </Text>
-              <Ionicons name="chevron-down" size={13} color="#4F46E5" />
+            </View>
+            <TouchableOpacity
+              onPress={() => handleSelectViewingYear(activeAcademicYear)}
+              style={{ backgroundColor: '#B45309', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>Aktif Yıla Dön</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        )}
 
-        {/* 🏫 BİRLEŞTİRİLMİŞ OKUL VE ÖĞRETMEN BAĞLANTI KODU KARTI & SEKME ÇUBUĞU (Optik Modülünde Gizlenir) */}
+        {loadingArchiveYear && (
+          <ActivityIndicator size="small" color="#B45309" style={{ marginBottom: 8 }} />
+        )}
+
+        {/* 🏫 SEKME ÇUBUĞU (YUKARI TAŞINDI) VE KOMPAKT OKUL KODU / EŞİTLEME ŞERİDİ (Optik Modülünde Gizlenir) */}
         {activeTab !== 'optik' && (
           <>
-            <View style={styles.combinedSchoolCard}>
-              <View style={styles.schoolSelectorHeader}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-                  <Ionicons name="business" size={13} color="#4F46E5" />
-                  <Text style={styles.schoolSelectorLabel}>
-                    {isStaff ? 'YETKİLİ OLDUĞUNUZ OKULLAR' : 'YÖNETTİĞİNİZ OKULLAR'} {schools.length > 0 ? `(${schools.length})` : ''}
-                  </Text>
-                </View>
-
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  {!isStaff && selectedSchool && (
-                    <>
-                      <TouchableOpacity
-                        onPress={() => handleOpenEditSchool(selectedSchool)}
-                        style={styles.editSchoolSmallBtn}
-                        activeOpacity={0.7}
-                        accessibilityLabel="Seçili Okulu Düzenle"
-                      >
-                        <Ionicons name="pencil" size={12} color="#4F46E5" />
-                        <Text style={styles.editSchoolSmallBtnText}>Düzenle</Text>
-                      </TouchableOpacity>
-                      {schools.length > 1 && (
-                        <TouchableOpacity
-                          onPress={() => handleDeleteSchool(selectedSchool)}
-                          style={styles.deleteSchoolSmallBtn}
-                          activeOpacity={0.7}
-                          accessibilityLabel="Seçili Okulu Sil"
-                        >
-                          <Ionicons name="trash-outline" size={12} color="#DC2626" />
-                          <Text style={styles.deleteSchoolSmallBtnText}>Sil</Text>
-                        </TouchableOpacity>
-                      )}
-                    </>
-                  )}
-                  {!isStaff && (
-                    <TouchableOpacity
-                      onPress={() => setCreateModalVisible(true)}
-                      style={styles.addSchoolSmallBtn}
-                      activeOpacity={0.7}
-                    >
-                      <Ionicons name="add-circle" size={12} color="#166534" />
-                      {/* <Text style={styles.addSchoolSmallBtnText}>Yeni Okul</Text> */}
-                    </TouchableOpacity>
-                  )}
-                </View>
-              </View>
-
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.schoolChipsScroll}>
-                {schools.map((s: any) => {
-                  const isSelected = selectedSchool?.id === s.id;
-                  return (
-                    <TouchableOpacity
-                      key={s.id}
-                      onPress={() => handleSelectSchool(s)}
-                      style={[styles.schoolChip, isSelected && styles.schoolChipSelected]}
-                      activeOpacity={0.8}
-                    >
-                      <Ionicons name={isSelected ? "checkmark-circle" : "business-outline"} size={13} color={isSelected ? "#fff" : "#4F46E5"} />
-                      <Text style={[styles.schoolChipText, isSelected && styles.schoolChipTextSelected]}>
-                        {s.name}
-                      </Text>
-                      <View style={[styles.schoolCodeTag, isSelected && styles.schoolCodeTagSelected]}>
-                        <Text style={[styles.schoolCodeTagText, isSelected && styles.schoolCodeTagTextSelected]}>
-                          {s.code}
-                        </Text>
-                      </View>
-                      {!isStaff && (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginLeft: 2 }}>
-                          <TouchableOpacity
-                            onPress={(e: any) => {
-                              e.stopPropagation?.();
-                              handleOpenEditSchool(s);
-                            }}
-                            style={{ padding: 3, borderRadius: 4, backgroundColor: isSelected ? 'rgba(255,255,255,0.25)' : '#E2E8F0' }}
-                            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                            accessibilityLabel={`${s.name} Düzenle`}
-                          >
-                            <Ionicons name="pencil" size={11} color={isSelected ? '#fff' : '#4F46E5'} />
-                          </TouchableOpacity>
-                          {schools.length > 1 && (
-                            <TouchableOpacity
-                              onPress={(e: any) => {
-                                e.stopPropagation?.();
-                                handleDeleteSchool(s);
-                              }}
-                              style={{ padding: 3, borderRadius: 4, backgroundColor: isSelected ? 'rgba(255,255,255,0.25)' : '#FEE2E2' }}
-                              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                              accessibilityLabel={`${s.name} Sil`}
-                            >
-                              <Ionicons name="trash-outline" size={11} color={isSelected ? '#fff' : '#DC2626'} />
-                            </TouchableOpacity>
-                          )}
-                        </View>
-                      )}
-                    </TouchableOpacity>
-                  );
-                })}
-                {!isStaff && schools.length === 0 && (
-                  <TouchableOpacity
-                    onPress={() => setCreateModalVisible(true)}
-                    style={[styles.schoolChip, { borderColor: '#166534', backgroundColor: '#F0FDF4' }]}
-                  >
-                    <Ionicons name="add" size={14} color="#166534" />
-                    <Text style={[styles.schoolChipText, { color: '#166534' }]}>Henüz Okul Yok - İlk Okulu Ekle</Text>
-                  </TouchableOpacity>
-                )}
-              </ScrollView>
-
-              {/* Entegre Öğretmen Bağlantı Kodu Şeridi */}
-              {selectedSchool && (
-                <View style={[styles.integratedCodeSection, !isStaff && { marginTop: 8 }]}>
-                  <View style={styles.integratedCodeLeft}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                      <Ionicons name="key" size={11} color="#4F46E5" />
-                      <Text style={styles.integratedCodeLabel}>ÖĞRETMEN BAĞLANTI KODU</Text>
-                    </View>
-                    <Text style={styles.integratedCodeValue}>{selectedSchool.code}</Text>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.integratedCopyBtn}
-                    onPress={() => handleCopyCode(selectedSchool.code)}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons name="copy-outline" size={13} color="#4F46E5" />
-                    <Text style={styles.integratedCopyBtnText}>Kopyala</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-
-              {/* OFFLINE-FIRST VERİ EŞİTLEME ŞERİDİ */}
-              {selectedSchool && (
-                <View style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  backgroundColor: '#F8FAFC',
-                  borderWidth: 1,
-                  borderColor: '#E2E8F0',
-                  borderRadius: 10,
-                  paddingVertical: 7,
-                  paddingHorizontal: 12,
-                  marginTop: 6,
-                }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-                    <Ionicons name="cloud-done-outline" size={16} color="#059669" />
-                    <View>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#1E293B' }}>
-                          Yerel Çevrimdışı Bellek (0ms Hız)
-                        </Text>
-                        <View style={{ backgroundColor: '#E0E7FF', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
-                          <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#4338CA' }}>v{CURRENT_APP_VERSION}</Text>
-                        </View>
-                      </View>
-                      <Text style={{ fontSize: 10, color: '#64748B' }}>
-                        Son Eşitleme: {formatSyncTime(lastSyncTime)} • Kod: {CURRENT_VERSION_CODE}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <TouchableOpacity
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                      backgroundColor: '#4F46E5',
-                      paddingVertical: 6,
-                      paddingHorizontal: 11,
-                      borderRadius: 7,
-                    }}
-                    onPress={handleManualSyncSnapshot}
-                    disabled={syncingSnapshot}
-                    activeOpacity={0.7}
-                  >
-                    {syncingSnapshot ? (
-                      <ActivityIndicator size="small" color="#FFFFFF" />
-                    ) : (
-                      <Ionicons name="sync" size={13} color="#FFFFFF" />
-                    )}
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: '#FFFFFF' }}>
-                      {syncingSnapshot ? 'Eşitleniyor...' : 'Verileri Güncelle'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-            </View>
-
             {/* Sekme Seçim Çubuğu (Yalnızca Günlük Çekirdek Sekmeler) */}
-            <View style={styles.tabsContainer}>
+            <View style={[styles.tabsContainer, { marginTop: 0, marginBottom: 10 }]}>
               <TouchableOpacity
                 style={[styles.tabButton, activeTab === 'teachers' && styles.tabButtonActive]}
                 onPress={() => setActiveTab('teachers')}
@@ -2485,7 +2783,23 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
               >
                 <Ionicons name="compass" size={15} color={activeTab === 'radar' ? '#4F46E5' : '#64748B'} />
                 <Text style={[styles.tabButtonText, activeTab === 'radar' && styles.tabButtonTextActive]}>
-                  📍 Canlı Radar & Nöbet
+                  Canlı Radar & Nöbet
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.tabButton, activeTab === 'who_teaches' && styles.tabButtonActive]}
+                onPress={() => {
+                  tabPressTimestampRef.current = Date.now();
+                  setActiveTab('who_teaches');
+                  if (allSchoolSchedules.length === 0) {
+                    loadAllSchedules();
+                  }
+                }}
+              >
+                <Ionicons name="people" size={15} color={activeTab === 'who_teaches' ? '#4F46E5' : '#64748B'} />
+                <Text style={[styles.tabButtonText, activeTab === 'who_teaches' && styles.tabButtonTextActive]}>
+                  Derse Kim Giriyor
                 </Text>
               </TouchableOpacity>
 
@@ -2503,7 +2817,7 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
               >
                 <Ionicons name="shield-checkmark" size={15} color={activeTab === 'duty_assignment' ? '#4F46E5' : '#64748B'} />
                 <Text style={[styles.tabButtonText, activeTab === 'duty_assignment' && styles.tabButtonTextActive]}>
-                  🛡️ Nöbetçi Atama
+                  Nöbetçi Atama
                 </Text>
               </TouchableOpacity>
             </View>
@@ -2511,7 +2825,7 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
         )}
 
         {/* Hamburger Menüden Açılan Modül Aktifse Gösterilen Bilgi Şeridi */}
-        {['schedule', 'optik', 'backup', 'logs', 'messages', 'reports', 'ai_settings'].includes(activeTab) && (
+        {['schedule', 'optik', 'backup', 'logs', 'messages', 'reports', 'ai_settings', 'year_transition', 'alumni'].includes(activeTab) && (
           <View
             style={{
               flexDirection: 'row',
@@ -2536,6 +2850,8 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
                 {activeTab === 'messages' && '💬 Okul İçi Mesajlar & Duyurular'}
                 {activeTab === 'reports' && '📊 Raporlar & İstatistik Merkezi'}
                 {activeTab === 'ai_settings' && '🤖 AI & API Ayarları'}
+                {activeTab === 'year_transition' && '🔄 Yıl Sonu Aktarımı & Dönemler'}
+                {activeTab === 'alumni' && '🎓 Mezunlar Havuzu & Etkinlik'}
               </Text>
             </View>
             <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -2595,25 +2911,134 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
             {/* 8. AI & API AYARLARI SEKMESİ */}
             {activeTab === 'ai_settings' && <AiSettingsTabView ctx={ctx} />}
 
+            {/* 9. YIL SONU AKTARIMI & DÖNEMLER */}
+            {activeTab === 'year_transition' && <YearTransitionTabView ctx={ctx} />}
+
+            {/* 10. MEZUNLAR HAVUZU & ETKİNLİK */}
+            {activeTab === 'alumni' && <AlumniTabView ctx={ctx} />}
+
             {/* 8. RAPORLAMA VE EXCEL MERKEZİ SEKMESİ */}
             {activeTab === 'reports' && <ReportsTabView ctx={ctx} />}
 
             {/* 10. CANLI KONUM, BOŞ DERS RADARI & NÖBET MODÜLÜ */}
             {activeTab === 'radar' && <RadarTabView ctx={ctx} />}
 
-            {/* 7. NÖBETÇİ ATAMA & GELMEYEN ÖĞRETMEN TELAFİ DAĞITIMI SEKMESİ */}
-            {activeTab === 'duty_assignment' && <DutyAssignmentTabView ctx={ctx} />}
+            {/* 10b. DERSE KİM GİRİYOR MODÜLÜ */}
+            {activeTab === 'who_teaches' && <WhoTeachesTabView ctx={ctx} />}
+
+            {/* 7. NÖBETÇİ ATAMA SEKMESİ (Tekil Ders Atama ve Tüm Gün Dağıtım Alt Sekmeleriyle) */}
+            {activeTab === 'duty_assignment' && (
+              <View style={{ gap: 14 }}>
+                <View style={{
+                  flexDirection: 'row',
+                  backgroundColor: '#E2E8F0',
+                  borderRadius: 12,
+                  padding: 4,
+                  gap: 4,
+                }}>
+                  <TouchableOpacity
+                    onPress={() => setDutySubMode('single_lesson')}
+                    style={{
+                      flex: 1,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      paddingVertical: 10,
+                      borderRadius: 9,
+                      backgroundColor: dutySubMode === 'single_lesson' ? '#4F46E5' : 'transparent',
+                    }}
+                  >
+                    <Ionicons
+                      name="flash"
+                      size={16}
+                      color={dutySubMode === 'single_lesson' ? '#FFFFFF' : '#475569'}
+                    />
+                    <Text style={{
+                      fontSize: 13,
+                      fontWeight: '800',
+                      color: dutySubMode === 'single_lesson' ? '#FFFFFF' : '#334155',
+                    }}>
+                      Tekil Ders Nöbetçi Atama
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={() => setDutySubMode('all_day')}
+                    style={{
+                      flex: 1,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      paddingVertical: 10,
+                      borderRadius: 9,
+                      backgroundColor: dutySubMode === 'all_day' ? '#4F46E5' : 'transparent',
+                    }}
+                  >
+                    <Ionicons
+                      name="layers"
+                      size={16}
+                      color={dutySubMode === 'all_day' ? '#FFFFFF' : '#475569'}
+                    />
+                    <Text style={{
+                      fontSize: 13,
+                      fontWeight: '800',
+                      color: dutySubMode === 'all_day' ? '#FFFFFF' : '#334155',
+                    }}>
+                      Tüm Gün Gelmeyenler & Dağıtım
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={() => setDutySubMode('stats')}
+                    style={{
+                      flex: 1,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      paddingVertical: 10,
+                      borderRadius: 9,
+                      backgroundColor: dutySubMode === 'stats' ? '#4F46E5' : 'transparent',
+                    }}
+                  >
+                    <Ionicons
+                      name="stats-chart"
+                      size={16}
+                      color={dutySubMode === 'stats' ? '#FFFFFF' : '#475569'}
+                    />
+                    <Text style={{
+                      fontSize: 13,
+                      fontWeight: '800',
+                      color: dutySubMode === 'stats' ? '#FFFFFF' : '#334155',
+                    }}>
+                      İstatistik
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                {dutySubMode === 'single_lesson' ? (
+                  <SingleLessonDutyTabView ctx={ctx} />
+                ) : dutySubMode === 'stats' ? (
+                  <DutyStatsTabView ctx={ctx} />
+                ) : (
+                  <DutyAssignmentTabView ctx={ctx} />
+                )}
+              </View>
+            )}
 
             {/* OPTİK OKUMA, SINAV DEĞERLENDİRME & KONU-KAZANIM ANALİZİ SEKMESİ */}
             {activeTab === 'optik' && (
               <OptikModuleView
                 schoolId={selectedSchool?.id || schools[0]?.id || currentUserSession?.affiliatedSchools?.[0]?.id}
-                mode="admin"
+                mode={effectivePermissions['optik.okuma'] === false ? 'teacher' : 'admin'}
+                canUseMgtest={effectivePermissions['optik.mgtest'] !== false}
               />
             )}
 
-            {/* VERİTABANI YEDEKLEME & GERİ YÜKLEME SEKMESİ (Yalnızca Okul Admini / Kurum Yetkilisi) */}
-            {activeTab === 'backup' && !isStaff && (
+            {/* VERİTABANI YEDEKLEME & GERİ YÜKLEME SEKMESİ (Admin veya sistem.log_backup Yetkili İdareci) */}
+            {activeTab === 'backup' && (adminCaps.backups || (!isAdminRoleSession && Boolean(effectivePermissions?.['sistem.log_backup']))) && (
               <BackupModuleView
                 schoolId={selectedSchool?.id}
                 schoolName={selectedSchool?.name}
@@ -2629,6 +3054,82 @@ export function SchoolAdminScreen({ navigation, onRoleChange }: any) {
       <ScheduleAndSchoolModals ctx={ctx} />
       <LessonPlanAndExcelModals ctx={ctx} />
       <PhotoAndSystemModals ctx={ctx} />
+
+      {/* 📅 Eğitim-Öğretim Yılı Seçim Modalı */}
+      <Modal
+        visible={yearPickerVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setYearPickerVisible(false)}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.5)', justifyContent: 'center', padding: 20 }}>
+          <View style={{ backgroundColor: '#FFFFFF', borderRadius: 16, padding: 16, maxWidth: 400, width: '100%', alignSelf: 'center' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <Text style={{ fontSize: 16, fontWeight: '800', color: '#0F172A' }}>Eğitim-Öğretim Yılı Seçin</Text>
+              <TouchableOpacity onPress={() => setYearPickerVisible(false)}>
+                <Ionicons name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <Text style={{ fontSize: 12, color: '#64748B', marginBottom: 12 }}>
+              Geçmiş bir dönemi seçtiğinizde o yıla ait sınıf, öğrenci ve ders programı kayıtları salt-okunur arşiv modunda açılır.
+            </Text>
+
+            {(academicYears.length > 0
+              ? academicYears
+              : [{ id: 'default', code: activeAcademicYear, name: activeAcademicYear, isActive: true, isLocked: false }]
+            ).map((yr) => {
+              const isSelected = yr.code === viewingAcademicYear;
+              return (
+                <TouchableOpacity
+                  key={yr.code}
+                  onPress={() => handleSelectViewingYear(yr.code)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: 12,
+                    borderRadius: 10,
+                    backgroundColor: isSelected ? '#EEF2FF' : '#F8FAFC',
+                    borderWidth: 1,
+                    borderColor: isSelected ? '#4F46E5' : '#E2E8F0',
+                    marginBottom: 8,
+                  }}
+                >
+                  <View>
+                    <Text style={{ fontSize: 14, fontWeight: '800', color: '#1E293B' }}>{yr.code}</Text>
+                    <Text style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
+                      {yr.isActive ? '🟢 Aktif Dönem' : yr.isLocked ? '🔒 Kilitli Arşiv' : '📁 Geçmiş Dönem'}
+                    </Text>
+                  </View>
+                  {isSelected && <Ionicons name="checkmark-circle" size={20} color="#4F46E5" />}
+                </TouchableOpacity>
+              );
+            })}
+
+            {(adminCaps.yearTransition || (!isAdminRoleSession && (effectivePermissions?.['yetki.manage'] === true || effectivePermissions?.['ayar.yetki_yonetimi'] === true))) && (
+              <TouchableOpacity
+                onPress={() => {
+                  setYearPickerVisible(false);
+                  setActiveTab('year_transition');
+                }}
+                style={{
+                  marginTop: 6,
+                  paddingVertical: 10,
+                  borderRadius: 10,
+                  backgroundColor: '#ECFDF5',
+                  borderWidth: 1,
+                  borderColor: '#A7F3D0',
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#065F46' }}>
+                  🔄 Yıl Sonu Aktarımı & Dönem Yönetimi
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </Modal>
 
       {/* 💬 Okunmamış Mesajlar Yüzen Bildirim Baloncuğu */}
       {activeTab !== 'messages' && (

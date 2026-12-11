@@ -18,6 +18,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../../theme/colors';
 import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
+import { apiRequest } from '../../../services/apiClient';
 
 export function MessagesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -48,8 +49,109 @@ export function MessagesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     adminNewMsgContent,
     setAdminNewMsgContent,
     handleSendAdminNewMessage,
-    sendingAdminNewMsg
+    sendingAdminNewMsg,
+    students = [],
+    selectedSchool,
   } = ctx;
+
+  const [clearModalVisible, setClearModalVisible] = useState(false);
+  const [clearStudentSearch, setClearStudentSearch] = useState('');
+  const [clearClassFilter, setClearClassFilter] = useState('ALL');
+  const [selectedClearIds, setSelectedClearIds] = useState<string[]>([]);
+  const [clearingInboxes, setClearingInboxes] = useState(false);
+
+  const availableClearClasses = useMemo(() => {
+    const set = new Set<string>();
+    (students || []).forEach((s: any) => {
+      const cls = `${s.grade || ''}-${s.section || ''}`.replace(/^-|-$/g, '').trim();
+      if (cls) set.add(cls);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'tr', { numeric: true }));
+  }, [students]);
+
+  const filteredClearStudents = useMemo(() => {
+    return (students || []).filter((s: any) => {
+      const cls = `${s.grade || ''}-${s.section || ''}`.replace(/^-|-$/g, '').trim();
+      if (clearClassFilter !== 'ALL' && cls !== clearClassFilter) return false;
+      if (clearStudentSearch.trim()) {
+        const q = clearStudentSearch.trim().toLowerCase();
+        const matchName = (s.fullName || '').toLowerCase().includes(q);
+        const matchNo = String(s.studentNumber || '').toLowerCase().includes(q);
+        if (!matchName && !matchNo) return false;
+      }
+      return true;
+    });
+  }, [students, clearClassFilter, clearStudentSearch]);
+
+  const handleClearInboxes = async (clearAll: boolean, targetIds?: string[]) => {
+    const title = clearAll
+      ? '🧹 Tüm Öğrencilerin Mesaj Kutularını Temizle'
+      : '🧹 Seçilen Öğrencilerin Mesaj Kutularını Temizle';
+    const desc = clearAll
+      ? `Okuldaki tüm öğrencilerin (${students.length} öğrenci) mesaj kutularını temizlemek istediğinize emin misiniz?`
+      : `Seçilen ${targetIds?.length || 0} öğrencinin mesaj kutusunu temizlemek istediğinize emin misiniz?`;
+
+    const execute = async () => {
+      setClearingInboxes(true);
+      try {
+        const res = await apiRequest<any>('messages/clear-student-inboxes', 'POST', {
+          schoolId: selectedSchool?.id,
+          clearAllStudents: clearAll,
+          studentIds: clearAll ? [] : targetIds,
+        });
+        if (res.success) {
+          const msg = res.data?.message || 'Öğrenci mesaj kutuları temizlendi.';
+          if (Platform.OS === 'web' && typeof window !== 'undefined') {
+            window.alert(msg);
+          } else {
+            Alert.alert('Başarılı ✅', msg);
+          }
+          setSelectedClearIds([]);
+          setClearModalVisible(false);
+          loadSchoolMessages();
+        } else {
+          const err = res.error || 'İşlem başarısız oldu.';
+          if (Platform.OS === 'web' && typeof window !== 'undefined') {
+            window.alert(err);
+          } else {
+            Alert.alert('Hata', err);
+          }
+        }
+      } catch (e: any) {
+        Alert.alert('Hata', e?.message || 'Sunucu hatası.');
+      } finally {
+        setClearingInboxes(false);
+      }
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`${title}\n\n${desc}`)) execute();
+    } else {
+      Alert.alert(title, desc, [
+        { text: 'Vazgeç', style: 'cancel' },
+        { text: 'Evet, Temizle', style: 'destructive', onPress: execute },
+      ]);
+    }
+  };
+
+  const handleDeleteSingleMessage = (msg: any) => {
+    const runDel = async () => {
+      const res = await apiRequest<any>(`messages/${msg.id}`, 'DELETE');
+      if (res.success) {
+        loadSchoolMessages();
+      } else {
+        Alert.alert('Hata', res.error || 'Mesaj silinemedi.');
+      }
+    };
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm('Bu mesajı silmek istediğinize emin misiniz?')) runDel();
+    } else {
+      Alert.alert('Mesajı Sil', 'Bu mesajı silmek istediğinize emin misiniz?', [
+        { text: 'Vazgeç', style: 'cancel' },
+        { text: 'Sil', style: 'destructive', onPress: runDel },
+      ]);
+    }
+  };
 
   return (
     <View>
@@ -66,7 +168,14 @@ export function MessagesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                           : 'Okul genelindeki tüm öğretmen, öğrenci ve veli mesaj trafiği (denetim amaçlı).'}
                     </Text>
                   </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <TouchableOpacity
+                      style={[styles.primaryAddBtn, { backgroundColor: '#EA580C', paddingHorizontal: 12 }]}
+                      onPress={() => setClearModalVisible(true)}
+                    >
+                      <Ionicons name="trash-bin-outline" size={14} color="#fff" />
+                      <Text style={styles.primaryAddBtnText}>Öğrenci Mesaj Kutularını Temizle</Text>
+                    </TouchableOpacity>
                     <TouchableOpacity
                       style={[styles.primaryAddBtn, { backgroundColor: '#059669', paddingHorizontal: 12 }]}
                       onPress={() => setAdminNewMsgModalVisible(true)}
@@ -307,7 +416,24 @@ export function MessagesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                         </Text>
 
                         {/* Buton: Doğrudan Cevapla */}
-                        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginTop: 10, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#F1F5F9' }}>
+                        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#F1F5F9' }}>
+                          <TouchableOpacity
+                            onPress={() => handleDeleteSingleMessage(msg)}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              backgroundColor: '#FEF2F2',
+                              borderWidth: 1,
+                              borderColor: '#FECACA',
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 8,
+                            }}
+                          >
+                            <Ionicons name="trash-outline" size={14} color="#DC2626" />
+                            <Text style={{ fontSize: 12, fontWeight: '700', color: '#DC2626' }}>Sil</Text>
+                          </TouchableOpacity>
                           <TouchableOpacity
                             onPress={() => handleOpenAdminReply(msg)}
                             style={{
@@ -331,6 +457,203 @@ export function MessagesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                 )}
 
                 {/* Admin Mesaj Yanıtlama Modalı */}
+                {/* Öğrenci Mesaj Kutusu Temizleme Modalı */}
+                <Modal visible={clearModalVisible} animationType="fade" transparent onRequestClose={() => setClearModalVisible(false)}>
+                  <View style={styles.promptOverlay}>
+                    <View style={[styles.promptCard, { maxWidth: 600, width: '94%', maxHeight: '88%' }]}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: '#FFF7ED', alignItems: 'center', justifyContent: 'center' }}>
+                            <Ionicons name="trash-bin" size={20} color="#EA580C" />
+                          </View>
+                          <View>
+                            <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A' }}>
+                              🧹 Öğrenci Mesaj Kutularını Temizle
+                            </Text>
+                            <Text style={{ fontSize: 11, color: '#64748B' }}>
+                              Tüm öğrencilerin veya seçtiğiniz öğrencilerin mesaj kutularını sıfırlayın
+                            </Text>
+                          </View>
+                        </View>
+                        <TouchableOpacity onPress={() => setClearModalVisible(false)}>
+                          <Ionicons name="close-circle" size={24} color="#94A3B8" />
+                        </TouchableOpacity>
+                      </View>
+
+                      <TouchableOpacity
+                        style={{
+                          backgroundColor: '#FEF2F2',
+                          borderWidth: 1.5,
+                          borderColor: '#FCA5A5',
+                          borderRadius: 10,
+                          paddingVertical: 10,
+                          paddingHorizontal: 12,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 8,
+                          marginBottom: 12,
+                        }}
+                        onPress={() => handleClearInboxes(true)}
+                        disabled={clearingInboxes}
+                      >
+                        <Ionicons name="trash" size={16} color="#DC2626" />
+                        <Text style={{ fontSize: 13, fontWeight: '800', color: '#DC2626' }}>
+                          Tüm Öğrencilerin Mesaj Kutularını Temizle ({students.length} Öğrenci)
+                        </Text>
+                      </TouchableOpacity>
+
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8, maxHeight: 34 }}>
+                        <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                          <TouchableOpacity
+                            style={[styles.logFilterChip, clearClassFilter === 'ALL' && styles.logFilterChipActive]}
+                            onPress={() => setClearClassFilter('ALL')}
+                          >
+                            <Text style={[styles.logFilterChipText, clearClassFilter === 'ALL' && styles.logFilterChipTextActive]}>
+                              Tüm Şubeler ({students.length})
+                            </Text>
+                          </TouchableOpacity>
+                          {availableClearClasses.map((cls) => (
+                            <TouchableOpacity
+                              key={cls}
+                              style={[styles.logFilterChip, clearClassFilter === cls && styles.logFilterChipActive]}
+                              onPress={() => setClearClassFilter(cls)}
+                            >
+                              <Text style={[styles.logFilterChipText, clearClassFilter === cls && styles.logFilterChipTextActive]}>
+                                {cls}
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      </ScrollView>
+
+                      <View style={{ flexDirection: 'row', gap: 6, marginBottom: 8, alignItems: 'center' }}>
+                        <View style={[styles.logSearchContainer, { flex: 1, marginBottom: 0 }]}>
+                          <Ionicons name="search" size={15} color="#64748B" />
+                          <TextInput
+                            style={styles.logSearchInput}
+                            placeholder="Öğrenci adı veya numarası ara..."
+                            value={clearStudentSearch}
+                            onChangeText={setClearStudentSearch}
+                            placeholderTextColor="#94A3B8"
+                          />
+                        </View>
+                        <TouchableOpacity
+                          style={{
+                            backgroundColor: '#EFF6FF',
+                            borderWidth: 1,
+                            borderColor: '#93C5FD',
+                            borderRadius: 8,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                          onPress={() => {
+                            const fIds = filteredClearStudents.map((s: any) => String(s.id));
+                            const allSel = fIds.length > 0 && fIds.every((id: string) => selectedClearIds.includes(id));
+                            if (allSel) {
+                              setSelectedClearIds((prev) => prev.filter((id) => !fIds.includes(id)));
+                            } else {
+                              setSelectedClearIds((prev) => Array.from(new Set([...prev, ...fIds])));
+                            }
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
+                            {filteredClearStudents.length > 0 &&
+                            filteredClearStudents.every((s: any) => selectedClearIds.includes(String(s.id)))
+                              ? 'Seçimi Kaldır'
+                              : `Listeyi Seç (${filteredClearStudents.length})`}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      <ScrollView style={{ maxHeight: 280, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, padding: 6 }}>
+                        {filteredClearStudents.map((stu: any) => {
+                          const sId = String(stu.id);
+                          const isSel = selectedClearIds.includes(sId);
+                          return (
+                            <TouchableOpacity
+                              key={sId}
+                              onPress={() =>
+                                setSelectedClearIds((prev) =>
+                                  prev.includes(sId) ? prev.filter((x) => x !== sId) : [...prev, sId]
+                                )
+                              }
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                paddingVertical: 7,
+                                paddingHorizontal: 8,
+                                borderBottomWidth: 1,
+                                borderBottomColor: '#F1F5F9',
+                                backgroundColor: isSel ? '#EFF6FF' : '#FFFFFF',
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <Ionicons
+                                  name={isSel ? 'checkbox' : 'square-outline'}
+                                  size={18}
+                                  color={isSel ? '#2563EB' : '#94A3B8'}
+                                />
+                                <View>
+                                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }}>
+                                    {stu.fullName}
+                                  </Text>
+                                  <Text style={{ fontSize: 10.5, color: '#64748B' }}>
+                                    No: {stu.studentNumber} · Sınıf: {stu.grade}-{stu.section}
+                                  </Text>
+                                </View>
+                              </View>
+                              <TouchableOpacity
+                                style={{
+                                  backgroundColor: '#FFF7ED',
+                                  borderWidth: 1,
+                                  borderColor: '#FDBA74',
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 4,
+                                  borderRadius: 6,
+                                }}
+                                onPress={() => handleClearInboxes(false, [sId])}
+                              >
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: '#C2410C' }}>🧹 Temizle</Text>
+                              </TouchableOpacity>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 12 }}>
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: '#475569' }}>
+                          Seçili: {selectedClearIds.length} Öğrenci
+                        </Text>
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <TouchableOpacity
+                            style={[styles.cancelBtn, { paddingHorizontal: 14 }]}
+                            onPress={() => setClearModalVisible(false)}
+                          >
+                            <Text style={styles.cancelBtnText}>Kapat</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[
+                              styles.confirmBtn,
+                              {
+                                backgroundColor: selectedClearIds.length > 0 ? '#EA580C' : '#94A3B8',
+                                paddingHorizontal: 16,
+                              },
+                            ]}
+                            disabled={selectedClearIds.length === 0 || clearingInboxes}
+                            onPress={() => handleClearInboxes(false, selectedClearIds)}
+                          >
+                            <Text style={styles.confirmBtnText}>
+                              🧹 Seçilenleri Temizle ({selectedClearIds.length})
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    </View>
+                  </View>
+                </Modal>
+
                 <Modal visible={adminReplyModalVisible} animationType="fade" transparent onRequestClose={() => setAdminReplyModalVisible(false)}>
                   <View style={styles.promptOverlay}>
                     <View style={[styles.promptCard, { maxWidth: 520, width: '92%' }]}>

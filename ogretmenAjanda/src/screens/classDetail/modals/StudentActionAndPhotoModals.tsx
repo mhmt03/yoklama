@@ -292,6 +292,8 @@ export function StudentActionAndPhotoModals({ ctx }: { ctx: ClassDetailCtx }) {
                 <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
               </TouchableOpacity>
 
+              {!isSchoolTeacher && (
+                <>
               {/* 5b. Sınıf Fotoğraflarını Sil */}
               <TouchableOpacity
                 style={styles.actionSheetItem}
@@ -334,6 +336,9 @@ export function StudentActionAndPhotoModals({ ctx }: { ctx: ClassDetailCtx }) {
                 <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
               </TouchableOpacity>
 
+                </>
+              )}
+
               {/* 6. Çoklu Seçim Modu */}
               <TouchableOpacity
                 style={styles.actionSheetItem}
@@ -355,6 +360,8 @@ export function StudentActionAndPhotoModals({ ctx }: { ctx: ClassDetailCtx }) {
                 <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
               </TouchableOpacity>
 
+              {!isSchoolTeacher && (
+                <>
               {/* 7. Seçili Sınıfın Tüm Öğrencilerini Sil */}
               <TouchableOpacity
                 style={styles.actionSheetItem}
@@ -417,6 +424,8 @@ export function StudentActionAndPhotoModals({ ctx }: { ctx: ClassDetailCtx }) {
                 </View>
                 <Ionicons name="chevron-forward" size={18} color="#DC2626" />
               </TouchableOpacity>
+                </>
+              )}
             </View>
             </ScrollView>
           </View>

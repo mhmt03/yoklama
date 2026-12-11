@@ -5,19 +5,23 @@ import {
   StyleSheet,
   TouchableOpacity,
   ScrollView,
-  StatusBar,
   TextInput,
   Alert,
   Modal,
   ActivityIndicator,
   Linking,
+  Image,
+  Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../theme/colors';
-import { UserRole, setActiveUserRole, setActiveTeacherName } from '../utils/roleService';
-import { getActiveSchool, syncAffiliatedSchools } from '../database/operations/schoolOperations';
+import { UserRole, setActiveUserRole, setActiveTeacherName, hasAdminOrStaffCapability, resolveTargetAdminRole } from '../utils/roleService';
+import { getActiveSchool, syncAffiliatedSchools, getSchools, createSchool, setActiveSchool } from '../database/operations/schoolOperations';
+import { getAllUnrestrictedPermissions } from '../utils/permissionCatalog';
 import { apiRequest, saveAuthToken, getBaseApiUrl, setBaseApiUrl, DEFAULT_API_URL } from '../services/apiClient';
+import { CURRENT_APP_VERSION, DEFAULT_APK_DOWNLOAD_URL } from '../services/appUpdateService';
 import { DEFAULT_GEMINI_API_KEY, DEFAULT_GEMINI_MODEL, setGeminiApiKey, setGeminiModel } from '../utils/geminiScheduleService';
 import {
   getSavedInstitution,
@@ -41,6 +45,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
   const [activeInstitution, setActiveInstitution] = useState<InstitutionInfo | null>(null);
   const [institutionLoading, setInstitutionLoading] = useState(true);
   const [kurumInput, setKurumInput] = useState('');
+  const [apiBaseUrl, setApiBaseUrl] = useState(DEFAULT_API_URL);
   const [verifyingKurum, setVerifyingKurum] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isEditingKurum, setIsEditingKurum] = useState(false);
@@ -64,17 +69,35 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
   const [superAdminPassword, setSuperAdminPassword] = useState('');
   const [superAdminLoading, setSuperAdminLoading] = useState(false);
 
+  const resolveLogoUri = (logoPath: string) =>
+    logoPath.startsWith('http')
+      ? logoPath
+      : `${apiBaseUrl.replace(/\/api\/?$/, '')}/${logoPath.replace(/^\/+/, '')}`;
+
   React.useEffect(() => {
     (async () => {
       try {
+        getBaseApiUrl().then((u) => {
+          if (u) setApiBaseUrl(u);
+        }).catch(() => { });
         const saved = await getSavedInstitution();
         const rem = await getRememberMeSetting();
         setRememberMe(rem);
-        if (saved && (saved.name || saved.code)) {
+        const savedKey = (saved?.code || saved?.name || '').trim();
+        if (saved && savedKey && savedKey.toLowerCase() !== 'kurum') {
           setActiveInstitution(saved);
           setKurumInput(saved.name || saved.code);
           setIsEditingKurum(false);
+          // Arka planda güncel kurum bilgisini (özellikle logoPath) sunucudan tazele
+          verifyInstitutionOnline(savedKey).then(async (res) => {
+            if (res.success && res.data) {
+              setActiveInstitution(res.data);
+              setKurumInput(res.data.name || res.data.code);
+              if (rem) await saveInstitution(res.data);
+            }
+          }).catch(() => { });
         } else {
+          if (saved) await clearSavedInstitution();
           setIsEditingKurum(true);
         }
       } catch (e) {
@@ -104,48 +127,64 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
     }
   };
 
+  const [kurumError, setKurumError] = useState<string | null>(null);
+
   const handleVerifyKurum = async (customCode?: string): Promise<boolean> => {
     const codeToTest = (customCode || kurumInput || '').trim();
     if (!codeToTest) {
-      Alert.alert('Uyarı', 'Lütfen kurum adını veya kodunu giriniz.');
+      const msg = 'Lütfen kurum adını veya kodunu giriniz.';
+      setKurumError(msg);
+      Alert.alert('Uyarı', msg);
       return false;
     }
+
+    setKurumError(null);
+
+    // Süper Admin özel sistem kodu istisnası
+    if (codeToTest.toLowerCase() === 'ogretmenajanda') {
+      const superInfo: InstitutionInfo = {
+        code: 'ogretmenajanda',
+        name: 'Öğretmen Ajanda (Sistem Yönetimi)',
+        isActive: true,
+      };
+      setActiveInstitution(superInfo);
+      setIsEditingKurum(false);
+      if (rememberMe) {
+        await saveInstitution(superInfo);
+      }
+      return true;
+    }
+
     setVerifyingKurum(true);
     try {
       const res = await verifyInstitutionOnline(codeToTest);
       if (res.success && res.data) {
         setActiveInstitution(res.data);
         setIsEditingKurum(false);
+        setKurumError(null);
         if (rememberMe) {
           await saveInstitution(res.data);
         }
         return true;
       } else {
-        // Sunucuda özel tenant bulunamadıysa bile girilen kurum adını yerel olarak koru
-        const fallbackInfo: InstitutionInfo = {
-          code: codeToTest.toLowerCase().replace(/\s+/g, '-'),
-          name: codeToTest,
-          isActive: true,
-        };
-        setActiveInstitution(fallbackInfo);
-        setIsEditingKurum(false);
-        if (rememberMe) {
-          await saveInstitution(fallbackInfo);
-        }
-        return true;
+        const errMsg =
+          res.message ||
+          `"${codeToTest}" adında veya kodunda kayıtlı bir kurum sistemde bulunamadı. Lütfen kurum kodunuzu kontrol ediniz.`;
+        setActiveInstitution(null);
+        setIsEditingKurum(true);
+        setKurumError(errMsg);
+        Alert.alert('Kurum Bulunamadı', errMsg);
+        return false;
       }
     } catch (e: any) {
-      const fallbackInfo: InstitutionInfo = {
-        code: codeToTest.toLowerCase().replace(/\s+/g, '-'),
-        name: codeToTest,
-        isActive: true,
-      };
-      setActiveInstitution(fallbackInfo);
-      setIsEditingKurum(false);
-      if (rememberMe) {
-        await saveInstitution(fallbackInfo);
-      }
-      return true;
+      const errMsg =
+        e?.message ||
+        'Kurum doğrulaması yapılamadı. Lütfen internet bağlantınızı ve kurum kodunuzu kontrol ediniz.';
+      setActiveInstitution(null);
+      setIsEditingKurum(true);
+      setKurumError(errMsg);
+      Alert.alert('Bağlantı Hatası', errMsg);
+      return false;
     } finally {
       setVerifyingKurum(false);
     }
@@ -238,7 +277,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
 
     const cleanInst = (activeInstitution?.code || kurumInput || '').trim().toLowerCase();
     const cleanUsername = adminUsername.trim().toLowerCase();
-    const isSuperAdminTrigger = (cleanInst === 'ogretmenajanda' || cleanInst === 'ogretmen ajanda') && cleanUsername === 'mehmetsuper';
+    const isSuperAdminTrigger = cleanInst === 'ogretmenajanda' && cleanUsername === 'mehmetsuper';
 
     setAdminLoading(true);
     try {
@@ -258,10 +297,12 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
           setAdminLoading(false);
           return;
         }
-        if (returnedRole === 'TEACHER') {
+        const hasStaffPanelPerm = hasAdminOrStaffCapability(res.data);
+
+        if (returnedRole === 'TEACHER' && !hasStaffPanelPerm) {
           Alert.alert(
             'Öğretmen Hesabı',
-            'Bu hesap öğretmen rolüne sahiptir. Lütfen ana ekrandaki "Öğretmen Girişi" seçeneğini kullanınız.'
+            'Bu hesap yalnızca öğretmen rolüne sahiptir. Lütfen ana ekrandaki "Öğretmen Girişi" seçeneğini kullanınız.'
           );
           setAdminLoading(false);
           return;
@@ -271,41 +312,45 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
           returnedRole !== 'ADMIN' &&
           returnedRole !== 'SCHOOL_ADMIN' &&
           returnedRole !== 'STAFF' &&
-          returnedRole !== 'INSTITUTION_ADMIN'
+          returnedRole !== 'INSTITUTION_ADMIN' &&
+          !hasStaffPanelPerm
         ) {
           Alert.alert('Yetkisiz Giriş', 'Bu hesap yönetici yetkisine sahip değildir.');
           setAdminLoading(false);
           return;
         }
 
-        const instToSave: InstitutionInfo = {
-          code: res.data?.customerId || activeInstitution?.code || (kurumInput || '').trim() || 'mg-egitim',
-          name: activeInstitution?.name || res.data?.schoolName || (kurumInput || '').trim() || 'Kurum',
-          isActive: true,
-        };
-        if (rememberMe) {
-          await saveInstitution(instToSave);
+        const resolvedName = (activeInstitution?.name || res.data?.schoolName || (kurumInput || '').trim()).trim();
+        const resolvedCode = (res.data?.customerId || activeInstitution?.code || (kurumInput || '').trim()).trim();
+        if (rememberMe && resolvedName && resolvedCode && resolvedCode.toLowerCase() !== 'kurum') {
+          await saveInstitution({
+            code: resolvedCode,
+            name: resolvedName,
+            logoPath: activeInstitution?.logoPath || res.data?.schoolLogoPath || null,
+            isActive: true,
+          });
           await setRememberMeSetting(true);
-        } else {
+        } else if (!rememberMe) {
           await clearSavedInstitution();
           await setRememberMeSetting(false);
         }
 
         await saveAuthToken(res.data.token, res.data);
+        if (res.data.role === 'SUPERADMIN' && cleanInst !== 'ogretmenajanda') {
+          Alert.alert(
+            'Güvenlik Kilidi',
+            'Süper Admin girişi için önce kurum bağlama kısmında "ogretmenajanda" yazarak bağlanmalısınız.'
+          );
+          setAdminLoading(false);
+          return;
+        }
         setShowAdminLoginModal(false);
         const isSuper = res.data.role === 'SUPERADMIN' || isSuperAdminTrigger;
-        const nextRole = isSuper ? 'superadmin' : (res.data.role === 'STAFF' ? 'staff' : 'admin');
+        const nextRole = isSuper ? 'superadmin' : resolveTargetAdminRole(res.data);
         await setActiveUserRole(nextRole);
         onRoleSelected(nextRole);
       } else {
-        // Özel Gizli Süper Admin Girişi (ogretmenajanda + mehmetsuper / 1234)
-        if (isSuperAdminTrigger && (adminPassword.trim() === '1234' || adminPassword.trim() === '123456')) {
-          setShowAdminLoginModal(false);
-          await setActiveUserRole('superadmin');
-          onRoleSelected('superadmin');
-          return;
-        }
-
+        // Sunucu 401/403 döndüyse sabit şifre ile atlama yapılmasın (şifre değiştirildiğinde 1234 engellenir)
         // Çevrimdışı / Yerel Test Modu Fallback (mehmetadmin / 1234)
         if (adminUsername.trim() === 'mehmetadmin' && adminPassword.trim() === '1234') {
           const instToSave: InstitutionInfo = activeInstitution || {
@@ -359,6 +404,47 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
     setShowTeacherLoginModal(true);
   };
 
+  // Bağımsız (Okula Bağlı Olmadan) Öğretmen Girişi - Sıfır Kısıtlama
+  const handleEnterAsIndependentTeacher = async () => {
+    try {
+      setTeacherLoading(true);
+      const displayName = teacherUsername.trim() || 'Bağımsız Öğretmen';
+      const unrestrictedPerms = getAllUnrestrictedPermissions();
+
+      // Yerel kişisel çalışma alanı (kurumsal okul kodu olmayan) oluştur veya seç
+      const existingSchools = await getSchools();
+      let personalSchool = existingSchools.find((s) => !s.code || s.code.trim() === '');
+      if (!personalSchool) {
+        const newSchoolId = await createSchool('Kişisel Ajandam (Bağımsız)', '#4F46E5');
+        await setActiveSchool(newSchoolId);
+      } else {
+        await setActiveSchool(personalSchool.id);
+      }
+
+      await saveAuthToken('independent_teacher_local', {
+        userId: 'independent-teacher',
+        username: displayName,
+        fullName: displayName,
+        role: 'TEACHER',
+        isIndependent: true,
+        schoolId: undefined,
+        schoolCode: '',
+        schoolName: personalSchool?.name || 'Kişisel Ajandam (Bağımsız)',
+        affiliatedSchools: [],
+        permissions: unrestrictedPerms,
+        permissionsJson: JSON.stringify(unrestrictedPerms),
+      });
+      await setActiveTeacherName(displayName);
+      await setActiveUserRole('teacher');
+      setShowTeacherLoginModal(false);
+      onRoleSelected('teacher');
+    } catch (err: any) {
+      Alert.alert('Hata', err?.message || 'Bağımsız öğretmen modu başlatılamadı.');
+    } finally {
+      setTeacherLoading(false);
+    }
+  };
+
   const handleConfirmTeacher = async () => {
     if (!teacherUsername.trim() || !teacherPassword.trim()) {
       Alert.alert('Uyarı', 'Lütfen kullanıcı adı ve şifrenizi giriniz.');
@@ -388,15 +474,17 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
           return;
         }
 
-        const instToSave: InstitutionInfo = {
-          code: res.data?.customerId || res.data?.relationId || activeInstitution?.code || instCode,
-          name: activeInstitution?.name || res.data?.schoolName || (kurumInput || '').trim() || instCode,
-          isActive: true,
-        };
-        if (rememberMe) {
-          await saveInstitution(instToSave);
+        const resolvedName = (activeInstitution?.name || res.data?.schoolName || (kurumInput || '').trim()).trim();
+        const resolvedCode = (res.data?.customerId || res.data?.relationId || activeInstitution?.code || instCode).trim();
+        if (rememberMe && resolvedName && resolvedCode && resolvedCode.toLowerCase() !== 'kurum') {
+          await saveInstitution({
+            code: resolvedCode,
+            name: resolvedName,
+            logoPath: activeInstitution?.logoPath || res.data?.schoolLogoPath || null,
+            isActive: true,
+          });
           await setRememberMeSetting(true);
-        } else {
+        } else if (!rememberMe) {
           await clearSavedInstitution();
           await setRememberMeSetting(false);
         }
@@ -405,8 +493,8 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
         const displayName = res.data.fullName || teacherUsername.trim();
         await setActiveTeacherName(displayName);
 
-        const isStaffRole = res.data.role === 'STAFF';
-        const nextRole = isStaffRole ? 'staff' : 'teacher';
+        // Öğretmen Girişi üzerinden giriş yapan çift rollü (Admin/İdareci + Öğretmen) kullanıcıları doğrudan Öğretmen modunda başlat
+        const nextRole = 'teacher';
         await setActiveUserRole(nextRole);
 
         // KURUMSAL OKULLARI YEREL VERİTABANINA SENKRONİZE ET VE AKTİF OKULU BELİRLE:
@@ -511,8 +599,17 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
     onRoleSelected('parent');
   };
 
-  // Süper Admin Girişi (mehmetsuper / 1234)
+  // Süper Admin Girişi (kurum bağlama kodu 'ogretmenajanda' zorunlu)
   const handleSuperAdminLogin = async () => {
+    const cleanInst = (activeInstitution?.code || kurumInput || '').trim().toLowerCase();
+    if (cleanInst !== 'ogretmenajanda') {
+      Alert.alert(
+        'Güvenlik Kilidi',
+        'Süper Admin girişi için önce kurum bağlama kısmında "ogretmenajanda" yazarak bağlanmalısınız.'
+      );
+      return;
+    }
+
     if (!superAdminUsername.trim() || !superAdminPassword.trim()) {
       Alert.alert('Uyarı', 'Lütfen kullanıcı adı ve şifre girin.');
       return;
@@ -523,6 +620,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
       const res = await apiRequest('auth/login', 'POST', {
         username: superAdminUsername.trim(),
         password: superAdminPassword.trim(),
+        institutionCode: 'ogretmenajanda',
       });
 
       if (res.success && res.data) {
@@ -531,17 +629,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
         await setActiveUserRole('superadmin');
         onRoleSelected('superadmin');
       } else {
-        // Çevrimdışı / İlk test modu: mehmetsuper / 1234 veya mehmet / 123456
-        if (
-          (superAdminUsername.trim() === 'mehmetsuper' && superAdminPassword.trim() === '1234') ||
-          (superAdminUsername.trim() === 'mehmet' && superAdminPassword.trim() === '123456')
-        ) {
-          setSuperAdminModalVisible(false);
-          await setActiveUserRole('superadmin');
-          onRoleSelected('superadmin');
-        } else {
-          Alert.alert('Giriş Başarısız', res.error || 'Kullanıcı adı veya şifre hatalı.');
-        }
+        Alert.alert('Giriş Başarısız', res.error || 'Kullanıcı adı veya şifre hatalı.');
       }
     } catch (e: any) {
       if (
@@ -569,81 +657,252 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
 
   return (
     <View style={[styles.container, { paddingTop: insets.top + 20, paddingBottom: insets.bottom + 16 }]}>
-      <StatusBar barStyle="dark-content" backgroundColor="transparent" translucent />
+      <StatusBar style="dark" />
 
       {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.serverSettingsBtn}
-          onPress={handleOpenServerSettings}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+      {activeInstitution && !isEditingKurum ? (
+        <View
+          style={[
+            styles.header,
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              gap: 10,
+              backgroundColor: '#FFFFFF',
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: '#E0E7FF',
+            },
+          ]}
         >
-          <Ionicons name="server-outline" size={20} color="#64748B" />
-        </TouchableOpacity>
-        <View style={styles.brandIconWrap}>
-          <Ionicons name="school" size={32} color="#FFFFFF" />
-        </View>
-        <Text style={styles.brandTitle}>Öğretmen Ajanda</Text>
-        <Text style={styles.brandSub}>
-          Kurumsal, hibrit ve çok rollü eğitim platformu
-        </Text>
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 8 }}>
-          <View style={styles.brandMetaBadge}>
-            <Ionicons name="sparkles-outline" size={12} color="#4F46E5" />
-            <Text style={styles.brandMetaEmail}>v2.0.0</Text>
+          {/* SOL ÜST: BAĞLI KURUM LOGO VE ADI */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
+            {activeInstitution.logoPath ? (
+              <View
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 12,
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#C7D2FE',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  overflow: 'hidden',
+                  padding: 3,
+                }}
+              >
+                <Image
+                  source={{
+                    uri: resolveLogoUri(activeInstitution.logoPath),
+                  }}
+                  style={{ width: '100%', height: '100%', resizeMode: 'contain' }}
+                />
+              </View>
+            ) : (
+              <View style={[styles.activeInstIcon, { width: 42, height: 42, borderRadius: 12 }]}>
+                <Ionicons name="business" size={20} color="#4F46E5" />
+              </View>
+            )}
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                style={{ fontSize: 14.5, fontWeight: '900', color: '#1E1B4B' }}
+                numberOfLines={2}
+              >
+                {activeInstitution.schoolName || activeInstitution.name}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                <View style={styles.activeInstBadge}>
+                  <Text style={styles.activeInstBadgeText}>{activeInstitution.code}</Text>
+                </View>
+                <Text style={{ fontSize: 10.5, color: '#64748B', fontWeight: '600' }} numberOfLines={1}>
+                  Kurum Bağlı
+                </Text>
+              </View>
+            </View>
           </View>
-          <View style={styles.brandMetaBadge}>
-            <Ionicons name="mail-outline" size={12} color="#4F46E5" />
-            <Text style={styles.brandMetaEmail}>gundoner@yahoo.com</Text>
-          </View>
-        </View>
 
-        {/* Mobil APK İndir Butonu */}
-        <TouchableOpacity
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'center',
-            alignSelf: 'center',
-            backgroundColor: '#ECFDF5',
-            borderWidth: 1.5,
-            borderColor: '#10B981',
-            borderRadius: 24,
-            paddingHorizontal: 16,
-            paddingVertical: 7,
-            marginTop: 10,
-            gap: 8,
-          }}
-          onPress={() => {
-            const apkUrl = 'http://ogretmenajanda.runasp.net/api/apk';
-            try {
-              if (typeof window !== 'undefined' && window.open) {
-                window.open(apkUrl, '_blank');
-              } else {
+          {/* SAĞ TARAF: KÜÇÜLTÜLMÜŞ UYGULAMA TANITIMI + SUNUCU AYARI */}
+          <View style={{ alignItems: 'flex-end', gap: 4 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#EEF2FF', paddingHorizontal: 7, paddingVertical: 3, borderRadius: 8 }}>
+                <Ionicons name="school" size={12} color="#4F46E5" />
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#312E81' }}>
+                  Öğretmen Ajanda v{CURRENT_APP_VERSION}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={handleOpenServerSettings}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                style={{ padding: 4 }}
+              >
+                <Ionicons name="server-outline" size={16} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                backgroundColor: '#ECFDF5',
+                borderWidth: 1,
+                borderColor: '#10B981',
+                borderRadius: 12,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+              }}
+              onPress={() => {
+                const apkUrl = DEFAULT_APK_DOWNLOAD_URL;
+                try {
+                  if (typeof window !== 'undefined' && window.open) {
+                    window.open(apkUrl, '_blank');
+                  } else {
+                    Linking.openURL(apkUrl);
+                  }
+                } catch {
+                  Linking.openURL(apkUrl);
+                }
+              }}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="logo-android" size={11} color="#059669" />
+              <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#065F46' }}>APK İndir</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => {
+                const mgUrl =
+                  Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin
+                    ? `${window.location.origin}/mgtest/`
+                    : `${DEFAULT_API_URL.replace(/\/api\/?$/, '')}/mgtest/`;
+                try {
+                  if (typeof window !== 'undefined' && window.open) {
+                    window.open(mgUrl, '_blank');
+                  } else {
+                    Linking.openURL(mgUrl);
+                  }
+                } catch {
+                  Linking.openURL(mgUrl);
+                }
+              }}
+              activeOpacity={0.75}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                backgroundColor: '#EFF6FF',
+                borderWidth: 1,
+                borderColor: '#BFDBFE',
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 12,
+              }}
+            >
+              <Ionicons name="school-outline" size={11} color="#1D4ED8" />
+              <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#1E3A8A' }}>mgtest</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.header}>
+          <TouchableOpacity
+            style={styles.serverSettingsBtn}
+            onPress={handleOpenServerSettings}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="server-outline" size={20} color="#64748B" />
+          </TouchableOpacity>
+          <View style={styles.brandIconWrap}>
+            <Ionicons name="school" size={32} color="#FFFFFF" />
+          </View>
+          <Text style={styles.brandTitle}>Öğretmen Ajanda</Text>
+          <Text style={styles.brandSub}>
+            Kurumsal, hibrit ve çok rollü eğitim platformu
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 8 }}>
+            <View style={styles.brandMetaBadge}>
+              <Ionicons name="sparkles-outline" size={12} color="#4F46E5" />
+              <Text style={styles.brandMetaEmail}>v{CURRENT_APP_VERSION}</Text>
+            </View>
+            <View style={styles.brandMetaBadge}>
+              <Ionicons name="mail-outline" size={12} color="#4F46E5" />
+              <Text style={styles.brandMetaEmail}>gundoner@yahoo.com</Text>
+            </View>
+          </View>
+
+          {/* Mobil APK İndir Butonu */}
+          <TouchableOpacity
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              alignSelf: 'center',
+              backgroundColor: '#ECFDF5',
+              borderWidth: 1.5,
+              borderColor: '#10B981',
+              borderRadius: 24,
+              paddingHorizontal: 16,
+              paddingVertical: 7,
+              marginTop: 10,
+              gap: 8,
+            }}
+            onPress={() => {
+              const apkUrl = DEFAULT_APK_DOWNLOAD_URL;
+              try {
+                if (typeof window !== 'undefined' && window.open) {
+                  window.open(apkUrl, '_blank');
+                } else {
+                  Linking.openURL(apkUrl);
+                }
+              } catch {
                 Linking.openURL(apkUrl);
               }
-            } catch {
-              Linking.openURL(apkUrl);
-            }
-          }}
-          activeOpacity={0.8}
-        >
-          <Ionicons name="logo-android" size={18} color="#059669" />
-          <Text style={{ fontSize: 13, fontWeight: '800', color: '#065F46' }}>
-            Mobil Uygulamayı İndir (Android APK v2.0)
-          </Text>
-          <Ionicons name="cloud-download-outline" size={16} color="#059669" />
-        </TouchableOpacity>
-      </View>
+            }}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="logo-android" size={18} color="#059669" />
+            <Text style={{ fontSize: 13, fontWeight: '800', color: '#065F46' }}>
+              Mobil Uygulamayı İndir (Android APK v{CURRENT_APP_VERSION})
+            </Text>
+            <Ionicons name="cloud-download-outline" size={16} color="#059669" />
+          </TouchableOpacity>
+        </View>
+      )}
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.contentWrap} showsVerticalScrollIndicator={false}>
         {/* BÖLÜM 1: ENTEGRE KURUM ALANI (GİRİŞ VEYA AKTİF KURUM KARTI) */}
         {activeInstitution && !isEditingKurum ? (
           /* Aktif Doğrulanmış Kurum Kartı */
           <View style={styles.activeInstBanner}>
-            <View style={styles.activeInstIcon}>
-              <Ionicons name="business" size={22} color="#4F46E5" />
-            </View>
+            {activeInstitution.logoPath ? (
+              <View
+                style={{
+                  width: Platform.OS === 'web' ? 56 : 44,
+                  height: Platform.OS === 'web' ? 56 : 44,
+                  borderRadius: 12,
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#C7D2FE',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  overflow: 'hidden',
+                  padding: 3,
+                }}
+              >
+                <Image
+                  source={{
+                    uri: resolveLogoUri(activeInstitution.logoPath),
+                  }}
+                  style={{ width: '100%', height: '100%', resizeMode: 'contain' }}
+                />
+              </View>
+            ) : (
+              <View style={styles.activeInstIcon}>
+                <Ionicons name="business" size={22} color="#4F46E5" />
+              </View>
+            )}
             <View style={{ flex: 1 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <Text style={styles.activeInstName}>{activeInstitution.name}</Text>
@@ -693,19 +952,35 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
                 value={kurumInput}
                 onChangeText={(text) => {
                   setKurumInput(text);
-                  if (activeInstitution) {
-                    setActiveInstitution({
-                      ...activeInstitution,
-                      name: text,
-                      code: text.toLowerCase().replace(/\s+/g, '-'),
-                    });
-                  }
+                  if (kurumError) setKurumError(null);
                 }}
                 autoCapitalize="none"
                 autoCorrect={false}
                 onSubmitEditing={() => handleVerifyKurum()}
               />
             </View>
+
+            {kurumError && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  backgroundColor: '#FEF2F2',
+                  borderWidth: 1,
+                  borderColor: '#FECACA',
+                  borderRadius: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  marginBottom: 8,
+                }}
+              >
+                <Ionicons name="alert-circle" size={16} color="#DC2626" />
+                <Text style={{ flex: 1, fontSize: 12, fontWeight: '700', color: '#B91C1C' }}>
+                  {kurumError}
+                </Text>
+              </View>
+            )}
 
             <View style={styles.instActionRow}>
               {/* Beni Hatırla Switch / Checkbox */}
@@ -719,7 +994,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
                   size={19}
                   color={rememberMe ? '#4F46E5' : Colors.textMuted}
                 />
-                <Text style={styles.rememberText}>Bu kurum adını hatırla</Text>
+                <Text style={styles.rememberText}>Okul / Kurum Kodunu Hatırla</Text>
               </TouchableOpacity>
 
               {/* Kurumu Doğrula Butonu */}
@@ -795,39 +1070,20 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
             <Ionicons name="chevron-forward" size={20} color={Colors.textMuted} />
           </TouchableOpacity>
 
-          {/* 3. ÖĞRENCİ KARTI */}
+          {/* 3. ÖĞRENCİ / VELİ TEK GİRİŞ KARTI */}
           <TouchableOpacity style={styles.roleCard} onPress={handleSelectStudent} activeOpacity={0.85}>
             <View style={[styles.roleIconWrap, { backgroundColor: '#ECFDF5' }]}>
-              <Ionicons name="school" size={28} color="#059669" />
+              <Ionicons name="people" size={28} color="#059669" />
             </View>
             <View style={{ flex: 1 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text style={styles.roleCardTitle}>Öğrenci Paneli</Text>
+                <Text style={styles.roleCardTitle}>Öğrenci / Veli Girişi</Text>
                 <View style={[styles.popBadge, { backgroundColor: '#D1FAE5' }]}>
-                  <Text style={[styles.popBadgeText, { color: '#065F46' }]}>Öğrenci</Text>
+                  <Text style={[styles.popBadgeText, { color: '#065F46' }]}>Ortak Portal</Text>
                 </View>
               </View>
               <Text style={styles.roleCardDesc}>
-                Ödev teslimleri, quizler, sınıf haftalık ders programı ve öğrenci bildirimleri.
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={20} color={Colors.textMuted} />
-          </TouchableOpacity>
-
-          {/* 4. VELİ KARTI */}
-          <TouchableOpacity style={styles.roleCard} onPress={handleSelectParent} activeOpacity={0.85}>
-            <View style={[styles.roleIconWrap, { backgroundColor: '#EFF6FF' }]}>
-              <Ionicons name="people" size={28} color="#2563EB" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text style={styles.roleCardTitle}>Veli Portalı</Text>
-                <View style={[styles.popBadge, { backgroundColor: '#DBEAFE' }]}>
-                  <Text style={[styles.popBadgeText, { color: '#1E40AF' }]}>Veli Takip</Text>
-                </View>
-              </View>
-              <Text style={styles.roleCardDesc}>
-                Öğrenci gelişim takibi, pedagojik öğretmen görüşleri, ders programı ve veli anonsları.
+                Öğrenci ve veli girişleri tek ekranda: ders programı, ödevler, sınavlar, öğretmen görüşleri ve anonslar.
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={20} color={Colors.textMuted} />
@@ -836,7 +1092,7 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
           {/* Telif Hakları & İletişim Footer */}
           <View style={styles.footerCopyrightBox}>
             <Text style={styles.footerCopyrightText}>
-              © {new Date().getFullYear()} Öğretmen Ajanda v1.0.10 • Tüm hakları saklıdır.
+              © {new Date().getFullYear()} Öğretmen Ajanda v{CURRENT_APP_VERSION} • Tüm hakları saklıdır.
             </Text>
             <View style={styles.footerContactRow}>
               <Ionicons name="mail-outline" size={12} color={Colors.textMuted} />
@@ -995,11 +1251,42 @@ export const RoleSelectScreen: React.FC<RoleSelectScreenProps> = ({ onRoleSelect
                   <ActivityIndicator size="small" color="#fff" />
                 ) : (
                   <Text style={styles.confirmBtnText}>
-                    {teacherSchoolCode.trim() ? 'Okula Giriş Yap' : 'Bireysel Giriş Yap'}
+                    {teacherSchoolCode.trim() ? 'Okula Giriş Yap' : 'Kurumsal Giriş Yap'}
                   </Text>
                 )}
               </TouchableOpacity>
             </View>
+
+            {/* Bağımsız (Okula Bağlı Olmayan) Öğretmen Modu Butonu */}
+            <TouchableOpacity
+              style={{
+                marginTop: 12,
+                backgroundColor: '#ECFDF5',
+                borderWidth: 1.5,
+                borderColor: '#6EE7B7',
+                borderRadius: 12,
+                paddingVertical: 10,
+                paddingHorizontal: 12,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+              }}
+              onPress={handleEnterAsIndependentTeacher}
+              disabled={teacherLoading}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="rocket-outline" size={18} color="#047857" />
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#065F46' }}>
+                  Okula Bağlı Olmadan (Bağımsız Öğretmen) Kullan
+                </Text>
+                <Text style={{ fontSize: 10.5, color: '#047857', marginTop: 1 }}>
+                  Bireysel kullanım: Yıllık plan, ders programı ve tüm modüllerde sıfır kısıtlama
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color="#047857" />
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>

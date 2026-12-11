@@ -19,12 +19,18 @@ namespace OgretmenAjanda.Api.Controllers
         private readonly AppDbContext _context;
         private readonly ITokenService _tokenService;
         private readonly IAuditLogService _auditLogService;
+        private readonly IMgtestSyncService _mgtestSync;
 
-        public AuthController(AppDbContext context, ITokenService tokenService, IAuditLogService auditLogService)
+        public AuthController(
+            AppDbContext context,
+            ITokenService tokenService,
+            IAuditLogService auditLogService,
+            IMgtestSyncService mgtestSync)
         {
             _context = context;
             _tokenService = tokenService;
             _auditLogService = auditLogService;
+            _mgtestSync = mgtestSync;
         }
 
         [AllowAnonymous]
@@ -44,9 +50,10 @@ namespace OgretmenAjanda.Api.Controllers
 
             if (inst == null)
             {
-                // Fallback: Belki CustomerId olarak okullarda kayıtlıdır
+                // Fallback: Belki CustomerId veya okul Code olarak okullarda kayıtlıdır
                 var schoolMatch = await _context.Schools
-                    .FirstOrDefaultAsync(s => s.CustomerId != null && s.CustomerId.ToLower() == clean);
+                    .FirstOrDefaultAsync(s => (s.CustomerId != null && s.CustomerId.ToLower() == clean) ||
+                                              (s.Code != null && s.Code.ToLower() == clean));
                 if (schoolMatch != null)
                 {
                     return Ok(new
@@ -54,8 +61,10 @@ namespace OgretmenAjanda.Api.Controllers
                         success = true,
                         data = new
                         {
-                            code = schoolMatch.CustomerId,
+                            code = schoolMatch.CustomerId ?? schoolMatch.Code,
                             name = schoolMatch.Name,
+                            schoolName = schoolMatch.Name,
+                            logoPath = schoolMatch.LogoPath,
                             maxSchoolCount = 2,
                             isActive = schoolMatch.IsActive,
                             isExpired = schoolMatch.LicenseExpiresAt.HasValue && schoolMatch.LicenseExpiresAt.Value < DateTime.UtcNow
@@ -67,6 +76,13 @@ namespace OgretmenAjanda.Api.Controllers
             }
 
             var isExpired = inst.LicenseExpiresAt.HasValue && inst.LicenseExpiresAt.Value < DateTime.UtcNow;
+            var instSchool = await _context.Schools
+                .Where(s => s.IsActive &&
+                            ((s.CustomerId != null && s.CustomerId.ToLower() == inst.Code.ToLower()) ||
+                             (inst.AdminUserId.HasValue && s.AdminUserId == inst.AdminUserId.Value)))
+                .OrderByDescending(s => !string.IsNullOrEmpty(s.LogoPath))
+                .Select(s => new { s.Name, s.LogoPath })
+                .FirstOrDefaultAsync();
 
             return Ok(new
             {
@@ -75,6 +91,8 @@ namespace OgretmenAjanda.Api.Controllers
                 {
                     code = inst.Code,
                     name = inst.Name,
+                    schoolName = instSchool?.Name,
+                    logoPath = instSchool?.LogoPath,
                     maxSchoolCount = inst.MaxSchoolCount,
                     isActive = inst.IsActive,
                     isExpired
@@ -104,10 +122,10 @@ namespace OgretmenAjanda.Api.Controllers
                     validCodes.Add("mg-egitim");
                 }
 
-                // Kurum Kodu ile eşleşen kullanıcı (SuperAdmin hariç kullanıcı adı çakışmalarını önler)
+                // Kurum Kodu ile eşleşen kullanıcı (SuperAdmin yalnızca 'ogretmenajanda' kurum koduyla eşleşebilir)
                 user = await _context.Users.FirstOrDefaultAsync(u =>
                     u.Username.ToLower() == cleanUsername &&
-                    (u.Role == UserRoles.SuperAdmin ||
+                    ((u.Role == UserRoles.SuperAdmin && cleanInst == "ogretmenajanda") ||
                      (u.CustomerId != null && validCodes.Contains(u.CustomerId.ToLower())) ||
                      (u.RelationId != null && validCodes.Contains(u.RelationId.ToLower()))));
 
@@ -121,7 +139,8 @@ namespace OgretmenAjanda.Api.Controllers
 
                     user = await _context.Users.FirstOrDefaultAsync(u =>
                         u.Username.ToLower() == cleanUsername &&
-                        ((u.SchoolId.HasValue && matchingSchoolIds.Contains(u.SchoolId.Value)) || u.Role == UserRoles.SuperAdmin));
+                        ((u.SchoolId.HasValue && matchingSchoolIds.Contains(u.SchoolId.Value)) ||
+                         (u.Role == UserRoles.SuperAdmin && cleanInst == "ogretmenajanda")));
                 }
             }
             else
@@ -132,6 +151,11 @@ namespace OgretmenAjanda.Api.Controllers
             if (user == null || !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
             {
                 return Unauthorized(new { message = "Kullanıcı adı veya şifre hatalı." });
+            }
+
+            if (user.Role == UserRoles.SuperAdmin && cleanInst != "ogretmenajanda")
+            {
+                return StatusCode(403, new { message = "Süper Admin girişi için kurum bağlama kısmında 'ogretmenajanda' kodu ile bağlanmanız zorunludur." });
             }
 
             // Güvenlik Önlemi: Öğrenci ve veliler genel personel/yönetici girişinden (POST /api/auth/login) giriş yapamaz!
@@ -247,8 +271,9 @@ namespace OgretmenAjanda.Api.Controllers
             var relationId = user.RelationId ?? school?.RelationId;
 
             bool isInstitutionAdmin = user.Role == UserRoles.SuperAdmin ||
-                ((user.Role == UserRoles.SchoolAdmin || user.Role == UserRoles.InstitutionAdmin) &&
-                 (!user.SchoolId.HasValue || _context.Institutions.Any(i => i.AdminUserId == user.Id || (!string.IsNullOrEmpty(customerId) && i.Code.ToLower() == customerId.ToLower()))));
+                user.Role == UserRoles.InstitutionAdmin ||
+                (user.Role == UserRoles.SchoolAdmin &&
+                 (!user.SchoolId.HasValue || _context.Institutions.Any(i => i.AdminUserId == user.Id)));
 
             List<SchoolDto> affiliatedSchools;
             if (isInstitutionAdmin)
@@ -269,7 +294,8 @@ namespace OgretmenAjanda.Api.Controllers
                         Address = s.Address,
                         Phone = s.Phone,
                         GeminiApiKey = s.GeminiApiKey,
-                        GeminiModel = s.GeminiModel
+                        GeminiModel = s.GeminiModel,
+                        LogoPath = s.LogoPath
                     })
                     .ToListAsync();
             }
@@ -308,7 +334,8 @@ namespace OgretmenAjanda.Api.Controllers
                             Address = s.Address,
                             Phone = s.Phone,
                             GeminiApiKey = s.GeminiApiKey,
-                            GeminiModel = s.GeminiModel
+                            GeminiModel = s.GeminiModel,
+                            LogoPath = s.LogoPath
                         })
                         .ToListAsync();
                 }
@@ -328,11 +355,14 @@ namespace OgretmenAjanda.Api.Controllers
                             Address = s.Address,
                             Phone = s.Phone,
                             GeminiApiKey = s.GeminiApiKey,
-                            GeminiModel = s.GeminiModel
+                            GeminiModel = s.GeminiModel,
+                            LogoPath = s.LogoPath
                         })
                         .ToListAsync();
                 }
             }
+
+            try { await _mgtestSync.EnsureMgtestUserAsync(user, request.Password); } catch { }
 
             return Ok(new LoginResponse
             {
@@ -344,12 +374,14 @@ namespace OgretmenAjanda.Api.Controllers
                 SchoolId = user.SchoolId,
                 SchoolCode = school?.Code,
                 SchoolName = school?.Name,
+                SchoolLogoPath = school?.LogoPath,
                 CustomerId = user.CustomerId ?? school?.CustomerId,
                 RelationId = user.RelationId ?? school?.RelationId,
                 GeminiApiKey = school?.GeminiApiKey,
                 LicenseExpiresAt = user.LicenseExpiresAt ?? school?.LicenseExpiresAt,
                 AssignedClassesJson = user.AssignedClassesJson,
                 AssignedLessonsJson = user.AssignedLessonsJson,
+                PermissionsJson = user.PermissionsJson,
                 IsInstitutionAdmin = isInstitutionAdmin,
                 AffiliatedSchools = affiliatedSchools
             });
@@ -483,7 +515,8 @@ namespace OgretmenAjanda.Api.Controllers
                 }
                 catch {}
 
-                return Ok(new LoginResponse
+
+            return Ok(new LoginResponse
                 {
                     Token = parentToken,
                     UserId = student.Id, // Dashboard'ın studentId ile beslenmesi için
@@ -493,6 +526,7 @@ namespace OgretmenAjanda.Api.Controllers
                     SchoolId = school.Id,
                     SchoolCode = school.Code,
                     SchoolName = school.Name,
+                    SchoolLogoPath = school.LogoPath,
                     CustomerId = school.CustomerId,
                     RelationId = studentRelationId
                 });
@@ -576,6 +610,7 @@ namespace OgretmenAjanda.Api.Controllers
             }
             catch {}
 
+
             return Ok(new LoginResponse
             {
                 Token = token,
@@ -586,6 +621,7 @@ namespace OgretmenAjanda.Api.Controllers
                 SchoolId = school.Id,
                 SchoolCode = school.Code,
                 SchoolName = school.Name,
+                SchoolLogoPath = school.LogoPath,
                 CustomerId = school.CustomerId,
                 RelationId = studentRelationId
             });
@@ -647,6 +683,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             var token = _tokenService.GenerateToken(teacher, school.Code);
 
+
             return Ok(new LoginResponse
             {
                 Token = token,
@@ -657,6 +694,7 @@ namespace OgretmenAjanda.Api.Controllers
                 SchoolId = school.Id,
                 SchoolCode = school.Code,
                 SchoolName = school.Name,
+                SchoolLogoPath = school.LogoPath,
                 CustomerId = school.CustomerId,
                 RelationId = school.RelationId,
                 GeminiApiKey = school.GeminiApiKey,
@@ -681,6 +719,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             var role = User.FindFirstValue(ClaimTypes.Role);
             user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
+            try { await _mgtestSync.EnsureMgtestUserAsync(user, request.NewPassword); } catch { }
 
             // Veli ve Öğrenci Şifrelerinin Bağımsız Yönetimi (Öğrenci velininkini değiştiremez, veli öğrencininkini değiştiremez)
             if (string.Equals(role, UserRoles.Parent, StringComparison.OrdinalIgnoreCase))
@@ -747,6 +786,7 @@ namespace OgretmenAjanda.Api.Controllers
                 }
 
                 user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
+                try { await _mgtestSync.EnsureMgtestUserAsync(user, request.NewPassword); } catch { }
             }
 
             await _context.SaveChangesAsync();
@@ -823,5 +863,233 @@ namespace OgretmenAjanda.Api.Controllers
 
             return Ok(new { success = true });
         }
+
+        public class SuperAdminAccountUpdateRequest
+        {
+            public string CurrentPassword { get; set; } = string.Empty;
+            public string? NewUsername { get; set; }
+            public string? NewPassword { get; set; }
+        }
+
+        [Authorize(Roles = UserRoles.SuperAdmin)]
+        [HttpPost("superadmin-account")]
+        public async Task<IActionResult> UpdateSuperAdminAccount([FromBody] SuperAdminAccountUpdateRequest request)
+        {
+            var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!Guid.TryParse(userIdStr, out var userId)) return Unauthorized();
+
+            var user = await _context.Users.FindAsync(userId);
+            if (user == null || user.Role != UserRoles.SuperAdmin) return NotFound();
+
+            if (string.IsNullOrWhiteSpace(request.CurrentPassword) || !BCrypt.Net.BCrypt.Verify(request.CurrentPassword, user.PasswordHash))
+            {
+                return BadRequest(new { message = "Mevcut şifreniz hatalı." });
+            }
+
+            var cleanNewUsername = request.NewUsername?.Trim();
+            if (!string.IsNullOrWhiteSpace(cleanNewUsername) && !string.Equals(cleanNewUsername, user.Username, StringComparison.OrdinalIgnoreCase))
+            {
+                var exists = await _context.Users.AnyAsync(u => u.Id != user.Id && u.Username.ToLower() == cleanNewUsername.ToLower());
+                if (exists)
+                {
+                    return BadRequest(new { message = "Bu kullanıcı adı zaten kullanımda." });
+                }
+                user.Username = cleanNewUsername;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.NewPassword))
+            {
+                if (request.NewPassword.Trim().Length < 4)
+                {
+                    return BadRequest(new { message = "Yeni şifre en az 4 karakter olmalıdır." });
+                }
+                user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword.Trim());
+                try { await _mgtestSync.EnsureMgtestUserAsync(user, request.NewPassword.Trim()); } catch { }
+            }
+
+            await _context.SaveChangesAsync();
+
+            var token = _tokenService.GenerateToken(user, null);
+            return Ok(new
+            {
+                message = "Süper Admin hesap bilgileri güncellendi.",
+                token,
+                userId = user.Id,
+                username = user.Username,
+                fullName = user.FullName,
+                role = user.Role
+            });
+        }
+
+        // ==================== ADMIN KULLANICI OLARAK GİRİŞ YAP (IMPERSONATE) ====================
+        [Authorize]
+        [HttpPost("impersonate")]
+        public async Task<IActionResult> Impersonate([FromBody] ImpersonateRequest request)
+        {
+            var callerRole = (User.FindFirstValue(ClaimTypes.Role) ?? "").ToUpperInvariant();
+            if (callerRole != UserRoles.SchoolAdmin &&
+                callerRole != UserRoles.InstitutionAdmin &&
+                callerRole != UserRoles.SuperAdmin)
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Bu işlem yalnızca Okul Admini veya Süper Admin tarafından yapılabilir." });
+            }
+
+            if (request == null || request.TargetId == Guid.Empty)
+                return BadRequest(new { message = "Hedef kullanıcı bilgisi gereklidir." });
+
+            var callerIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            Guid.TryParse(callerIdStr, out var callerId);
+            var callerName = User.FindFirstValue(ClaimTypes.Name) ?? "Admin";
+
+            if (callerRole != UserRoles.SuperAdmin && callerId != Guid.Empty)
+            {
+                var callerEntity = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == callerId);
+                if (callerEntity != null && !string.IsNullOrWhiteSpace(callerEntity.PermissionsJson))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(callerEntity.PermissionsJson);
+                        if (doc.RootElement.TryGetProperty("adminCap.impersonate", out var cap) && cap.ValueKind == System.Text.Json.JsonValueKind.False)
+                        {
+                            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Başka kullanıcı olarak giriş yapma yetkiniz Süper Admin tarafından kapatılmıştır." });
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            var school = request.SchoolId.HasValue
+                ? await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == request.SchoolId.Value)
+                : null;
+
+            var targetType = (request.TargetType ?? "").Trim().ToUpperInvariant();
+            var clientIp = HttpContext?.Connection?.RemoteIpAddress?.ToString();
+
+            if (targetType == "STUDENT" || targetType == "PARENT")
+            {
+                var student = await _context.Students.AsNoTracking().FirstOrDefaultAsync(s =>
+                    s.Id == request.TargetId && (!request.SchoolId.HasValue || s.SchoolId == request.SchoolId.Value));
+                if (student == null)
+                    return NotFound(new { message = "Öğrenci kaydı bulunamadı." });
+
+                school ??= await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == student.SchoolId);
+                if (school == null)
+                    return NotFound(new { message = "Öğrencinin okulu bulunamadı." });
+
+                var targetRole = targetType == "PARENT" ? UserRoles.Parent : UserRoles.Student;
+                var studentUser = new User
+                {
+                    Id = student.Id,
+                    Username = student.StudentNumber,
+                    FullName = student.FullName,
+                    Role = targetRole,
+                    SchoolId = school.Id
+                };
+
+                var token = _tokenService.GenerateToken(studentUser, school.Code);
+
+                try
+                {
+                    await _auditLogService.LogAsync(
+                        _context, school.Id, callerId, callerName, callerName, callerRole,
+                        "IMPERSONATE", targetRole, student.Id.ToString(),
+                        $"{callerName}, {student.FullName} ({student.StudentNumber}) adına {targetRole} paneline giriş yaptı.",
+                        null, clientIp
+                    );
+                    await _context.SaveChangesAsync();
+                }
+                catch { }
+
+
+            return Ok(new LoginResponse
+                {
+                    Token = token,
+                    UserId = student.Id,
+                    Username = student.StudentNumber,
+                    FullName = student.FullName,
+                    Role = targetRole,
+                    SchoolId = school.Id,
+                    SchoolCode = school.Code,
+                    SchoolName = school.Name,
+                    SchoolLogoPath = school.LogoPath,
+                    CustomerId = school.CustomerId,
+                    RelationId = student.RelationId ?? school.RelationId
+                });
+            }
+            else
+            {
+                var targetUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == request.TargetId);
+                if (targetUser == null)
+                    return NotFound(new { message = "Kullanıcı bulunamadı." });
+
+                if (targetUser.Role == UserRoles.SuperAdmin && callerRole != UserRoles.SuperAdmin)
+                    return StatusCode(StatusCodes.Status403Forbidden, new { message = "Süper Admin hesabına geçiş yapılamaz." });
+
+                var targetSchoolId = request.SchoolId ?? targetUser.SchoolId;
+                if (school == null && targetSchoolId.HasValue)
+                    school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == targetSchoolId.Value);
+
+                var token = _tokenService.GenerateToken(targetUser, school?.Code);
+
+                try
+                {
+                    await _auditLogService.LogAsync(
+                        _context, school?.Id ?? targetUser.SchoolId, callerId, callerName, callerName, callerRole,
+                        "IMPERSONATE", targetUser.Role, targetUser.Id.ToString(),
+                        $"{callerName}, {targetUser.FullName} ({targetUser.Username}) adına paneline giriş yaptı.",
+                        null, clientIp
+                    );
+                    await _context.SaveChangesAsync();
+                }
+                catch { }
+
+                var affiliated = school != null
+                    ? new List<SchoolDto>
+                    {
+                        new SchoolDto
+                        {
+                            Id = school.Id,
+                            Name = school.Name,
+                            Code = school.Code,
+                            Address = school.Address,
+                            Phone = school.Phone,
+                            GeminiApiKey = school.GeminiApiKey,
+                            GeminiModel = school.GeminiModel,
+                            LogoPath = school.LogoPath
+                        }
+                    }
+                    : new List<SchoolDto>();
+
+
+            return Ok(new LoginResponse
+                {
+                    Token = token,
+                    UserId = targetUser.Id,
+                    Username = targetUser.Username,
+                    FullName = targetUser.FullName,
+                    Role = targetUser.Role,
+                    SchoolId = school?.Id ?? targetUser.SchoolId,
+                    SchoolCode = school?.Code,
+                    SchoolName = school?.Name,
+                    SchoolLogoPath = school?.LogoPath,
+                    CustomerId = targetUser.CustomerId ?? school?.CustomerId,
+                    RelationId = targetUser.RelationId ?? school?.RelationId,
+                    GeminiApiKey = school?.GeminiApiKey,
+                    LicenseExpiresAt = targetUser.LicenseExpiresAt ?? school?.LicenseExpiresAt,
+                    AssignedClassesJson = targetUser.AssignedClassesJson,
+                    AssignedLessonsJson = targetUser.AssignedLessonsJson,
+                    PermissionsJson = targetUser.PermissionsJson,
+                    IsInstitutionAdmin = false,
+                    AffiliatedSchools = affiliated
+                });
+            }
+        }
+    }
+
+    public class ImpersonateRequest
+    {
+        public Guid TargetId { get; set; }
+        public string TargetType { get; set; } = "TEACHER"; // TEACHER, STAFF, STUDENT, PARENT
+        public Guid? SchoolId { get; set; }
     }
 }

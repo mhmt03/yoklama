@@ -529,6 +529,7 @@ const runSchema = async (db: SQLite.SQLiteDatabase): Promise<void> => {
     { table: 'student_notes', col: 'server_id', type: 'TEXT' },
     { table: 'student_notes', col: 'sync_status', type: "TEXT DEFAULT 'DRAFT'" },
     { table: 'student_notes', col: 'is_shared_with_parent', type: 'INTEGER DEFAULT 0' },
+    { table: 'student_notes', col: 'is_shared_with_student', type: 'INTEGER DEFAULT 0' },
     { table: 'classes', col: 'server_id', type: 'TEXT' },
     { table: 'classes', col: 'sync_status', type: "TEXT DEFAULT 'SYNCED'" },
   ];
@@ -578,6 +579,38 @@ const runSchema = async (db: SQLite.SQLiteDatabase): Promise<void> => {
   } catch {
     // Ignore
   }
+
+  // Classic Exam Tables Migration
+  try {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS classic_exam_configs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        school_id INTEGER,
+        class_id INTEGER NOT NULL,
+        course_name TEXT NOT NULL,
+        exam_title TEXT NOT NULL,
+        term INTEGER DEFAULT 1,
+        question_count INTEGER NOT NULL,
+        question_max_scores TEXT NOT NULL,
+        is_shared_with_student INTEGER DEFAULT 0,
+        is_shared_with_parent INTEGER DEFAULT 0,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(class_id, course_name, exam_title)
+      );
+
+      CREATE TABLE IF NOT EXISTS classic_exam_scores (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exam_config_id INTEGER NOT NULL,
+        student_id INTEGER NOT NULL,
+        scores_json TEXT NOT NULL,
+        total_score REAL DEFAULT 0,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (exam_config_id) REFERENCES classic_exam_configs(id) ON DELETE CASCADE,
+        FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+        UNIQUE(exam_config_id, student_id)
+      );
+    `);
+  } catch {}
 
   // Backfill grade_level for classes and students if unpopulated
   try {

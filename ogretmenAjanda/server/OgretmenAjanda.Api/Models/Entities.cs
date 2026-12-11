@@ -89,7 +89,63 @@ namespace OgretmenAjanda.Api.Models
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime? LicenseExpiresAt { get; set; } // Okul lisansı son kullanma tarihi
         public int DailyLessonHours { get; set; } = 8; // Okulun günlük ders saati (varsayılan 8, örn: 7, 8, 9, 10)
+        [MaxLength(300)]
+        public string? LogoPath { get; set; } // Okul logosu dosya yolu (/uploads/...)
+
+        [MaxLength(50)]
+        public string ActiveAcademicYear { get; set; } = "2026-2027"; // Okulun aktif eğitim-öğretim yılı
+
+        public bool CanUseMgtest { get; set; } = true; // SuperAdmin okul bazlı mgtest kullanım yetkisi
+
         public bool IsActive { get; set; } = true;
+    }
+
+    public class AcademicYear
+    {
+        [Key]
+        public Guid Id { get; set; } = Guid.NewGuid();
+
+        public Guid SchoolId { get; set; }
+
+        [Required, MaxLength(50)]
+        public string Code { get; set; } = string.Empty; // Örn: "2025-2026", "2026-2027"
+
+        [MaxLength(100)]
+        public string Name { get; set; } = string.Empty; // Örn: "2025-2026 Eğitim Öğretim Yılı"
+
+        public bool IsActive { get; set; } = false;
+        public bool IsLocked { get; set; } = false; // Eski dönemler salt-okunur kilitlenebilir
+
+        public DateTime? StartDate { get; set; }
+        public DateTime? EndDate { get; set; }
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    public class StudentEnrollment
+    {
+        [Key]
+        public Guid Id { get; set; } = Guid.NewGuid();
+
+        public Guid SchoolId { get; set; }
+        public Guid StudentId { get; set; }
+
+        [Required, MaxLength(50)]
+        public string AcademicYear { get; set; } = string.Empty;
+
+        [Required, MaxLength(20)]
+        public string Grade { get; set; } = string.Empty;
+
+        [Required, MaxLength(20)]
+        public string Section { get; set; } = string.Empty;
+
+        [MaxLength(30)]
+        public string StudentNumber { get; set; } = string.Empty;
+
+        // ACTIVE, PROMOTED, REPEATED, GRADUATED, TRANSFERRED
+        [MaxLength(20)]
+        public string Status { get; set; } = "ACTIVE";
+
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 
     public class User
@@ -202,6 +258,36 @@ namespace OgretmenAjanda.Api.Models
         [MaxLength(50)]
         public string? StudentCustomPassword { get; set; } // Admin ekranında öğrenci şifresini net görebilmek/sıfırlamak için
 
+        public DateTime? MessagesClearedAt { get; set; } // Admin tarafından öğrencinin mesaj kutusunun en son temizlendiği tarih
+
+        // Dönem & Mezuniyet (Alumni) Alanları
+        [MaxLength(20)]
+        public string Status { get; set; } = "ACTIVE"; // ACTIVE, GRADUATED, TRANSFERRED, PASSIVE
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
+
+        [MaxLength(50)]
+        public string? GraduationYear { get; set; } // Örn: "2025-2026"
+
+        [MaxLength(30)]
+        public string? GraduatedClass { get; set; } // Örn: "12-A"
+
+        [MaxLength(200)]
+        public string? UniversityName { get; set; } // Kazandığı üniversite / okul
+
+        [MaxLength(200)]
+        public string? DepartmentName { get; set; } // Kazandığı bölüm
+
+        [MaxLength(30)]
+        public string? AlumniPhone { get; set; }
+
+        [MaxLength(150)]
+        public string? AlumniEmail { get; set; }
+
+        [MaxLength(1000)]
+        public string? AlumniNotes { get; set; }
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
@@ -232,6 +318,9 @@ namespace OgretmenAjanda.Api.Models
 
         [MaxLength(30)]
         public string TargetSection { get; set; } = string.Empty;
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -285,6 +374,9 @@ namespace OgretmenAjanda.Api.Models
         [MaxLength(20)]
         public string TargetAudience { get; set; } = "BOTH"; // "BOTH", "PARENT", "STUDENT"
 
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
@@ -317,6 +409,9 @@ namespace OgretmenAjanda.Api.Models
 
         [MaxLength(50)]
         public string? Classroom { get; set; }
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
     }
 
     public class YearlyPlanItem
@@ -341,6 +436,9 @@ namespace OgretmenAjanda.Api.Models
         public string Subject { get; set; } = string.Empty; // Ders Defterine yazılacak konu
 
         public string LearningOutcomes { get; set; } = string.Empty; // Kazanımlar
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
     }
 
     public class AppMessage
@@ -489,6 +587,9 @@ namespace OgretmenAjanda.Api.Models
         [MaxLength(20)]
         public string? Date { get; set; } // YYYY-MM-DD (Opsiyonel belirli bir gün için)
 
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 
@@ -523,11 +624,17 @@ namespace OgretmenAjanda.Api.Models
         [MaxLength(300)]
         public string? AbsenceReason { get; set; }
 
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
+
         [Required, MaxLength(120)]
         public string SubstituteTeacherName { get; set; } = string.Empty;
 
         [MaxLength(100)]
         public string? DutyPlace { get; set; }
+
+        [MaxLength(30)]
+        public string? AssignmentType { get; set; } = "ALL_DAY"; // ALL_DAY | SINGLE_LESSON
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
@@ -719,13 +826,22 @@ namespace OgretmenAjanda.Api.Models
 
         public Guid? OptikFormId { get; set; }
 
+        [MaxLength(100)]
+        public string? MgtestSablonKodu { get; set; }
+
+        public string? MgtestSablonJson { get; set; }
+
         public double TabanPuan { get; set; } = 100.0;
         public double ToplamPuan { get; set; } = 500.0;
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
 
         // Görünürlük ve Yetki Anahtarları
         public bool IsPublishedToStudents { get; set; } = false; // Öğrenci ve Veli sınav sonucunu görsün mü?
         public bool ShowRankingToStudents { get; set; } = false; // Öğrenci/Veli ekranında okul/şube sırası görünsün mü?
-        public bool IsVisibleToTeachers { get; set; } = true;    // Öğretmenler sınav sonuçlarını görebilsin mi?
+        public bool IsVisibleToTeachers { get; set; } = true;    // Öğretmenler sınav sonuçlarını görebilsin mi? (Branş + Sınıf İzole)
+    public bool IsVisibleToTeachersClassOnly { get; set; } = false; // Öğretmenler girdiği sınıfların tam sınav sonuçlarını (branş kısıtı olmadan) görebilsin mi?
         public bool HasKazanimAnalysis { get; set; } = false;    // Konu ve kazanım analizi aktif mi?
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
@@ -950,6 +1066,75 @@ namespace OgretmenAjanda.Api.Models
         public string? Notes { get; set; }
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    public class ClassicExamConfigEntity
+    {
+        [Key]
+        public Guid Id { get; set; } = Guid.NewGuid();
+
+        public Guid SchoolId { get; set; }
+
+        [MaxLength(60)]
+        public string? SchoolCode { get; set; }
+
+        [Required]
+        public Guid TeacherId { get; set; }
+
+        [MaxLength(120)]
+        public string? TeacherName { get; set; }
+
+        [Required, MaxLength(80)]
+        public string ClassName { get; set; } = string.Empty;
+
+        [Required, MaxLength(150)]
+        public string CourseName { get; set; } = string.Empty;
+
+        [Required, MaxLength(200)]
+        public string ExamTitle { get; set; } = string.Empty;
+
+        public int Term { get; set; } = 1;
+
+        [MaxLength(30)]
+        public string ExamType { get; set; } = "exam1";
+
+        public int QuestionCount { get; set; } = 10;
+
+        public string QuestionMaxScoresJson { get; set; } = "[]";
+
+        public bool IsSharedWithStudent { get; set; }
+
+        public bool IsSharedWithParent { get; set; }
+
+        [MaxLength(50)]
+        public string? AcademicYear { get; set; }
+
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+
+        public List<ClassicExamScoreEntity> Scores { get; set; } = new();
+    }
+
+    public class ClassicExamScoreEntity
+    {
+        [Key]
+        public Guid Id { get; set; } = Guid.NewGuid();
+
+        [Required]
+        public Guid ClassicExamConfigId { get; set; }
+
+        [Required, MaxLength(60)]
+        public string StudentNumber { get; set; } = string.Empty;
+
+        [MaxLength(150)]
+        public string? StudentName { get; set; }
+
+        public string ScoresJson { get; set; } = "{}";
+
+        public double TotalScore { get; set; }
+
+        public bool IsAbsent { get; set; }
+
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
 }
 

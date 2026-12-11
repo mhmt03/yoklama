@@ -368,19 +368,26 @@ export async function fetchExamDetails(examId: string): Promise<any> {
 // DAĞITIM SİHİRBAZI (PLACE STUDENTS)
 // -------------------------------------------------------------
 
+export type DistributionMode = 'butterfly' | 'homogeneous' | 'grade_level' | 'branch_inclass';
+
 export async function placeStudentsInExam(params: {
   examId: string;
   selectedRoomIds: string[];
   selectedBranches: string[];
   branchLessons: Record<string, string>;
-  isButterfly: boolean;
+  isButterfly?: boolean;
+  distributionMode?: DistributionMode;
 }): Promise<{ success: boolean; message: string; placedCount?: number }> {
   try {
+    const isButterflyVal = params.distributionMode ? params.distributionMode === 'butterfly' : (params.isButterfly ?? true);
+    const distModeVal = params.distributionMode || (params.isButterfly ? 'butterfly' : 'homogeneous');
+
     const res = await apiPost<any>(`/ExamPlanner/exams/${params.examId}/place-students`, {
       selectedRoomIds: params.selectedRoomIds,
       selectedBranches: params.selectedBranches,
       branchLessons: params.branchLessons,
-      isButterfly: params.isButterfly,
+      isButterfly: isButterflyVal,
+      distributionMode: distModeVal,
     });
     if (res && res.success) {
       return { success: true, message: res.message, placedCount: res.placedCount };
@@ -467,8 +474,10 @@ export async function fetchTeacherProctorDuties(
   teacherName?: string
 ): Promise<TeacherProctorDutyItem[]> {
   try {
-    const sId = schoolId || (await getActiveSchoolId());
-    if (!sId) return [];
+    const isUuid = (val?: string) =>
+      !!val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+    const sId = isUuid(schoolId) ? schoolId!.trim() : await getActiveSchoolId();
+    if (!sId || !isUuid(sId)) return [];
 
     let name = teacherName;
     if (!name) {

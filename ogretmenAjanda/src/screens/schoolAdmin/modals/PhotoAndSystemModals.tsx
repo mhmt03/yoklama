@@ -21,6 +21,15 @@ import { PermissionsManagementModal } from '../../../components/PermissionsManag
 import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
 
 export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
+  const [openMenuGroups, setOpenMenuGroups] = useState<Record<string, boolean>>({
+    exam: true,
+    schedule: false,
+    comms: false,
+    permissions: true,
+    system: false,
+  });
+  const toggleMenuGroup = (key: string) =>
+    setOpenMenuGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const {
     bulkPhotoModalVisible,
     bulkPhotoProgress,
@@ -64,6 +73,11 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
     singleStudentPdfModalVisible,
     singleStudentPdfUploading,
     setSingleStudentPdfModalVisible,
+    singleStudentSourceModalVisible,
+    setSingleStudentSourceModalVisible,
+    processPhotoUpload,
+    handlePickSingleImageFile,
+    handlePickDocumentAlbumForStudent,
     setSingleStudentPdfTarget,
     singleStudentPdfTarget,
     cachedPdfPhotos,
@@ -71,6 +85,19 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
     singleStudentPdfSearch,
     setSingleStudentPdfSearch,
     handleSelectPdfPhotoForStudent,
+    pdfRegionModalVisible,
+    setPdfRegionModalVisible,
+    pdfRegionSession,
+    pdfRegionPage,
+    pdfRegionPreviewUrl,
+    pdfRegionBox,
+    setPdfRegionBox,
+    pdfRegionUseAi,
+    setPdfRegionUseAi,
+    pdfRegionExtracting,
+    pdfRegionStatusText,
+    handleChangePdfRegionPage,
+    handleRunHybridPdfExtraction,
     menuDrawerVisible,
     setMenuDrawerVisible,
     selectedSchool,
@@ -79,6 +106,8 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
     navigation,
     isStaff,
     setPermissionsModalVisible,
+    permissionsModalInitialTab,
+    setPermissionsModalInitialTab,
     handleOpenEditSchool,
     setCreateModalVisible,
     handleDeleteSchool,
@@ -130,6 +159,83 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
     setSelectedClassFilter,
     students
   } = ctx;
+
+  const [dragState, setDragState] = useState<{
+    mode: 'draw' | 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+    startPt: { x: number; y: number };
+    initialBox: { x1: number; y1: number; x2: number; y2: number };
+  } | null>(null);
+  const [pdfPreviewFit, setPdfPreviewFit] = useState(true);
+  const pdfPreviewContainerRef = useRef<any>(null);
+
+  const getNormalizedPointer = (e: any): { x: number; y: number } | null => {
+    const el = pdfPreviewContainerRef.current;
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const clientX = e.clientX ?? e.nativeEvent?.clientX ?? 0;
+    const clientY = e.clientY ?? e.nativeEvent?.clientY ?? 0;
+    const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !dragState) return;
+    const handleWinMove = (e: MouseEvent) => {
+      const pt = getNormalizedPointer(e);
+      if (!pt) return;
+      const { mode, startPt, initialBox } = dragState;
+      const minSize = 0.03;
+
+      if (mode === 'draw') {
+        setPdfRegionBox({
+          x1: Math.min(startPt.x, pt.x),
+          y1: Math.min(startPt.y, pt.y),
+          x2: Math.max(startPt.x, pt.x),
+          y2: Math.max(startPt.y, pt.y),
+        });
+        return;
+      }
+
+      if (mode === 'move') {
+        const w = initialBox.x2 - initialBox.x1;
+        const h = initialBox.y2 - initialBox.y1;
+        const dx = pt.x - startPt.x;
+        const dy = pt.y - startPt.y;
+        const nx1 = Math.max(0, Math.min(1 - w, initialBox.x1 + dx));
+        const ny1 = Math.max(0, Math.min(1 - h, initialBox.y1 + dy));
+        setPdfRegionBox({ x1: nx1, y1: ny1, x2: nx1 + w, y2: ny1 + h });
+        return;
+      }
+
+      let { x1, y1, x2, y2 } = initialBox;
+      if (mode.includes('w')) x1 = Math.min(x2 - minSize, Math.max(0, pt.x));
+      if (mode.includes('e')) x2 = Math.max(x1 + minSize, Math.min(1, pt.x));
+      if (mode.includes('n')) y1 = Math.min(y2 - minSize, Math.max(0, pt.y));
+      if (mode.includes('s')) y2 = Math.max(y1 + minSize, Math.min(1, pt.y));
+      setPdfRegionBox({ x1, y1, x2, y2 });
+    };
+
+    const handleWinUp = () => {
+      if (dragState.mode === 'draw') {
+        setPdfRegionBox((prev: any) => {
+          if (prev && (prev.x2 - prev.x1 < 0.02 || prev.y2 - prev.y1 < 0.02)) {
+            return null;
+          }
+          return prev;
+        });
+      }
+      setDragState(null);
+    };
+
+    window.addEventListener('mousemove', handleWinMove);
+    window.addEventListener('mouseup', handleWinUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWinMove);
+      window.removeEventListener('mouseup', handleWinUp);
+    };
+  }, [dragState]);
 
   return (
     <>
@@ -1129,6 +1235,229 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
       </Modal>
 
       <Modal
+        visible={singleStudentSourceModalVisible}
+        animationType="fade"
+        transparent
+        onRequestClose={() => setSingleStudentSourceModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalContent, { maxWidth: 420, width: '92%', padding: 18 }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 16, fontWeight: '800', color: '#0F172A' }}>
+                  📸 Öğrenci Fotoğrafı Seç
+                </Text>
+                <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }} numberOfLines={1}>
+                  {singleStudentPdfTarget?.fullName} {singleStudentPdfTarget?.studentNumber ? `(No: ${singleStudentPdfTarget.studentNumber})` : ''}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setSingleStudentSourceModalVisible(false)}
+                style={{ padding: 4, borderRadius: 6, backgroundColor: '#F1F5F9' }}
+              >
+                <Ionicons name="close" size={18} color="#475569" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ gap: 8 }}>
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#ECFDF5',
+                  borderWidth: 1,
+                  borderColor: '#A7F3D0',
+                }}
+                onPress={() => handlePickSingleImageFile?.(singleStudentPdfTarget)}
+              >
+                <Ionicons name="image" size={20} color="#059669" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#065F46' }}>
+                    Tekil Resim Dosyası Seç (JPG / PNG)
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#047857' }}>
+                    Bilgisayardan veya telefondan doğrudan tek resim seçin
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#059669" />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#F8FAFC',
+                  borderWidth: 1,
+                  borderColor: '#E2E8F0',
+                }}
+                onPress={() => {
+                  const target = singleStudentPdfTarget;
+                  setSingleStudentSourceModalVisible(false);
+                  if (target) processPhotoUpload(target, 'gallery');
+                }}
+              >
+                <Ionicons name="images-outline" size={20} color="#4F46E5" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#1E293B' }}>
+                    Galeriden Seç
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#64748B' }}>
+                    Cihaz fotoğraf galerisinden seçin
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#64748B" />
+              </TouchableOpacity>
+
+              {Platform.OS !== 'web' && (
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: 12,
+                    borderRadius: 10,
+                    backgroundColor: '#F8FAFC',
+                    borderWidth: 1,
+                    borderColor: '#E2E8F0',
+                  }}
+                  onPress={() => {
+                    const target = singleStudentPdfTarget;
+                    setSingleStudentSourceModalVisible(false);
+                    if (target) processPhotoUpload(target, 'camera');
+                  }}
+                >
+                  <Ionicons name="camera-outline" size={20} color="#4F46E5" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#1E293B' }}>
+                      Kamera ile Çek
+                    </Text>
+                    <Text style={{ fontSize: 11, color: '#64748B' }}>
+                      Anlık fotoğraf çekip yükleyin
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#64748B" />
+                </TouchableOpacity>
+              )}
+
+              <View style={{ height: 1, backgroundColor: '#E2E8F0', marginVertical: 2 }} />
+
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#EEF2FF',
+                  borderWidth: 1,
+                  borderColor: '#C7D2FE',
+                }}
+                onPress={() => handlePickDocumentAlbumForStudent?.(singleStudentPdfTarget, 'pdf')}
+              >
+                <Ionicons name="document-text-outline" size={20} color="#4F46E5" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#3730A3' }}>
+                    PDF Dosyasından Al
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#4338CA' }}>
+                    e-Okul veya sınıf listesi PDF içinden fotoğraf seçin
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#4F46E5" />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#EFF6FF',
+                  borderWidth: 1,
+                  borderColor: '#BFDBFE',
+                }}
+                onPress={() => handlePickDocumentAlbumForStudent?.(singleStudentPdfTarget, 'word')}
+              >
+                <Ionicons name="document-outline" size={20} color="#2563EB" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#1E40AF' }}>
+                    Word (.docx) Dosyasından Al
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#1D4ED8' }}>
+                    Word belgesindeki gömülü fotoğraflardan seçin
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#2563EB" />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#F0FDF4',
+                  borderWidth: 1,
+                  borderColor: '#BBF7D0',
+                }}
+                onPress={() => handlePickDocumentAlbumForStudent?.(singleStudentPdfTarget, 'excel')}
+              >
+                <Ionicons name="grid-outline" size={20} color="#16A34A" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#166534' }}>
+                    Excel (.xlsx) Dosyasından Al
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#15803D' }}>
+                    Excel çalışma kitabındaki gömülü fotoğraflardan seçin
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#16A34A" />
+              </TouchableOpacity>
+
+              {cachedPdfPhotos.length > 0 && (
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: 12,
+                    borderRadius: 10,
+                    backgroundColor: '#FFFBEB',
+                    borderWidth: 1,
+                    borderColor: '#FDE68A',
+                  }}
+                  onPress={() => {
+                    setSingleStudentSourceModalVisible(false);
+                    setSingleStudentPdfSearch('');
+                    setSingleStudentPdfModalVisible(true);
+                  }}
+                >
+                  <Ionicons name="albums-outline" size={20} color="#D97706" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#92400E' }}>
+                      Yüklü Albümden Seç ({cachedPdfPhotos.length} Fotoğraf)
+                    </Text>
+                    <Text style={{ fontSize: 11, color: '#B45309' }}>
+                      Daha önce taranan dosyadaki fotoğraflardan hemen seçin
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#D97706" />
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
         visible={singleStudentPdfModalVisible}
         animationType="fade"
         transparent
@@ -1147,7 +1476,7 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Ionicons name="document-text" size={18} color="#4F46E5" />
                   <Text style={{ fontSize: 16, fontWeight: '800', color: '#0F172A' }}>
-                    PDF Albümünden Fotoğraf Seç
+                    Dosya Albümünden Fotoğraf Seç
                   </Text>
                 </View>
                 <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
@@ -1170,7 +1499,7 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                   }}
                 >
                   <Ionicons name="folder-open-outline" size={12} color="#4F46E5" />
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#4F46E5' }}>Farklı PDF</Text>
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#4F46E5' }}>Farklı Dosya</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -1315,12 +1644,62 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
+              {/* ÖĞRETMEN BAĞLANTI KODU KARTI (Hamburger içine alındı) */}
+              {selectedSchool?.code ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    backgroundColor: '#EEF2FF',
+                    borderWidth: 1,
+                    borderColor: '#C7D2FE',
+                    borderRadius: 12,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    marginBottom: 10,
+                  }}
+                >
+                  <View>
+                    <Text style={{ fontSize: 10, fontWeight: '800', color: '#4338CA', letterSpacing: 0.6 }}>
+                      🔑 ÖĞRETMEN BAĞLANTI KODU
+                    </Text>
+                    <Text style={{ fontSize: 16, fontWeight: '900', color: '#1E1B4B', marginTop: 2 }}>
+                      {selectedSchool.code}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => ctx?.handleCopyCode?.(selectedSchool.code)}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      backgroundColor: '#FFFFFF',
+                      borderWidth: 1,
+                      borderColor: '#A5B4FC',
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Ionicons name="copy-outline" size={14} color="#4F46E5" />
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#4338CA' }}>Kopyala</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
               {/* ==================== GRUP 1: ÖLÇME, SINAV & DEĞERLENDİRME ==================== */}
-              <View style={{ paddingHorizontal: 10, paddingTop: 6, paddingBottom: 4 }}>
-                <Text style={{ fontSize: 10, fontWeight: '800', color: '#4F46E5', letterSpacing: 0.8 }}>
-                  🎯 ÖLÇME, SINAV & DEĞERLENDİRME MERKEZİ
+              <TouchableOpacity
+                onPress={() => toggleMenuGroup('exam')}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#F8FAFC', borderRadius: 10, marginBottom: 4 }}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#4F46E5', letterSpacing: 0.6 }}>
+                  🎯 ÖLÇME, SINAV & DEĞERLENDİRME
                 </Text>
-              </View>
+                <Ionicons name={openMenuGroups.exam ? 'chevron-up' : 'chevron-down'} size={15} color="#4F46E5" />
+              </TouchableOpacity>
+              {openMenuGroups.exam && (
+                <>
 
               {/* 1.1 Optik Sınav Okuma & Konu-Kazanım Analizi */}
               <TouchableOpacity
@@ -1389,15 +1768,23 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </View>
                 <Ionicons name="chevron-forward" size={16} color="#7C3AED" />
               </TouchableOpacity>
+              </>
+              )}
 
               <View style={styles.hamburgerMenuDivider} />
 
               {/* ==================== GRUP 2: DERS PROGRAMI, DENETİM & CANLI TAKİP ==================== */}
-              <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: 4 }}>
-                <Text style={{ fontSize: 10, fontWeight: '800', color: '#0F766E', letterSpacing: 0.8 }}>
-                  📅 DERS PROGRAMI, DENETİM & CANLI TAKİP
+              <TouchableOpacity
+                onPress={() => toggleMenuGroup('schedule')}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#F8FAFC', borderRadius: 10, marginBottom: 4 }}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#0F766E', letterSpacing: 0.6 }}>
+                  📅 PROGRAM, RADAR & NÖBET
                 </Text>
-              </View>
+                <Ionicons name={openMenuGroups.schedule ? 'chevron-up' : 'chevron-down'} size={15} color="#0F766E" />
+              </TouchableOpacity>
+              {openMenuGroups.schedule && (
+                <>
 
               {/* 2.1 Program & Doğruluk Denetimi */}
               <TouchableOpacity
@@ -1492,15 +1879,23 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </View>
                 <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
               </TouchableOpacity>
+              </>
+              )}
 
               <View style={styles.hamburgerMenuDivider} />
 
               {/* ==================== GRUP 3: İLETİŞİM, RAPORLAR & DENETİM ==================== */}
-              <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: 4 }}>
-                <Text style={{ fontSize: 10, fontWeight: '800', color: '#0369A1', letterSpacing: 0.8 }}>
-                  📊 İLETİŞİM, RAPORLAR & İZLEME
+              <TouchableOpacity
+                onPress={() => toggleMenuGroup('comms')}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#F8FAFC', borderRadius: 10, marginBottom: 4 }}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#0369A1', letterSpacing: 0.6 }}>
+                  📊 İLETİŞİM, RAPORLAR & LOGLAR
                 </Text>
-              </View>
+                <Ionicons name={openMenuGroups.comms ? 'chevron-up' : 'chevron-down'} size={15} color="#0369A1" />
+              </TouchableOpacity>
+              {openMenuGroups.comms && (
+                <>
 
               {/* 3.1 Okul Mesajları */}
               <TouchableOpacity
@@ -1546,6 +1941,7 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
               </TouchableOpacity>
 
               {/* 3.3 Denetim Logları */}
+              {(ctx?.adminCaps ? ctx.adminCaps.auditLogs || (isStaff && Boolean(ctx?.effectivePermissions?.['sistem.log_backup'])) : true) && (
               <TouchableOpacity
                 style={[
                   styles.hamburgerMenuItem,
@@ -1572,18 +1968,135 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                   <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
                 )}
               </TouchableOpacity>
+              )}
+              </>
+              )}
 
               <View style={styles.hamburgerMenuDivider} />
 
-              {/* ==================== GRUP 4: VERİ YEDEKLEME, KURUM & SİSTEM AYARLARI ==================== */}
-              <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: 4 }}>
-                <Text style={{ fontSize: 10, fontWeight: '800', color: '#475569', letterSpacing: 0.8 }}>
-                  ⚙️ VERİ YEDEKLEME, KURUM & SİSTEM AYARLARI
+              {/* ==================== GRUP 4: YETKİLER, DÖNEM & MEZUNLAR ==================== */}
+              <TouchableOpacity
+                onPress={() => toggleMenuGroup('permissions')}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#F8FAFC', borderRadius: 10, marginBottom: 4 }}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#6D28D9', letterSpacing: 0.6 }}>
+                  🛡️ YETKİLER, DÖNEM & MEZUNLAR
                 </Text>
-              </View>
+                <Ionicons name={openMenuGroups.permissions ? 'chevron-up' : 'chevron-down'} size={15} color="#6D28D9" />
+              </TouchableOpacity>
+              {openMenuGroups.permissions && (() => {
+                const effPerms = ctx?.effectivePermissions || {};
+                const caps = ctx?.adminCaps;
+                const canAccessPermissions = caps
+                  ? (caps.managePermissions || (isStaff && (effPerms['ayar.yetki_yonetimi'] === true || effPerms['yetki.manage'] === true)))
+                  : (!isStaff || !!ctx?.canImpersonate || effPerms['ayar.yetki_yonetimi'] === true || effPerms['yetki.manage'] === true);
+                const canYearTransition = caps
+                  ? (caps.yearTransition || (isStaff && (effPerms['ayar.yetki_yonetimi'] === true || effPerms['yetki.manage'] === true)))
+                  : canAccessPermissions;
+                return (
+                <>
+                  {canAccessPermissions && (
+                    <TouchableOpacity
+                      style={styles.hamburgerMenuItem}
+                      onPress={() => {
+                        setMenuDrawerVisible(false);
+                        ctx?.setPermissionsModalInitialTab?.('admins');
+                        setPermissionsModalVisible(true);
+                      }}
+                    >
+                      <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#F5F3FF' }]}>
+                        <Ionicons name="shield-checkmark" size={18} color="#7C3AED" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.hamburgerMenuLabel}>Yetki & Erişim Yönetimi</Text>
+                        <Text style={styles.hamburgerMenuSub}>İdareci ve öğretmen bazlı yetki ataması</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
+                    </TouchableOpacity>
+                  )}
 
-              {/* 4.1 Veritabanı Yedekleme & Geri Yükleme (Yalnızca Okul Admini / Kurum Yetkilisi) */}
-              {!isStaff && (
+                  {canAccessPermissions && (
+                    <TouchableOpacity
+                      style={styles.hamburgerMenuItem}
+                      onPress={() => {
+                        setMenuDrawerVisible(false);
+                        ctx?.setPermissionsModalInitialTab?.('templates');
+                        setPermissionsModalVisible(true);
+                      }}
+                    >
+                      <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#EEF2FF' }]}>
+                        <Ionicons name="options" size={18} color="#4F46E5" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.hamburgerMenuLabel}>Yetki Şablonları</Text>
+                        <Text style={styles.hamburgerMenuSub}>Hazır ve özel görev yetki şablonları</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
+                    </TouchableOpacity>
+                  )}
+
+                  {canYearTransition && (
+                    <TouchableOpacity
+                      style={[
+                        styles.hamburgerMenuItem,
+                        activeTab === 'year_transition' && { backgroundColor: '#ECFDF5', borderRadius: 12 },
+                      ]}
+                      onPress={() => {
+                        setMenuDrawerVisible(false);
+                        setActiveTab('year_transition');
+                      }}
+                    >
+                      <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#ECFDF5' }]}>
+                        <Ionicons name="swap-vertical" size={18} color="#059669" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.hamburgerMenuLabel}>Yıl Sonu Aktarımı & Dönemler</Text>
+                        <Text style={styles.hamburgerMenuSub}>Sınıf atlatma, 12. sınıf mezuniyet ve arşivleme</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
+                    </TouchableOpacity>
+                  )}
+
+                  <TouchableOpacity
+                    style={[
+                      styles.hamburgerMenuItem,
+                      activeTab === 'alumni' && { backgroundColor: '#FEF3C7', borderRadius: 12 },
+                    ]}
+                    onPress={() => {
+                      setMenuDrawerVisible(false);
+                      setActiveTab('alumni');
+                    }}
+                  >
+                    <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#FEF3C7' }]}>
+                      <Ionicons name="ribbon" size={18} color="#B45309" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.hamburgerMenuLabel}>Mezunlar Havuzu & Etkinlik</Text>
+                      <Text style={styles.hamburgerMenuSub}>Mezun yılı, üniversite/bölüm takibi ve filtreleme</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
+                  </TouchableOpacity>
+                </>
+                );
+              })()}
+
+              <View style={styles.hamburgerMenuDivider} />
+
+              {/* ==================== GRUP 5: VERİ YEDEKLEME, KURUM & SİSTEM AYARLARI ==================== */}
+              <TouchableOpacity
+                onPress={() => toggleMenuGroup('system')}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#F8FAFC', borderRadius: 10, marginBottom: 4 }}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#475569', letterSpacing: 0.6 }}>
+                  ⚙️ YEDEKLEME, OKUL & SİSTEM
+                </Text>
+                <Ionicons name={openMenuGroups.system ? 'chevron-up' : 'chevron-down'} size={15} color="#475569" />
+              </TouchableOpacity>
+              {openMenuGroups.system && (
+                <>
+
+              {/* 4.1 Veritabanı Yedekleme & Geri Yükleme (Süper Admin izni olan Admin veya sistem.log_backup Yetkili İdareci) */}
+              {(ctx?.adminCaps ? (ctx.adminCaps.backups || (isStaff && Boolean(ctx?.effectivePermissions?.['sistem.log_backup']))) : (!isStaff || Boolean(ctx?.effectivePermissions?.['sistem.log_backup']))) && (
                 <TouchableOpacity
                   style={[
                     styles.hamburgerMenuItem,
@@ -1614,24 +2127,58 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </TouchableOpacity>
               )}
 
-              {/* 4.2 Yetki & Erişim Yönetimi (Sadece Kurum Admini) */}
-              {!isStaff && (
-                <TouchableOpacity
-                  style={styles.hamburgerMenuItem}
-                  onPress={() => {
-                    setMenuDrawerVisible(false);
-                    setPermissionsModalVisible(true);
-                  }}
-                >
-                  <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#EDE9FE' }]}>
-                    <Ionicons name="shield-checkmark" size={18} color="#7C3AED" />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.hamburgerMenuLabel, { color: '#7C3AED' }]}>Yetki & Erişim Yönetimi</Text>
-                    <Text style={styles.hamburgerMenuSub}>İdarecilerin ve öğretmenlerin yetki ve okul atamaları</Text>
-                  </View>
-                  <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
-                </TouchableOpacity>
+              {/* 4.2 Yetki & Erişim Yönetimi (Süper Admin izni olan Admin veya Yetki Yönetimi Açık İdareci) */}
+              {(ctx?.adminCaps ? (ctx.adminCaps.managePermissions || (isStaff && (ctx?.effectivePermissions?.['ayar.yetki_yonetimi'] === true || ctx?.effectivePermissions?.['yetki.manage'] === true))) : (!isStaff || !!ctx?.canImpersonate || ctx?.effectivePermissions?.['ayar.yetki_yonetimi'] === true || ctx?.effectivePermissions?.['yetki.manage'] === true)) && (
+                <>
+                  <TouchableOpacity
+                    style={styles.hamburgerMenuItem}
+                    onPress={() => {
+                      setMenuDrawerVisible(false);
+                      setPermissionsModalInitialTab('admins');
+                      setPermissionsModalVisible(true);
+                    }}
+                  >
+                    <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#EDE9FE' }]}>
+                      <Ionicons name="shield-checkmark" size={18} color="#7C3AED" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.hamburgerMenuLabel, { color: '#7C3AED' }]}>Yetki & Erişim Yönetimi</Text>
+                      <Text style={styles.hamburgerMenuSub}>İdarecilerin ve öğretmenlerin yetki ve okul atamaları</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.hamburgerMenuItem,
+                      {
+                        backgroundColor: '#EEF2FF',
+                        borderRadius: 12,
+                        borderWidth: 1,
+                        borderColor: '#C7D2FE',
+                        marginBottom: 4,
+                      },
+                    ]}
+                    onPress={() => {
+                      setMenuDrawerVisible(false);
+                      setPermissionsModalInitialTab('templates');
+                      setPermissionsModalVisible(true);
+                    }}
+                  >
+                    <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#E0E7FF' }]}>
+                      <Ionicons name="options" size={18} color="#4F46E5" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.hamburgerMenuLabel, { color: '#3730A3', fontWeight: '800' }]}>
+                        Detaylı Yetki Matrisi & Görev Şablonları
+                      </Text>
+                      <Text style={[styles.hamburgerMenuSub, { color: '#4338CA' }]}>
+                        Öğretmen / İdareci şablonlarını düzenle ve tüm kadroya uygula
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color="#4F46E5" />
+                  </TouchableOpacity>
+                </>
               )}
 
               {/* 4.3 AI & API Ayarları */}
@@ -1717,6 +2264,26 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </TouchableOpacity>
               )}
 
+              {/* 4.6b Seçili Okulu Sil (Sadece Admin ve 1'den fazla okul varsa) */}
+              {!isStaff && selectedSchool && schools.length > 1 && (
+                <TouchableOpacity
+                  style={styles.hamburgerMenuItem}
+                  onPress={() => {
+                    setMenuDrawerVisible(false);
+                    ctx?.handleDeleteSchool?.(selectedSchool);
+                  }}
+                >
+                  <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#FEE2E2' }]}>
+                    <Ionicons name="trash-outline" size={18} color="#DC2626" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.hamburgerMenuLabel, { color: '#DC2626' }]}>Seçili Okulu Sil</Text>
+                    <Text style={styles.hamburgerMenuSub}>{selectedSchool.name} kaydını kaldır</Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#FCA5A5" />
+                </TouchableOpacity>
+              )}
+
               {/* 4.7 İdareci & Şifre Yönetimi */}
               <TouchableOpacity
                 style={styles.hamburgerMenuItem}
@@ -1752,32 +2319,12 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </View>
                 <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
               </TouchableOpacity>
-
-              {/* 4.9 Okulu Sil (Sadece yetkili ve birden fazla okul varsa) */}
-              {!isStaff && schools.length > 1 && (
-                <TouchableOpacity
-                  style={styles.hamburgerMenuItem}
-                  onPress={() => {
-                    setMenuDrawerVisible(false);
-                    if (selectedSchool) {
-                      handleDeleteSchool(selectedSchool);
-                    }
-                  }}
-                >
-                  <View style={[styles.hamburgerMenuIconWrap, { backgroundColor: '#FEE2E2' }]}>
-                    <Ionicons name="trash-outline" size={18} color="#DC2626" />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.hamburgerMenuLabel, { color: '#DC2626' }]}>Okulu Sistemden Sil</Text>
-                    <Text style={styles.hamburgerMenuSub}>{selectedSchool?.name || 'Seçili okul'} kurumunu sil</Text>
-                  </View>
-                  <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />
-                </TouchableOpacity>
+              </>
               )}
 
               <View style={styles.hamburgerMenuDivider} />
 
-              {/* ==================== GRUP 5: GÖRÜNÜM & OTURUM ==================== */}
+              {/* ==================== GRUP 6: GÖRÜNÜM & OTURUM ==================== */}
               <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: 4 }}>
                 <Text style={{ fontSize: 10, fontWeight: '800', color: '#64748B', letterSpacing: 0.8 }}>
                   🚪 GÖRÜNÜM & OTURUM İŞLEMLERİ
@@ -1968,6 +2515,8 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
       <PermissionsManagementModal
         visible={permissionsModalVisible}
         onClose={() => setPermissionsModalVisible(false)}
+        initialTab={permissionsModalInitialTab}
+        canManageAdmins={ctx?.adminCaps ? ctx.adminCaps.manageAdmins : true}
         onPermissionsUpdated={() => {
           loadSchools();
         }}
@@ -2279,6 +2828,310 @@ export function PhotoAndSystemModals({ ctx }: { ctx: SchoolAdminCtx }) {
           </View>
         </TouchableOpacity>
       </Modal>
+
+      {/* Hibrit Web PDF Bölge Seçimi & AI Fallback Modalı */}
+      {Platform.OS === 'web' && (
+        <Modal
+          visible={pdfRegionModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => {
+            if (!pdfRegionExtracting) setPdfRegionModalVisible(false);
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View
+              style={[
+                styles.modalContent,
+                { maxWidth: 920, width: '94%', maxHeight: '92%', padding: 16 },
+              ]}
+            >
+              <View style={styles.modalHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.modalTitle}>🎯 Hibrit PDF Fotoğraf Alanı Seçimi</Text>
+                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                    {pdfRegionSession?.fileName || 'PDF Belgesi'} • Fare ile fotoğraf/öğrenci tablosunun olduğu alanı çizin (boş bırakırsanız tüm sayfa taranır).
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => {
+                    if (!pdfRegionExtracting) setPdfRegionModalVisible(false);
+                  }}
+                  disabled={pdfRegionExtracting}
+                >
+                  <Ionicons name="close" size={24} color="#64748B" />
+                </TouchableOpacity>
+              </View>
+
+              {/* Sayfa Gezinme & Kontroller */}
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  paddingVertical: 8,
+                  paddingHorizontal: 10,
+                  backgroundColor: '#F8FAFC',
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: '#E2E8F0',
+                  marginBottom: 10,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: pdfRegionPage <= 1 ? '#E2E8F0' : '#4F46E5',
+                    }}
+                    disabled={pdfRegionPage <= 1 || pdfRegionExtracting}
+                    onPress={() => handleChangePdfRegionPage?.(pdfRegionPage - 1)}
+                  >
+                    <Text style={{ color: pdfRegionPage <= 1 ? '#94A3B8' : '#fff', fontWeight: '700', fontSize: 12 }}>
+                      ◀ Önceki
+                    </Text>
+                  </TouchableOpacity>
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
+                    Sayfa {pdfRegionPage} / {pdfRegionSession?.numPages || 1}
+                  </Text>
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor:
+                        pdfRegionPage >= (pdfRegionSession?.numPages || 1) ? '#E2E8F0' : '#4F46E5',
+                    }}
+                    disabled={pdfRegionPage >= (pdfRegionSession?.numPages || 1) || pdfRegionExtracting}
+                    onPress={() => handleChangePdfRegionPage?.(pdfRegionPage + 1)}
+                  >
+                    <Text
+                      style={{
+                        color: pdfRegionPage >= (pdfRegionSession?.numPages || 1) ? '#94A3B8' : '#fff',
+                        fontWeight: '700',
+                        fontSize: 12,
+                      }}
+                    >
+                      Sonraki ▶
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: pdfPreviewFit ? '#EEF2FF' : '#F1F5F9',
+                      borderWidth: 1,
+                      borderColor: pdfPreviewFit ? '#6366F1' : '#CBD5E1',
+                    }}
+                    disabled={pdfRegionExtracting}
+                    onPress={() => setPdfPreviewFit(!pdfPreviewFit)}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: pdfPreviewFit ? '#4338CA' : '#475569' }}>
+                      {pdfPreviewFit ? '🔍 Tam Boyut' : '🖼️ Ekrana Sığdır'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: pdfRegionBox ? '#FEF3C7' : '#E2E8F0',
+                      borderWidth: 1,
+                      borderColor: pdfRegionBox ? '#F59E0B' : '#CBD5E1',
+                    }}
+                    disabled={pdfRegionExtracting}
+                    onPress={() => setPdfRegionBox(null)}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: '#92400E' }}>
+                      {pdfRegionBox ? '✖ Alanı Sıfırla (Tüm Sayfa)' : '✓ Tüm Sayfa Seçili'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: pdfRegionUseAi ? '#ECFDF5' : '#F1F5F9',
+                      borderWidth: 1,
+                      borderColor: pdfRegionUseAi ? '#10B981' : '#CBD5E1',
+                    }}
+                    disabled={pdfRegionExtracting}
+                    onPress={() => setPdfRegionUseAi(!pdfRegionUseAi)}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: pdfRegionUseAi ? '#047857' : '#475569',
+                      }}
+                    >
+                      {pdfRegionUseAi ? '🤖 Gemini AI Desteği: AÇIK' : '🤖 Gemini AI Desteği: KAPALI'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* İnteraktif PDF Sayfa Önizleme & Bölge Çizimi */}
+              <ScrollView
+                style={{
+                  flex: 1,
+                  backgroundColor: '#1E293B',
+                  borderRadius: 10,
+                  padding: 10,
+                  maxHeight: 520,
+                }}
+                contentContainerStyle={{ alignItems: 'center', justifyContent: 'center' }}
+              >
+                {pdfRegionPreviewUrl ? (
+                  <div
+                    ref={pdfPreviewContainerRef}
+                    onMouseDown={(e) => {
+                      if (pdfRegionExtracting) return;
+                      const pt = getNormalizedPointer(e);
+                      if (!pt) return;
+                      const box = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+                      setPdfRegionBox(box);
+                      setDragState({ mode: 'draw', startPt: pt, initialBox: box });
+                    }}
+                    style={{
+                      position: 'relative',
+                      width: pdfPreviewFit ? 'fit-content' : '100%',
+                      maxWidth: pdfPreviewFit ? '100%' : 720,
+                      cursor: pdfRegionExtracting ? 'wait' : 'crosshair',
+                      userSelect: 'none',
+                    }}
+                  >
+                    <img
+                      src={pdfRegionPreviewUrl}
+                      alt={`Sayfa ${pdfRegionPage}`}
+                      draggable={false}
+                      style={{
+                        width: pdfPreviewFit ? 'auto' : '100%',
+                        maxWidth: '100%',
+                        maxHeight: pdfPreviewFit ? '56vh' : 'none',
+                        height: 'auto',
+                        display: 'block',
+                        borderRadius: 6,
+                        userSelect: 'none',
+                        pointerEvents: 'none',
+                      }}
+                    />
+                    {pdfRegionBox && (
+                      <div
+                        onMouseDown={(e) => {
+                          if (pdfRegionExtracting) return;
+                          e.stopPropagation();
+                          const pt = getNormalizedPointer(e);
+                          if (!pt) return;
+                          setDragState({ mode: 'move', startPt: pt, initialBox: { ...pdfRegionBox } });
+                        }}
+                        style={{
+                          position: 'absolute',
+                          left: `${pdfRegionBox.x1 * 100}%`,
+                          top: `${pdfRegionBox.y1 * 100}%`,
+                          width: `${(pdfRegionBox.x2 - pdfRegionBox.x1) * 100}%`,
+                          height: `${(pdfRegionBox.y2 - pdfRegionBox.y1) * 100}%`,
+                          border: '2px dashed #2563EB',
+                          backgroundColor: 'rgba(37, 99, 235, 0.16)',
+                          boxSizing: 'border-box',
+                          cursor: 'move',
+                        }}
+                      >
+                        {(
+                          [
+                            { mode: 'nw', top: -6, left: -6, cursor: 'nwse-resize' },
+                            { mode: 'n', top: -6, left: '50%', marginLeft: -6, cursor: 'ns-resize' },
+                            { mode: 'ne', top: -6, right: -6, cursor: 'nesw-resize' },
+                            { mode: 'e', top: '50%', right: -6, marginTop: -6, cursor: 'ew-resize' },
+                            { mode: 'se', bottom: -6, right: -6, cursor: 'nwse-resize' },
+                            { mode: 's', bottom: -6, left: '50%', marginLeft: -6, cursor: 'ns-resize' },
+                            { mode: 'sw', bottom: -6, left: -6, cursor: 'nesw-resize' },
+                            { mode: 'w', top: '50%', left: -6, marginTop: -6, cursor: 'ew-resize' },
+                          ] as const
+                        ).map((h) => (
+                          <div
+                            key={h.mode}
+                            onMouseDown={(e) => {
+                              if (pdfRegionExtracting) return;
+                              e.stopPropagation();
+                              const pt = getNormalizedPointer(e);
+                              if (!pt) return;
+                              setDragState({ mode: h.mode, startPt: pt, initialBox: { ...pdfRegionBox } });
+                            }}
+                            style={{
+                              position: 'absolute',
+                              width: 12,
+                              height: 12,
+                              borderRadius: 3,
+                              backgroundColor: '#FFFFFF',
+                              border: '2px solid #2563EB',
+                              boxSizing: 'border-box',
+                              ...h,
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <ActivityIndicator size="large" color="#fff" style={{ marginVertical: 40 }} />
+                )}
+              </ScrollView>
+
+              {/* Alt Aksiyon Barı */}
+              <View
+                style={{
+                  marginTop: 12,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <Text style={{ flex: 1, fontSize: 12, color: '#475569', fontWeight: '600' }}>
+                  {pdfRegionExtracting
+                    ? pdfRegionStatusText || 'Fotoğraflar çıkarılıyor...'
+                    : pdfRegionBox
+                      ? `Seçili Bölge: %${Math.round(pdfRegionBox.x1 * 100)}-${Math.round(pdfRegionBox.x2 * 100)} X, %${Math.round(pdfRegionBox.y1 * 100)}-${Math.round(pdfRegionBox.y2 * 100)} Y`
+                      : 'İpucu: Tüm sayfa taranacak veya fare ile özel bölge çizebilirsiniz.'}
+                </Text>
+
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    backgroundColor: pdfRegionExtracting ? '#94A3B8' : '#4F46E5',
+                    paddingHorizontal: 16,
+                    paddingVertical: 10,
+                    borderRadius: 10,
+                  }}
+                  disabled={pdfRegionExtracting}
+                  onPress={() => handleRunHybridPdfExtraction?.()}
+                >
+                  {pdfRegionExtracting ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>
+                      🚀 Fotoğrafları Çıkar ve Eşleştir
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </>
   );
 }

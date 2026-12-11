@@ -2200,21 +2200,83 @@ namespace OgretmenAjanda.Api.Controllers
             return Ok(assignment);
         }
 
-        // 8. Öğrenci Görüşü / Quiz Notu Senkronizasyonu (UUID - Yerel Düzeltilince Sunucu da Düzelir)
+        // 8. Öğrenci Görüşü / Quiz Notu Senkronizasyonu (UUID veya ExternalKey / SchoolCode / StudentNumber Tabanlı)
         [HttpPost("evaluation")]
         public async Task<IActionResult> SyncEvaluation([FromBody] EvaluationSyncRequest request)
         {
             var teacher = await _context.Users.FindAsync(CurrentUserId);
-            var evaluation = await _context.StudentEvaluations.FindAsync(request.Id);
+
+            // 1. Okul ID çözümle
+            Guid resolvedSchoolId = request.SchoolId.HasValue && request.SchoolId.Value != Guid.Empty
+                ? request.SchoolId.Value
+                : Guid.Empty;
+
+            if (resolvedSchoolId == Guid.Empty && !string.IsNullOrWhiteSpace(request.SchoolCode))
+            {
+                var schoolByCode = await _context.Schools.FirstOrDefaultAsync(s => s.Code == request.SchoolCode.Trim());
+                if (schoolByCode != null) resolvedSchoolId = schoolByCode.Id;
+            }
+            if (resolvedSchoolId == Guid.Empty && teacher?.SchoolId != null)
+            {
+                resolvedSchoolId = teacher.SchoolId.Value;
+            }
+
+            // 2. Öğrenci ID çözümle
+            Guid resolvedStudentId = request.StudentId.HasValue && request.StudentId.Value != Guid.Empty
+                ? request.StudentId.Value
+                : Guid.Empty;
+
+            if (resolvedStudentId == Guid.Empty && !string.IsNullOrWhiteSpace(request.StudentNumber))
+            {
+                var cleanNo = request.StudentNumber.Trim();
+                var stQuery = _context.Students.Where(s => s.StudentNumber == cleanNo);
+                if (resolvedSchoolId != Guid.Empty)
+                {
+                    stQuery = stQuery.Where(s => s.SchoolId == resolvedSchoolId);
+                }
+                var matchedStudent = await stQuery.FirstOrDefaultAsync();
+                if (matchedStudent != null)
+                {
+                    resolvedStudentId = matchedStudent.Id;
+                    if (resolvedSchoolId == Guid.Empty) resolvedSchoolId = matchedStudent.SchoolId;
+                }
+            }
+
+            if (resolvedStudentId == Guid.Empty)
+            {
+                return NotFound(new { message = "Öğrenci sunucuda bulunamadı." });
+            }
+
+            // 3. Değerlendirme ID çözümle (ExternalKey varsa deterministik MD5 GUID üret)
+            Guid evalId = request.Id.HasValue && request.Id.Value != Guid.Empty
+                ? request.Id.Value
+                : Guid.Empty;
+
+            if (evalId == Guid.Empty && !string.IsNullOrWhiteSpace(request.ExternalKey))
+            {
+                using var md5 = System.Security.Cryptography.MD5.Create();
+                var hashBytes = md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes(request.ExternalKey.Trim()));
+                evalId = new Guid(hashBytes);
+            }
+            if (evalId == Guid.Empty)
+            {
+                evalId = Guid.NewGuid();
+            }
+
+            var evaluation = await _context.StudentEvaluations.FindAsync(evalId);
 
             string? oldContent = null;
             var targetAudience = !string.IsNullOrEmpty(request.TargetAudience) ? request.TargetAudience.ToUpperInvariant() : "BOTH";
-            bool sharedParent = targetAudience == "BOTH" || targetAudience == "PARENT" || request.IsSharedWithParent;
-            bool sharedStudent = targetAudience == "BOTH" || targetAudience == "STUDENT" || request.IsSharedWithStudent;
+            bool sharedParent = targetAudience == "BOTH" || targetAudience == "PARENT" || (targetAudience != "NONE" && request.IsSharedWithParent);
+            bool sharedStudent = targetAudience == "BOTH" || targetAudience == "STUDENT" || (targetAudience != "NONE" && request.IsSharedWithStudent);
 
             if (evaluation != null)
             {
                 oldContent = evaluation.Content;
+                if (!string.IsNullOrWhiteSpace(request.Type))
+                {
+                    evaluation.Type = request.Type;
+                }
                 evaluation.Title = request.Title;
                 evaluation.Content = request.Content;
                 evaluation.Score = request.Score;
@@ -2227,11 +2289,11 @@ namespace OgretmenAjanda.Api.Controllers
             {
                 evaluation = new StudentEvaluation
                 {
-                    Id = request.Id != Guid.Empty ? request.Id : Guid.NewGuid(),
-                    SchoolId = request.SchoolId,
+                    Id = evalId,
+                    SchoolId = resolvedSchoolId,
                     TeacherId = CurrentUserId,
                     TeacherName = teacher?.FullName ?? "Öğretmen",
-                    StudentId = request.StudentId,
+                    StudentId = resolvedStudentId,
                     Type = request.Type,
                     Title = request.Title,
                     Content = request.Content,
@@ -2252,7 +2314,7 @@ namespace OgretmenAjanda.Api.Controllers
                 : $"Yeni öğrenci değerlendirmesi eklendi: '{evaluation.Title}' (Puan: {evaluation.Score?.ToString() ?? "-"})";
 
             await LogActionAsync(
-                request.SchoolId,
+                resolvedSchoolId,
                 evalAction,
                 "StudentEvaluation",
                 evaluation.Id.ToString(),
@@ -2299,7 +2361,7 @@ namespace OgretmenAjanda.Api.Controllers
                 .ToListAsync();
 
             // 2. Görüş ve quiz notları: Veli ve Öğrenci hedef kitle filtresi (Admin ve Öğretmen tümünü görebilir)
-            var evaluations = await _context.StudentEvaluations
+            var rawEvaluations = await _context.StudentEvaluations
                 .Where(e => e.StudentId == studentId && 
                     (isAdminOrTeacher ||
                     (isParent 
@@ -2310,7 +2372,7 @@ namespace OgretmenAjanda.Api.Controllers
                 .Select(e => new
                 {
                     e.Id,
-                    e.Type, // "NOTE", "OBSERVATION", "QUIZ"
+                    e.Type, // "NOTE", "OBSERVATION", "QUIZ", "CLASSIC_EXAM"
                     e.Title,
                     e.Content,
                     e.Score,
@@ -2322,6 +2384,79 @@ namespace OgretmenAjanda.Api.Controllers
                     e.UpdatedAt
                 })
                 .ToListAsync();
+
+            var evaluations = rawEvaluations.Select(e =>
+            {
+                var isLegacyClassicExam =
+                    string.Equals(e.Type, "QUIZ", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(e.Content) &&
+                    e.Content.Contains("📊 Soru Dağılımı:");
+
+                return new
+                {
+                    e.Id,
+                    Type = isLegacyClassicExam ? "CLASSIC_EXAM" : e.Type,
+                    e.Title,
+                    e.Content,
+                    e.Score,
+                    e.TeacherName,
+                    e.TargetAudience,
+                    e.IsSharedWithParent,
+                    e.IsSharedWithStudent,
+                    e.CreatedAt,
+                    e.UpdatedAt
+                };
+            }).ToList();
+
+            // 2.b Klasik Yazılı Sınav Notları ve Soru Bazlı Puanlamalar (ClassicExamConfigs + ClassicExamScores)
+            var classicExams = new List<object>();
+            try
+            {
+                await EnsureClassicExamTablesAsync();
+                var cleanStudentNo = (student.StudentNumber ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(cleanStudentNo))
+                {
+                    var studentClassicQuery =
+                        from sc in _context.ClassicExamScores.AsNoTracking()
+                        join cfg in _context.ClassicExamConfigs.AsNoTracking() on sc.ClassicExamConfigId equals cfg.Id
+                        where cfg.SchoolId == student.SchoolId && sc.StudentNumber == cleanStudentNo && !sc.IsAbsent
+                        select new
+                        {
+                            cfg.Id,
+                            cfg.ClassName,
+                            cfg.CourseName,
+                            cfg.ExamTitle,
+                            cfg.Term,
+                            cfg.ExamType,
+                            cfg.QuestionCount,
+                            cfg.QuestionMaxScoresJson,
+                            cfg.TeacherName,
+                            cfg.IsSharedWithStudent,
+                            cfg.IsSharedWithParent,
+                            sc.ScoresJson,
+                            sc.TotalScore,
+                            sc.IsAbsent,
+                            sc.UpdatedAt
+                        };
+
+                    if (!isAdminOrTeacher)
+                    {
+                        studentClassicQuery = isParent
+                            ? studentClassicQuery.Where(x => x.IsSharedWithParent)
+                            : studentClassicQuery.Where(x => x.IsSharedWithStudent);
+                    }
+
+                    var studentClassicRows = await studentClassicQuery
+                        .OrderByDescending(x => x.UpdatedAt)
+                        .ToListAsync();
+
+                    classicExams.AddRange(studentClassicRows.Cast<object>());
+                }
+            }
+            catch
+            {
+                // Klasik sınav tabloları henüz yoksa ana akışı kesme
+            }
 
             // 3. Kendi sınıfına ait haftalık ders programı
             var rawSchedules = await _context.ScheduleItems
@@ -2361,6 +2496,12 @@ namespace OgretmenAjanda.Api.Controllers
                            m.TargetRole != "STAFF" && m.TargetRole != "ADMIN" && m.TargetRole != "SCHOOL_ADMIN" &&
                            m.TargetRole != "TEACHER" && m.TargetRole != "TEACHERS" && m.TargetRole != "SPECIFIC_TEACHER" &&
                            m.TargetAudience != "STAFF" && m.TargetAudience != "ADMIN" && m.TargetAudience != "TEACHER");
+
+            if (student.MessagesClearedAt.HasValue)
+            {
+                var clearedAt = student.MessagesClearedAt.Value;
+                announcementsQuery = announcementsQuery.Where(m => m.CreatedAt > clearedAt);
+            }
 
             if (isParent)
             {
@@ -2404,8 +2545,102 @@ namespace OgretmenAjanda.Api.Controllers
 
             var unreadCount = announcements.Count(a => !a.IsRead);
 
+            // 6. Okul Bilgisi & Logo
+            var schoolInfo = await _context.Schools.AsNoTracking()
+                .Where(s => s.Id == student.SchoolId)
+                .Select(s => new { s.Id, s.Name, s.Code, s.LogoPath })
+                .FirstOrDefaultAsync();
+
+            // 7. Öğrencinin Tekil Mesaj Gönderebileceği Kişiler (İdareci/Admin, Sınıf Rehber Öğretmeni, Dersine Giren Öğretmenler)
+            var schoolStaffAndTeachers = await _context.Users.AsNoTracking()
+                .Where(u => u.IsActive &&
+                            (u.SchoolId == student.SchoolId ||
+                             (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(student.SchoolId.ToString())) ||
+                             (schoolInfo != null && u.SchoolId == null && u.Role == UserRoles.SchoolAdmin)) &&
+                            (u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin || u.Role == UserRoles.Staff || u.Role == UserRoles.Teacher))
+                .Select(u => new
+                {
+                    u.Id,
+                    u.FullName,
+                    u.Role,
+                    u.Branch,
+                    u.CounselorClass
+                })
+                .ToListAsync();
+
+            var studentClassDot = $"{student.Grade}-{student.Section}".Trim();
+            var studentClassSlash = $"{student.Grade}/{student.Section}".Trim();
+            var studentClassCompact = $"{student.Grade}{student.Section}".Trim();
+
+            var teacherLessonsMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sch in rawSchedules)
+            {
+                if (string.IsNullOrWhiteSpace(sch.TeacherName)) continue;
+                var tn = sch.TeacherName.Trim();
+                if (!teacherLessonsMap.ContainsKey(tn)) teacherLessonsMap[tn] = new List<string>();
+                if (!string.IsNullOrWhiteSpace(sch.LessonName) && !teacherLessonsMap[tn].Contains(sch.LessonName))
+                {
+                    teacherLessonsMap[tn].Add(sch.LessonName);
+                }
+            }
+
+            var messageRecipients = new List<object>();
+            foreach (var u in schoolStaffAndTeachers)
+            {
+                bool isAdminOrStaff = u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin || u.Role == UserRoles.Staff;
+                var cc = (u.CounselorClass ?? "").Trim();
+                bool isMyCounselor = !string.IsNullOrEmpty(cc) && (
+                    string.Equals(cc, studentClassDot, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cc, studentClassSlash, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cc, studentClassCompact, StringComparison.OrdinalIgnoreCase));
+                bool isPdr = !string.IsNullOrWhiteSpace(u.Branch) &&
+                             (u.Branch.Contains("Rehber", StringComparison.OrdinalIgnoreCase) ||
+                              u.Branch.Contains("PDR", StringComparison.OrdinalIgnoreCase));
+
+                List<string> matchedLessons = new List<string>();
+                foreach (var kv in teacherLessonsMap)
+                {
+                    if (string.Equals(kv.Key, u.FullName?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                        kv.Key.Contains(u.FullName?.Trim() ?? "___", StringComparison.OrdinalIgnoreCase) ||
+                        (u.FullName?.Trim() ?? "").Contains(kv.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedLessons.AddRange(kv.Value);
+                    }
+                }
+                matchedLessons = matchedLessons.Distinct().ToList();
+                bool teachesMe = matchedLessons.Count > 0;
+
+                if (isAdminOrStaff || isMyCounselor || isPdr || teachesMe)
+                {
+                    string category = isAdminOrStaff ? "ADMIN_STAFF" : (isMyCounselor || isPdr) ? "COUNSELOR" : "TEACHER";
+                    string roleLabel = u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin
+                        ? "Okul Yöneticisi / Admin"
+                        : u.Role == UserRoles.Staff
+                            ? "Okul İdarecisi"
+                            : isMyCounselor
+                                ? $"Sınıf Rehber Öğretmeni ({cc})"
+                                : isPdr
+                                    ? "Rehber Öğretmen (PDR)"
+                                    : "Ders Öğretmeni";
+
+                    messageRecipients.Add(new
+                    {
+                        id = u.Id,
+                        fullName = u.FullName,
+                        role = u.Role,
+                        category,
+                        roleLabel,
+                        branch = u.Branch,
+                        counselorClass = u.CounselorClass,
+                        lessons = string.Join(", ", matchedLessons),
+                        isCounselor = isMyCounselor || isPdr
+                    });
+                }
+            }
+
             return Ok(new
             {
+                school = schoolInfo,
                 student = new
                 {
                     student.Id,
@@ -2419,11 +2654,347 @@ namespace OgretmenAjanda.Api.Controllers
                 },
                 assignments,
                 evaluations,
+                classicExams,
                 schedules = rawSchedules,
                 teachers,
+                messageRecipients,
                 announcements,
                 unreadCount
             });
+        }
+
+        private static bool _classicExamTablesReady = false;
+
+        private async Task EnsureClassicExamTablesAsync()
+        {
+            if (_classicExamTablesReady) return;
+            await _context.Database.ExecuteSqlRawAsync(@"
+                CREATE TABLE IF NOT EXISTS ""ClassicExamConfigs"" (
+                    ""Id"" TEXT NOT NULL PRIMARY KEY,
+                    ""SchoolId"" TEXT NOT NULL,
+                    ""SchoolCode"" TEXT,
+                    ""TeacherId"" TEXT NOT NULL,
+                    ""TeacherName"" TEXT,
+                    ""ClassName"" TEXT NOT NULL,
+                    ""CourseName"" TEXT NOT NULL,
+                    ""ExamTitle"" TEXT NOT NULL,
+                    ""Term"" INTEGER NOT NULL DEFAULT 1,
+                    ""ExamType"" TEXT NOT NULL DEFAULT 'exam1',
+                    ""QuestionCount"" INTEGER NOT NULL DEFAULT 10,
+                    ""QuestionMaxScoresJson"" TEXT NOT NULL DEFAULT '[]',
+                    ""IsSharedWithStudent"" INTEGER NOT NULL DEFAULT 0,
+                    ""IsSharedWithParent"" INTEGER NOT NULL DEFAULT 0,
+                    ""UpdatedAt"" TEXT NOT NULL
+                );
+            ");
+            await _context.Database.ExecuteSqlRawAsync(@"
+                CREATE TABLE IF NOT EXISTS ""ClassicExamScores"" (
+                    ""Id"" TEXT NOT NULL PRIMARY KEY,
+                    ""ClassicExamConfigId"" TEXT NOT NULL,
+                    ""StudentNumber"" TEXT NOT NULL,
+                    ""StudentName"" TEXT,
+                    ""ScoresJson"" TEXT NOT NULL DEFAULT '{{}}',
+                    ""TotalScore"" REAL NOT NULL DEFAULT 0,
+                    ""IsAbsent"" INTEGER NOT NULL DEFAULT 0,
+                    ""UpdatedAt"" TEXT NOT NULL,
+                    FOREIGN KEY (""ClassicExamConfigId"") REFERENCES ""ClassicExamConfigs"" (""Id"") ON DELETE CASCADE
+                );
+            ");
+            _classicExamTablesReady = true;
+        }
+
+        [HttpPost("classic-exam")]
+        public async Task<IActionResult> SyncClassicExam([FromBody] ClassicExamSyncRequest request)
+        {
+            await EnsureClassicExamTablesAsync();
+            if (string.IsNullOrWhiteSpace(request.ClassName) ||
+                string.IsNullOrWhiteSpace(request.CourseName) ||
+                string.IsNullOrWhiteSpace(request.ExamTitle))
+            {
+                return BadRequest(new { message = "Sınıf, ders ve sınav başlığı zorunludur." });
+            }
+
+            var teacher = await _context.Users.FindAsync(CurrentUserId);
+            var targetTeacherId = CurrentUserId;
+            var targetTeacherName = teacher?.FullName ?? "Öğretmen";
+
+            if (string.Equals(CurrentUserRole, "SUPERADMIN", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(request.TeacherUsername))
+            {
+                var targetUser = await _context.Users.FirstOrDefaultAsync(u => u.Username.ToLower() == request.TeacherUsername.Trim().ToLower());
+                if (targetUser != null)
+                {
+                    targetTeacherId = targetUser.Id;
+                    targetTeacherName = targetUser.FullName ?? targetUser.Username;
+                    teacher = targetUser;
+                }
+            }
+
+            Guid resolvedSchoolId = Guid.Empty;
+            if (!string.IsNullOrWhiteSpace(request.SchoolCode))
+            {
+                var school = await _context.Schools.FirstOrDefaultAsync(s => s.Code == request.SchoolCode.Trim());
+                if (school != null) resolvedSchoolId = school.Id;
+            }
+            if (resolvedSchoolId == Guid.Empty && teacher?.SchoolId != null)
+            {
+                resolvedSchoolId = teacher.SchoolId.Value;
+            }
+
+            var cleanClass = request.ClassName.Trim();
+            var cleanCourse = request.CourseName.Trim();
+            var cleanTitle = request.ExamTitle.Trim();
+            var now = DateTime.UtcNow;
+
+            var existing = await _context.ClassicExamConfigs
+                .Include(c => c.Scores)
+                .FirstOrDefaultAsync(c =>
+                    c.TeacherId == targetTeacherId &&
+                    c.ClassName == cleanClass &&
+                    c.CourseName == cleanCourse &&
+                    c.ExamTitle == cleanTitle);
+
+            if (existing == null)
+            {
+                existing = new ClassicExamConfigEntity
+                {
+                    Id = Guid.NewGuid(),
+                    SchoolId = resolvedSchoolId,
+                    SchoolCode = request.SchoolCode?.Trim(),
+                    TeacherId = targetTeacherId,
+                    TeacherName = targetTeacherName,
+                    ClassName = cleanClass,
+                    CourseName = cleanCourse,
+                    ExamTitle = cleanTitle,
+                    Term = request.Term > 0 ? request.Term : 1,
+                    ExamType = string.IsNullOrWhiteSpace(request.ExamType) ? "exam1" : request.ExamType.Trim(),
+                    QuestionCount = request.QuestionCount > 0 ? request.QuestionCount : 10,
+                    QuestionMaxScoresJson = string.IsNullOrWhiteSpace(request.QuestionMaxScoresJson) ? "[]" : request.QuestionMaxScoresJson,
+                    IsSharedWithStudent = request.IsSharedWithStudent,
+                    IsSharedWithParent = request.IsSharedWithParent,
+                    UpdatedAt = now
+                };
+                await _context.ClassicExamConfigs.AddAsync(existing);
+            }
+            else
+            {
+                if (resolvedSchoolId != Guid.Empty) existing.SchoolId = resolvedSchoolId;
+                if (!string.IsNullOrWhiteSpace(request.SchoolCode)) existing.SchoolCode = request.SchoolCode.Trim();
+                existing.Term = request.Term > 0 ? request.Term : existing.Term;
+                existing.ExamType = string.IsNullOrWhiteSpace(request.ExamType) ? existing.ExamType : request.ExamType.Trim();
+                existing.QuestionCount = request.QuestionCount > 0 ? request.QuestionCount : existing.QuestionCount;
+                existing.QuestionMaxScoresJson = string.IsNullOrWhiteSpace(request.QuestionMaxScoresJson) ? existing.QuestionMaxScoresJson : request.QuestionMaxScoresJson;
+                existing.IsSharedWithStudent = request.IsSharedWithStudent;
+                existing.IsSharedWithParent = request.IsSharedWithParent;
+                existing.UpdatedAt = now;
+
+                if (existing.Scores.Any())
+                {
+                    _context.ClassicExamScores.RemoveRange(existing.Scores);
+                }
+            }
+
+            var newScores = new List<ClassicExamScoreEntity>();
+            if (request.Scores != null)
+            {
+                foreach (var sc in request.Scores)
+                {
+                    if (string.IsNullOrWhiteSpace(sc.StudentNumber)) continue;
+                    newScores.Add(new ClassicExamScoreEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        ClassicExamConfigId = existing.Id,
+                        StudentNumber = sc.StudentNumber.Trim(),
+                        StudentName = sc.StudentName?.Trim(),
+                        ScoresJson = string.IsNullOrWhiteSpace(sc.ScoresJson) ? "{}" : sc.ScoresJson,
+                        TotalScore = sc.TotalScore,
+                        IsAbsent = sc.IsAbsent,
+                        UpdatedAt = now
+                    });
+                }
+            }
+
+            if (newScores.Any())
+            {
+                await _context.ClassicExamScores.AddRangeAsync(newScores);
+            }
+
+            await _context.SaveChangesAsync();
+            return Ok(new { id = existing.Id, updatedAt = existing.UpdatedAt, scoreCount = newScores.Count });
+        }
+
+        [HttpGet("classic-exams")]
+        public async Task<IActionResult> GetClassicExams(
+            [FromQuery] string? schoolCode = null,
+            [FromQuery] string? teacherUsername = null,
+            [FromQuery] bool schoolAll = false,
+            [FromQuery] string? className = null)
+        {
+            try
+            {
+                await EnsureClassicExamTablesAsync();
+                IQueryable<ClassicExamConfigEntity> query;
+
+                if (schoolAll)
+                {
+                    var currentUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == CurrentUserId);
+                    var roleUpper = (CurrentUserRole ?? string.Empty).ToUpperInvariant();
+                    bool isAdminOrStaff = roleUpper == "SUPERADMIN" || roleUpper == "ADMIN" || roleUpper == "SCHOOLADMIN" || roleUpper == "SCHOOL_ADMIN" || roleUpper == "STAFF";
+
+                    bool hasViewPermission = isAdminOrStaff;
+                    if (!hasViewPermission && currentUser != null && !string.IsNullOrWhiteSpace(currentUser.PermissionsJson))
+                    {
+                        try
+                        {
+                            using var doc = System.Text.Json.JsonDocument.Parse(currentUser.PermissionsJson);
+                            var root = doc.RootElement;
+                            bool CheckPerm(string key) =>
+                                root.TryGetProperty(key, out var val) && val.ValueKind == System.Text.Json.JsonValueKind.True;
+
+                            hasViewPermission = CheckPerm("sinav.sonuc.view") || CheckPerm("ogrenci.view") || CheckPerm("klasik_sinav.manage");
+                        }
+                        catch { }
+                    }
+
+                    if (!hasViewPermission)
+                    {
+                        return StatusCode(StatusCodes.Status403Forbidden, new { message = "Okul genelindeki yazılı sınav sonuçlarını görüntüleme yetkiniz bulunmuyor." });
+                    }
+
+                    Guid targetSchoolId = currentUser?.SchoolId ?? Guid.Empty;
+                    if (!string.IsNullOrWhiteSpace(schoolCode))
+                    {
+                        var scNorm = schoolCode.Trim();
+                        var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Code == scNorm);
+                        if (school != null)
+                        {
+                            // SUPERADMIN herhangi bir okulu sorgulayabilir; diğerleri yalnızca kendi okulunu sorgulayabilir
+                            if (roleUpper == "SUPERADMIN" || targetSchoolId == Guid.Empty || targetSchoolId == school.Id)
+                            {
+                                targetSchoolId = school.Id;
+                            }
+                        }
+                    }
+
+                    if (targetSchoolId == Guid.Empty && string.IsNullOrWhiteSpace(schoolCode))
+                    {
+                        return Ok(new List<object>());
+                    }
+
+                    query = _context.ClassicExamConfigs.AsNoTracking();
+                    if (targetSchoolId != Guid.Empty)
+                    {
+                        var scTrim = schoolCode?.Trim();
+                        query = !string.IsNullOrEmpty(scTrim)
+                            ? query.Where(c => c.SchoolId == targetSchoolId || c.SchoolCode == scTrim)
+                            : query.Where(c => c.SchoolId == targetSchoolId);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(schoolCode))
+                    {
+                        var scTrim = schoolCode.Trim();
+                        query = query.Where(c => c.SchoolCode == scTrim);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(className))
+                    {
+                        var cleanClass = className.Trim().ToLower();
+                        query = query.Where(c => c.ClassName.ToLower() == cleanClass);
+                    }
+                }
+                else
+                {
+                    var targetTeacherId = CurrentUserId;
+                    if (string.Equals(CurrentUserRole, "SUPERADMIN", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(teacherUsername))
+                    {
+                        var targetUser = await _context.Users.FirstOrDefaultAsync(u => u.Username.ToLower() == teacherUsername.Trim().ToLower());
+                        if (targetUser != null) targetTeacherId = targetUser.Id;
+                    }
+
+                    query = _context.ClassicExamConfigs
+                        .AsNoTracking()
+                        .Where(c => c.TeacherId == targetTeacherId);
+                }
+
+                var configs = await query
+                    .OrderByDescending(c => c.UpdatedAt)
+                    .ToListAsync();
+
+                var configIds = configs.Select(c => c.Id).ToList();
+                var allScores = configIds.Count > 0
+                    ? await _context.ClassicExamScores
+                        .AsNoTracking()
+                        .Where(s => configIds.Contains(s.ClassicExamConfigId))
+                        .ToListAsync()
+                    : new List<ClassicExamScoreEntity>();
+
+                var scoresByConfig = allScores
+                    .GroupBy(s => s.ClassicExamConfigId)
+                    .ToDictionary(g => g.Key, g => g.ToList());
+
+                var list = configs.Select(c => new
+                {
+                    c.Id,
+                    c.SchoolCode,
+                    c.TeacherId,
+                    c.TeacherName,
+                    c.ClassName,
+                    c.CourseName,
+                    c.ExamTitle,
+                    c.Term,
+                    c.ExamType,
+                    c.QuestionCount,
+                    c.QuestionMaxScoresJson,
+                    c.IsSharedWithStudent,
+                    c.IsSharedWithParent,
+                    c.UpdatedAt,
+                    Scores = (scoresByConfig.TryGetValue(c.Id, out var scList) ? scList : new List<ClassicExamScoreEntity>())
+                        .Select(s => new
+                        {
+                            s.StudentNumber,
+                            s.StudentName,
+                            s.ScoresJson,
+                            s.TotalScore,
+                            s.IsAbsent
+                        }).ToList()
+                }).ToList();
+
+                return Ok(list);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = ex.Message, inner = ex.InnerException?.Message });
+            }
+        }
+
+        [HttpDelete("classic-exam")]
+        public async Task<IActionResult> DeleteClassicExam(
+            [FromQuery] string className,
+            [FromQuery] string courseName,
+            [FromQuery] string examTitle)
+        {
+            await EnsureClassicExamTablesAsync();
+            if (string.IsNullOrWhiteSpace(className) ||
+                string.IsNullOrWhiteSpace(courseName) ||
+                string.IsNullOrWhiteSpace(examTitle))
+            {
+                return BadRequest();
+            }
+
+            var existing = await _context.ClassicExamConfigs
+                .FirstOrDefaultAsync(c =>
+                    c.TeacherId == CurrentUserId &&
+                    c.ClassName == className.Trim() &&
+                    c.CourseName == courseName.Trim() &&
+                    c.ExamTitle == examTitle.Trim());
+
+            if (existing != null)
+            {
+                _context.ClassicExamConfigs.Remove(existing);
+                await _context.SaveChangesAsync();
+            }
+
+            return Ok(new { deleted = existing != null });
         }
     }
 
@@ -2455,5 +3026,30 @@ namespace OgretmenAjanda.Api.Controllers
     public class UpdatePhotoRequest
     {
         public string PhotoPath { get; set; } = string.Empty;
+    }
+
+    public class ClassicExamScoreItemDto
+    {
+        public string StudentNumber { get; set; } = string.Empty;
+        public string? StudentName { get; set; }
+        public string ScoresJson { get; set; } = "{}";
+        public double TotalScore { get; set; }
+        public bool IsAbsent { get; set; }
+    }
+
+    public class ClassicExamSyncRequest
+    {
+        public string? TeacherUsername { get; set; }
+        public string? SchoolCode { get; set; }
+        public string ClassName { get; set; } = string.Empty;
+        public string CourseName { get; set; } = string.Empty;
+        public string ExamTitle { get; set; } = string.Empty;
+        public int Term { get; set; } = 1;
+        public string ExamType { get; set; } = "exam1";
+        public int QuestionCount { get; set; } = 10;
+        public string QuestionMaxScoresJson { get; set; } = "[]";
+        public bool IsSharedWithStudent { get; set; }
+        public bool IsSharedWithParent { get; set; }
+        public List<ClassicExamScoreItemDto> Scores { get; set; } = new();
     }
 }

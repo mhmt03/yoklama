@@ -46,6 +46,8 @@ import {
   getActiveSchool,
 } from '../database/operations/schoolOperations';
 import { getActiveUserSession, apiRequest, UserSession } from '../services/apiClient';
+import { getActiveUserRole } from '../utils/roleService';
+import { resolveTeacherEffectivePermissions } from '../utils/permissionCatalog';
 import { useSchoolTheme } from '../context/SchoolThemeContext';
 import {
   getGeminiApiKey,
@@ -111,6 +113,7 @@ export const OperationsScreen: React.FC = () => {
   // Okul & Oturum bilgisi (Sadece okula bağlı giriş yapıldığında okuldan API çekme butonu görünür)
   const [activeSchool, setActiveSchoolState] = useState<School | null>(null);
   const [userSession, setUserSession] = useState<UserSession | null>(null);
+  const [isSchoolAffiliatedTeacher, setIsSchoolAffiliatedTeacher] = useState(false);
   const [fetchingSchoolAiKey, setFetchingSchoolAiKey] = useState(false);
 
   // Gemini AI Settings State
@@ -148,6 +151,10 @@ export const OperationsScreen: React.FC = () => {
       setUsageStats(usage);
       setActiveSchoolState(actSchool);
       setUserSession(session);
+      const userRole = await getActiveUserRole();
+      const isTeach = userRole === 'teacher' || (session?.role || '').toLowerCase() === 'teacher';
+      const { isIndependent } = resolveTeacherEffectivePermissions(session, actSchool);
+      setIsSchoolAffiliatedTeacher(isTeach && !isIndependent);
     } catch (e) {
       console.error('Error loading operations data:', e);
     }
@@ -633,6 +640,8 @@ export const OperationsScreen: React.FC = () => {
         </Card>
 
         {/* SECTION 1: YAPAY ZEKA (GOOGLE GEMINI AI) AYARLARI */}
+        {!isSchoolAffiliatedTeacher && (
+        <>
         <View style={[styles.sectionHeaderRow, { marginTop: 24 }]}>
           <Ionicons name="sparkles" size={20} color="#7C3AED" />
           <Text style={styles.sectionHeader}>Yapay Zeka (Google Gemini AI) Ayarları</Text>
@@ -1163,6 +1172,8 @@ export const OperationsScreen: React.FC = () => {
             </TouchableOpacity>
           </View>
         </Card>
+        </>
+        )}
 
         {/* SECTION 2: VERİTABANI YEDEKLEME & GERİ YÜKLEME */}
         <View style={[styles.sectionHeaderRow, { marginTop: 24 }]}>

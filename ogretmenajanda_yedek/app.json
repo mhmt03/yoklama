@@ -1,0 +1,41 @@
+{
+  "expo": {
+    "name": "Öğretmen Ajanda",
+    "slug": "ogretmen-ajanda",
+    "version": "2.1.15",
+    "sdkVersion": "58.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "scheme": "ogretmenajanda",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.gunnermg.ogretmenajanda",
+      "buildNumber": "28"
+    },
+    "android": {
+      "package": "com.gunnermg.ogretmenajanda",
+      "versionCode": 28,
+      "adaptiveIcon": {
+        "backgroundColor": "#0F172A",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "lang": "tr"
+    },
+    "plugins": [
+      "expo-sqlite",
+      "expo-sharing",
+      "@react-native-community/datetimepicker",
+      "expo-font"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "0d695b3e-d7ed-4681-9539-020586bb4157"
+      }
+    }
+  }
+}

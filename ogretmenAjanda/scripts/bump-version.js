@@ -86,14 +86,23 @@ const writeJson = (p) => {
     let json = {
       version: newVersion,
       versionCode: newVersionCode,
-      downloadUrl: "http://ogretmenajanda.runasp.net/api/apk",
+      downloadUrl: "https://ogretmenajanda.runasp.net/api/apk",
       releaseNotes: customNote,
+      mandatory: process.env.MANDATORY_UPDATE === 'true',
       publishedAt: new Date().toISOString()
     };
     if (fs.existsSync(p)) {
       try {
         const old = JSON.parse(fs.readFileSync(p, 'utf8'));
-        json = { ...old, version: newVersion, versionCode: newVersionCode, releaseNotes: customNote, publishedAt: new Date().toISOString() };
+        const { minMandatoryVersion: _dropMin, ...restOld } = old;
+        json = {
+          ...restOld,
+          version: newVersion,
+          versionCode: newVersionCode,
+          releaseNotes: customNote,
+          mandatory: process.env.MANDATORY_UPDATE === 'true',
+          publishedAt: new Date().toISOString()
+        };
       } catch (e) {}
     }
     fs.writeFileSync(p, JSON.stringify(json, null, 2) + '\n', 'utf8');

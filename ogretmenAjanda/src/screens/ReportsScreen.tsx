@@ -871,11 +871,17 @@ export const ReportsScreen: React.FC = () => {
               <Text style={styles.headerTitle}>Raporlama & Excel</Text>
             </View>
             {activeSchool && (
-              <View style={{ backgroundColor: `${activeSchool.color || Colors.primary}20`, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 }}>
+              <TouchableOpacity
+                onPress={() => navigation.navigate('HomeTab')}
+                activeOpacity={0.7}
+                accessibilityRole="button"
+                accessibilityLabel="Ana Sayfaya Dön"
+                style={{ backgroundColor: `${activeSchool.color || Colors.primary}20`, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12 }}
+              >
                 <Text style={{ fontSize: 12, fontWeight: '700', color: activeSchool.color || Colors.primary }}>
                   {activeSchool.name}
                 </Text>
-              </View>
+              </TouchableOpacity>
             )}
           </View>
           <Text style={styles.headerSub}>

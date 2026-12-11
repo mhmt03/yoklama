@@ -45,14 +45,48 @@ namespace OgretmenAjanda.Api.Controllers
             return (userId, role, userName, fullName, claimSchoolId, isSuperAdmin, isAdminAllowed);
         }
 
+        private async Task<bool> HasBackupAccessAsync((Guid userId, string role, string? userName, string? fullName, Guid? claimSchoolId, bool isSuperAdmin, bool isAdminAllowed) caller)
+        {
+            if (caller.isSuperAdmin) return true;
+            var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == caller.userId);
+            if (caller.isAdminAllowed)
+            {
+                // Süper Admin bu admin için yedekleme yetkisini açıkça kapattıysa engelle
+                if (user != null && !string.IsNullOrWhiteSpace(user.PermissionsJson))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(user.PermissionsJson);
+                        if (doc.RootElement.TryGetProperty("adminCap.backups", out var cap) && cap.ValueKind == System.Text.Json.JsonValueKind.False)
+                            return false;
+                    }
+                    catch { }
+                }
+                return true;
+            }
+            if (caller.role != UserRoles.Staff) return false;
+            if (user == null || string.IsNullOrWhiteSpace(user.PermissionsJson)) return false;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(user.PermissionsJson);
+                if (doc.RootElement.TryGetProperty("sistem.log_backup", out var prop) && prop.ValueKind == System.Text.Json.JsonValueKind.True)
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
         private async Task<bool> CanAccessSchoolAsync(Guid userId, string role, Guid? claimSchoolId, Guid targetSchoolId)
         {
             if (role == UserRoles.SuperAdmin) return true;
-            if (role != UserRoles.SchoolAdmin && role != UserRoles.InstitutionAdmin) return false;
+            if (role != UserRoles.SchoolAdmin && role != UserRoles.InstitutionAdmin && role != UserRoles.Staff) return false;
             if (claimSchoolId.HasValue && claimSchoolId.Value == targetSchoolId) return true;
 
             var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
             if (user == null) return false;
+            if (user.SchoolId == targetSchoolId) return true;
+            if (!string.IsNullOrEmpty(user.AssignedSchoolIdsJson) && user.AssignedSchoolIdsJson.Contains(targetSchoolId.ToString(), StringComparison.OrdinalIgnoreCase))
+                return true;
 
             var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == targetSchoolId);
             if (school == null) return false;
@@ -68,10 +102,10 @@ namespace OgretmenAjanda.Api.Controllers
         public async Task<IActionResult> List([FromQuery] Guid? schoolId)
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
-                return StatusCode(403, new { message = "Yedekleme modülüne yalnızca Süper Admin ve Kurum/Okul Adminleri erişebilir." });
+            if (!await HasBackupAccessAsync(caller))
+                return StatusCode(403, new { message = "Yedekleme modülüne erişim yetkiniz bulunmuyor." });
 
-            var targetSchoolId = schoolId ?? caller.claimSchoolId;
+            var targetSchoolId = caller.isSuperAdmin ? schoolId : (schoolId ?? caller.claimSchoolId);
             if (!caller.isSuperAdmin)
             {
                 if (!targetSchoolId.HasValue || targetSchoolId.Value == Guid.Empty)
@@ -96,7 +130,7 @@ namespace OgretmenAjanda.Api.Controllers
         public async Task<IActionResult> Create([FromBody] CreateBackupRequest req)
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
+            if (!await HasBackupAccessAsync(caller))
                 return StatusCode(403, new { message = "Bu işlem için yetkiniz bulunmuyor." });
 
             var scope = (req?.Scope ?? "school").Trim().ToLowerInvariant();
@@ -144,7 +178,7 @@ namespace OgretmenAjanda.Api.Controllers
         public async Task<IActionResult> Download(string fileName, [FromQuery] Guid? schoolId)
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
+            if (!await HasBackupAccessAsync(caller))
                 return StatusCode(403, new { message = "Yedek indirme yetkiniz yok." });
 
             var targetSchoolId = schoolId ?? caller.claimSchoolId;
@@ -158,17 +192,19 @@ namespace OgretmenAjanda.Api.Controllers
             if (path == null || !System.IO.File.Exists(path))
                 return NotFound(new { message = "Yedek dosyası bulunamadı veya erişim yetkiniz yok." });
 
+            var encryptedBytes = await _backupService.EncryptBackupFileForDownloadAsync(path);
+            var downloadName = $"{Path.GetFileNameWithoutExtension(fileName)}.ogjbak";
+
             var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
             await _auditLog.LogAsync(
                 _context, targetSchoolId, caller.userId, caller.userName, caller.fullName, caller.role,
-                "BACKUP_DOWNLOADED", "Backup", fileName,
-                $"Yedek dosyası indirildi: {fileName}",
+                "BACKUP_DOWNLOADED", "Backup", downloadName,
+                $"Şifreli yedek dosyası indirildi: {downloadName}",
                 null, ip
             );
             await _context.SaveChangesAsync();
 
-            var bytes = await System.IO.File.ReadAllBytesAsync(path);
-            return File(bytes, "application/zip", fileName);
+            return File(encryptedBytes, "application/octet-stream", downloadName);
         }
 
         [HttpPost("upload")]
@@ -176,23 +212,40 @@ namespace OgretmenAjanda.Api.Controllers
         public async Task<IActionResult> Upload(IFormFile file, [FromQuery] Guid? schoolId)
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
+            if (!await HasBackupAccessAsync(caller))
                 return StatusCode(403, new { message = "Yedek yükleme yetkiniz yok." });
 
             if (file == null || file.Length == 0)
-                return BadRequest(new { message = "Yüklenecek .zip yedek dosyası seçilmedi." });
+                return BadRequest(new { message = "Yüklenecek .ogjbak yedek dosyası seçilmedi." });
 
             var ext = Path.GetExtension(file.FileName)?.ToLowerInvariant();
-            if (ext != ".zip")
-                return BadRequest(new { message = "Yalnızca .zip uzantılı geçerli yedek paketleri yüklenebilir." });
+            if (ext != ".ogjbak" && ext != ".zip")
+                return BadRequest(new { message = "Yalnızca Öğretmen Ajanda şifreli yedek (.ogjbak) dosyaları yüklenebilir." });
 
             var safeOriginal = System.Text.RegularExpressions.Regex.Replace(Path.GetFileNameWithoutExtension(file.FileName), @"[^A-Za-z0-9_\-]", "_");
             var finalFileName = $"uploaded_{safeOriginal}_{DateTime.UtcNow.AddHours(3):yyyyMMdd_HHmmss}.zip";
             var destPath = Path.Combine(_backupService.BackupsDirectory, finalFileName);
 
-            using (var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var ms = new MemoryStream())
             {
-                await file.CopyToAsync(fs);
+                await file.CopyToAsync(ms);
+                var rawBytes = ms.ToArray();
+                if (ext == ".ogjbak")
+                {
+                    try
+                    {
+                        var plainZip = _backupService.DecryptUploadedBackupBytes(rawBytes);
+                        await System.IO.File.WriteAllBytesAsync(destPath, plainZip);
+                    }
+                    catch
+                    {
+                        return BadRequest(new { success = false, message = "Şifreli yedek dosyası çözülemedi! Bu dosya uygulamamıza ait değil veya şifre anahtarı uyuşmuyor." });
+                    }
+                }
+                else
+                {
+                    await System.IO.File.WriteAllBytesAsync(destPath, rawBytes);
+                }
             }
 
             var targetSchoolId = schoolId ?? caller.claimSchoolId;
@@ -326,20 +379,20 @@ namespace OgretmenAjanda.Api.Controllers
         }
 
         [HttpGet("settings")]
-        public IActionResult GetSettings()
+        public async Task<IActionResult> GetSettings()
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
+            if (!await HasBackupAccessAsync(caller))
                 return StatusCode(403, new { message = "Yetkisiz erişim." });
 
             return Ok(_backupService.GetSettings());
         }
 
         [HttpPut("settings")]
-        public IActionResult UpdateSettings([FromBody] BackupSettingsDto dto)
+        public async Task<IActionResult> UpdateSettings([FromBody] BackupSettingsDto dto)
         {
             var caller = GetCallerInfo();
-            if (!caller.isAdminAllowed)
+            if (!await HasBackupAccessAsync(caller))
                 return StatusCode(403, new { message = "Yetkisiz erişim." });
 
             var saved = _backupService.SaveSettings(dto);

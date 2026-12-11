@@ -20,12 +20,18 @@ namespace OgretmenAjanda.Api.Controllers
         private readonly AppDbContext _context;
         private readonly IAuditLogService _auditLogService;
         private readonly ISchoolPurgeService _purgeService;
+        private readonly IMgtestSyncService _mgtestSync;
 
-        public SchoolsController(AppDbContext context, IAuditLogService auditLogService, ISchoolPurgeService purgeService)
+        public SchoolsController(
+            AppDbContext context,
+            IAuditLogService auditLogService,
+            ISchoolPurgeService purgeService,
+            IMgtestSyncService mgtestSync)
         {
             _context = context;
             _auditLogService = auditLogService;
             _purgeService = purgeService;
+            _mgtestSync = mgtestSync;
         }
 
         private Guid CurrentUserId => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -80,8 +86,9 @@ namespace OgretmenAjanda.Api.Controllers
                 var relationId = currentUser.RelationId;
 
                 // Kurum Admini mi? (Kurumun ana lisans sahibi / müşterisi - 1 adet)
-                bool isInstitutionOwner = (currentUser.Role == UserRoles.SchoolAdmin || currentUser.Role == UserRoles.InstitutionAdmin) &&
-                    (!currentUser.SchoolId.HasValue || _context.Institutions.Any(i => i.AdminUserId == currentUser.Id || (!string.IsNullOrEmpty(customerId) && i.Code.ToLower() == customerId.ToLower())));
+                bool isInstitutionOwner = currentUser.Role == UserRoles.InstitutionAdmin ||
+                    (currentUser.Role == UserRoles.SchoolAdmin &&
+                     (!currentUser.SchoolId.HasValue || _context.Institutions.Any(i => i.AdminUserId == currentUser.Id)));
 
                 if (isInstitutionOwner)
                 {
@@ -142,6 +149,7 @@ namespace OgretmenAjanda.Api.Controllers
                     s.GeminiApiKey,
                     s.GeminiModel,
                     DailyLessonHours = s.DailyLessonHours > 0 ? s.DailyLessonHours : 8,
+                    s.LogoPath,
                     s.LicenseExpiresAt,
                     s.IsActive,
                     TeacherCount = _context.Users.Count(u => u.SchoolId == s.Id && u.Role == UserRoles.Teacher),
@@ -242,6 +250,7 @@ namespace OgretmenAjanda.Api.Controllers
                     s.GeminiApiKey,
                     s.GeminiModel,
                     DailyLessonHours = s.DailyLessonHours > 0 ? s.DailyLessonHours : 8,
+                    s.LogoPath,
                     IsPrimary = s.Id == primarySchool.Id
                 })
                 .ToListAsync();
@@ -338,7 +347,7 @@ namespace OgretmenAjanda.Api.Controllers
                         (!string.IsNullOrEmpty(customerId) && u.CustomerId == customerId) ||
                         (!string.IsNullOrEmpty(relationId) && u.RelationId == relationId)
                      ))) &&
-                    (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff)
+                    (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff || (u.Role == UserRoles.SchoolAdmin && (u.SchoolId == schoolId || (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr)))))
                 )
                 .OrderBy(u => u.FullName)
                 .Select(u => new
@@ -591,7 +600,28 @@ namespace OgretmenAjanda.Api.Controllers
             }
 
             teacher.IsActive = request.IsActive;
-            if (!string.IsNullOrEmpty(request.Role)) teacher.Role = request.Role;
+            if (!string.IsNullOrEmpty(request.Role) && !string.Equals(request.Role, teacher.Role, StringComparison.OrdinalIgnoreCase))
+            {
+                if (CurrentUserRole != UserRoles.SuperAdmin)
+                {
+                    bool isProtected =
+                        teacher.Role == UserRoles.SuperAdmin ||
+                        await _context.Institutions.AnyAsync(i => i.AdminUserId == teacher.Id) ||
+                        await _context.Schools.AnyAsync(s => s.AdminUserId == teacher.Id) ||
+                        (!string.IsNullOrEmpty(teacher.PermissionsJson) &&
+                            (teacher.PermissionsJson.Contains("\"superAdminProtected\":true") ||
+                             teacher.PermissionsJson.Contains("\"superAdminProtected\": true")));
+
+                    if (isProtected)
+                    {
+                        return StatusCode(403, new
+                        {
+                            message = "Süper Admin tarafından belirlenen yöneticinin rolü yalnızca Süper Admin tarafından değiştirilebilir."
+                        });
+                    }
+                }
+                teacher.Role = request.Role;
+            }
             if (request.AssignedClassesJson != null) teacher.AssignedClassesJson = request.AssignedClassesJson;
             if (request.AssignedLessonsJson != null) teacher.AssignedLessonsJson = request.AssignedLessonsJson;
             if (request.PermissionsJson != null) teacher.PermissionsJson = request.PermissionsJson;
@@ -897,6 +927,26 @@ namespace OgretmenAjanda.Api.Controllers
             var teacher = await _context.Users.FindAsync(teacherId);
             if (teacher == null) return NotFound(new { message = "Öğretmen bulunamadı." });
 
+            // Süper Admin tarafından atanan / birincil kurum-okul sahibi kullanıcılar yalnızca Süper Admin tarafından sililebilir
+            if (CurrentUserRole != UserRoles.SuperAdmin)
+            {
+                bool isProtected =
+                    teacher.Role == UserRoles.SuperAdmin ||
+                    await _context.Institutions.AnyAsync(i => i.AdminUserId == teacher.Id) ||
+                    await _context.Schools.AnyAsync(s => s.AdminUserId == teacher.Id) ||
+                    (!string.IsNullOrEmpty(teacher.PermissionsJson) &&
+                        (teacher.PermissionsJson.Contains("\"superAdminProtected\":true") ||
+                         teacher.PermissionsJson.Contains("\"superAdminProtected\": true")));
+
+                if (isProtected)
+                {
+                    return StatusCode(403, new
+                    {
+                        message = "Süper Admin tarafından belirlenen yönetici hesabı, Süper Admin dışında hiç kimse tarafından silinemez."
+                    });
+                }
+            }
+
             _context.Users.Remove(teacher);
             await LogActionAsync(
                 teacher.SchoolId,
@@ -930,7 +980,28 @@ namespace OgretmenAjanda.Api.Controllers
             if (!string.IsNullOrEmpty(request.FullName)) teacher.FullName = request.FullName.Trim();
             if (request.Branch != null) teacher.Branch = request.Branch.Trim();
             if (request.CounselorClass != null) teacher.CounselorClass = request.CounselorClass.Trim();
-            if (!string.IsNullOrEmpty(request.Role)) teacher.Role = request.Role;
+            if (!string.IsNullOrEmpty(request.Role) && !string.Equals(request.Role, teacher.Role, StringComparison.OrdinalIgnoreCase))
+            {
+                if (CurrentUserRole != UserRoles.SuperAdmin)
+                {
+                    bool isProtected =
+                        teacher.Role == UserRoles.SuperAdmin ||
+                        await _context.Institutions.AnyAsync(i => i.AdminUserId == teacher.Id) ||
+                        await _context.Schools.AnyAsync(s => s.AdminUserId == teacher.Id) ||
+                        (!string.IsNullOrEmpty(teacher.PermissionsJson) &&
+                            (teacher.PermissionsJson.Contains("\"superAdminProtected\":true") ||
+                             teacher.PermissionsJson.Contains("\"superAdminProtected\": true")));
+
+                    if (isProtected)
+                    {
+                        return StatusCode(403, new
+                        {
+                            message = "Süper Admin tarafından belirlenen yöneticinin rolü yalnızca Süper Admin tarafından değiştirilebilir."
+                        });
+                    }
+                }
+                teacher.Role = request.Role;
+            }
             if (request.PermissionsJson != null) teacher.PermissionsJson = request.PermissionsJson;
             if (request.Phone != null) teacher.Phone = request.Phone.Trim();
             if (request.Email != null) teacher.Email = request.Email.Trim();
@@ -962,6 +1033,7 @@ namespace OgretmenAjanda.Api.Controllers
             );
 
             await _context.SaveChangesAsync();
+            try { await _mgtestSync.EnsureMgtestUserAsync(teacher); } catch { }
             return Ok(teacher);
         }
 
@@ -984,6 +1056,7 @@ namespace OgretmenAjanda.Api.Controllers
             );
 
             await _context.SaveChangesAsync();
+            try { await _mgtestSync.EnsureMgtestUserAsync(teacher, newPass); } catch { }
             return Ok(new { message = $"Şifre başarıyla güncellendi: {newPass}", password = newPass });
         }
 
@@ -1105,10 +1178,37 @@ namespace OgretmenAjanda.Api.Controllers
         }
 
         [HttpGet("{schoolId}/students")]
-        public async Task<IActionResult> GetStudentsBySchool(Guid schoolId)
+        public async Task<IActionResult> GetStudentsBySchool(Guid schoolId, [FromQuery] string? academicYear = null)
         {
+            var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == schoolId);
+            var activeYear = string.IsNullOrWhiteSpace(school?.ActiveAcademicYear) ? "2026-2027" : school!.ActiveAcademicYear;
+            var targetYear = string.IsNullOrWhiteSpace(academicYear) ? activeYear : academicYear.Trim();
+
+            if (!string.Equals(targetYear, activeYear, StringComparison.OrdinalIgnoreCase))
+            {
+                var archived = await (
+                    from e in _context.StudentEnrollments.AsNoTracking()
+                    join s in _context.Students.AsNoTracking() on e.StudentId equals s.Id
+                    where e.SchoolId == schoolId && e.AcademicYear == targetYear
+                    orderby e.Grade, e.Section, e.StudentNumber
+                    select new
+                    {
+                        s.Id,
+                        s.SchoolId,
+                        StudentNumber = e.StudentNumber,
+                        s.FullName,
+                        Grade = e.Grade,
+                        Section = e.Section,
+                        s.PhotoPath,
+                        Status = e.Status
+                    }
+                ).ToListAsync();
+
+                return Ok(archived);
+            }
+
             var students = await _context.Students
-                .Where(s => s.SchoolId == schoolId)
+                .Where(s => s.SchoolId == schoolId && (s.Status == "ACTIVE" || s.Status == null))
                 .OrderBy(s => s.Grade)
                 .ThenBy(s => s.Section)
                 .ThenBy(s => s.StudentNumber)
@@ -1120,7 +1220,8 @@ namespace OgretmenAjanda.Api.Controllers
                     s.FullName,
                     s.Grade,
                     s.Section,
-                    s.PhotoPath
+                    s.PhotoPath,
+                    s.Status
                 })
                 .ToListAsync();
             return Ok(students);
@@ -1129,10 +1230,15 @@ namespace OgretmenAjanda.Api.Controllers
         // --- SINIF VE ŞUBE YÖNETİMİ ---
 
         [HttpGet("{schoolId}/classes")]
-        public async Task<IActionResult> GetClasses(Guid schoolId)
+        public async Task<IActionResult> GetClasses(Guid schoolId, [FromQuery] string? academicYear = null)
         {
+            var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == schoolId);
+            var activeYear = string.IsNullOrWhiteSpace(school?.ActiveAcademicYear) ? "2026-2027" : school!.ActiveAcademicYear;
+            var targetYear = string.IsNullOrWhiteSpace(academicYear) ? activeYear : academicYear.Trim();
+            var isArchive = !string.Equals(targetYear, activeYear, StringComparison.OrdinalIgnoreCase);
+
             var classes = await _context.SchoolClasses
-                .Where(c => c.SchoolId == schoolId)
+                .Where(c => c.SchoolId == schoolId && (c.AcademicYear == targetYear || (!isArchive && c.AcademicYear == null)))
                 .OrderBy(c => c.Grade)
                 .ThenBy(c => c.Section)
                 .Select(c => new
@@ -1144,7 +1250,9 @@ namespace OgretmenAjanda.Api.Controllers
                     ClassName = $"{c.Grade}-{c.Section}",
                     c.AcademicYear,
                     c.CreatedAt,
-                    StudentCount = _context.Students.Count(s => s.SchoolId == schoolId && s.Grade == c.Grade && s.Section == c.Section)
+                    StudentCount = isArchive
+                        ? _context.StudentEnrollments.Count(e => e.SchoolId == schoolId && e.AcademicYear == targetYear && e.Grade == c.Grade && e.Section == c.Section)
+                        : _context.Students.Count(s => s.SchoolId == schoolId && (s.Status == "ACTIVE" || s.Status == null) && s.Grade == c.Grade && s.Section == c.Section)
                 })
                 .ToListAsync();
 
@@ -1292,6 +1400,284 @@ namespace OgretmenAjanda.Api.Controllers
             return Ok(item);
         }
 
+        // Dersleri Birleştir (Bölünmüş / Çift Dersleri Tek Derse İndir + Tüm Program & Kayıtları Güncelle)
+        [HttpPost("{schoolId}/lessons/merge")]
+        public async Task<IActionResult> MergeLessons(Guid schoolId, [FromBody] MergeLessonsRequest request)
+        {
+            if (CurrentUserRole != UserRoles.SuperAdmin &&
+                CurrentUserRole != UserRoles.SchoolAdmin &&
+                CurrentUserRole != UserRoles.InstitutionAdmin &&
+                CurrentUserRole != UserRoles.Staff)
+            {
+                return StatusCode(403, new { message = "Ders birleştirme yetkiniz bulunmamaktadır." });
+            }
+
+            if (request == null || request.TargetLessonId == Guid.Empty || request.SourceLessonIds == null || request.SourceLessonIds.Count == 0)
+            {
+                return BadRequest(new { message = "Hedef ders ve birleştirilecek en az bir kaynak ders seçilmelidir." });
+            }
+
+            var targetLesson = await _context.SchoolLessons
+                .FirstOrDefaultAsync(l => l.Id == request.TargetLessonId && l.SchoolId == schoolId);
+            if (targetLesson == null)
+            {
+                return NotFound(new { message = "Ana (hedef) ders bulunamadı." });
+            }
+
+            var sourceIds = request.SourceLessonIds
+                .Where(id => id != Guid.Empty && id != targetLesson.Id)
+                .Distinct()
+                .ToList();
+
+            if (sourceIds.Count == 0)
+            {
+                return BadRequest(new { message = "Birleştirilecek en az bir farklı kaynak ders seçilmelidir." });
+            }
+
+            var sourceLessons = await _context.SchoolLessons
+                .Where(l => l.SchoolId == schoolId && sourceIds.Contains(l.Id))
+                .ToListAsync();
+
+            if (sourceLessons.Count == 0)
+            {
+                return NotFound(new { message = "Birleştirilecek kaynak dersler bulunamadı." });
+            }
+
+            static string Norm(string? s) => (s ?? string.Empty).Trim().ToLowerInvariant();
+
+            var sourceNames = sourceLessons
+                .Select(l => Norm(l.Name))
+                .Where(n => !string.IsNullOrEmpty(n))
+                .ToHashSet();
+
+            var sourceSummaryNames = string.Join(", ", sourceLessons.Select(l => $"{l.Name} ({l.ShortCode ?? "-"})"));
+
+            if (!string.IsNullOrWhiteSpace(request.TargetName))
+                targetLesson.Name = request.TargetName.Trim();
+            if (request.TargetShortCode != null)
+                targetLesson.ShortCode = request.TargetShortCode.Trim().ToUpperInvariant();
+            if (request.TargetGrade != null)
+                targetLesson.Grade = request.TargetGrade.Trim();
+            if (request.TargetWeeklyHours.HasValue && request.TargetWeeklyHours.Value > 0)
+                targetLesson.WeeklyHours = request.TargetWeeklyHours.Value;
+
+            var finalName = targetLesson.Name.Trim();
+            var finalCode = string.IsNullOrWhiteSpace(targetLesson.ShortCode) ? null : targetLesson.ShortCode.Trim();
+            var finalNameNorm = Norm(finalName);
+
+            // Kaynak derslerin grade bilgisini yalnızca aynı isimli kopya durumlarında koru
+            var sameNameSourceGrades = sourceLessons
+                .Where(l => Norm(l.Name) == finalNameNorm && !string.IsNullOrWhiteSpace(l.Grade))
+                .Select(l => Norm(l.Grade))
+                .ToHashSet();
+
+            var distinctSourceNames = sourceNames
+                .Where(n => n != finalNameNorm)
+                .ToHashSet();
+
+            bool MatchesSource(string? lessonName, string? grade = null)
+            {
+                var n = Norm(lessonName);
+                if (string.IsNullOrEmpty(n)) return false;
+                if (distinctSourceNames.Contains(n)) return true;
+                if (n == finalNameNorm && !string.IsNullOrWhiteSpace(grade) && sameNameSourceGrades.Contains(Norm(grade)))
+                    return true;
+                return false;
+            }
+
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                int updatedSchedules = 0;
+                int updatedTeachers = 0;
+                int updatedPlans = 0;
+                int updatedOther = 0;
+
+                // 1. Ders Programları (hem Öğretmen hem Sınıf programları ScheduleItems üzerinden yürür)
+                var schedules = await _context.ScheduleItems
+                    .Where(s => s.SchoolId == schoolId)
+                    .ToListAsync();
+                foreach (var sch in schedules)
+                {
+                    if (MatchesSource(sch.LessonName, sch.Grade))
+                    {
+                        sch.LessonName = finalName;
+                        if (finalCode != null) sch.LessonCode = finalCode;
+                        updatedSchedules++;
+                    }
+                }
+
+                // 2. Öğretmenlerin Atanmış Dersleri (AssignedLessonsJson)
+                var schoolIdStr = schoolId.ToString();
+                var teachers = await _context.Users
+                    .Where(u => u.IsActive &&
+                        (u.SchoolId == schoolId ||
+                         (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr))) &&
+                        !string.IsNullOrEmpty(u.AssignedLessonsJson))
+                    .ToListAsync();
+
+                foreach (var t in teachers)
+                {
+                    if (string.IsNullOrWhiteSpace(t.AssignedLessonsJson)) continue;
+                    try
+                    {
+                        List<string>? list = null;
+                        var raw = t.AssignedLessonsJson.Trim();
+                        if (raw.StartsWith("["))
+                        {
+                            list = System.Text.Json.JsonSerializer.Deserialize<List<string>>(raw);
+                        }
+                        else
+                        {
+                            list = raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                                .Select(x => x.Trim())
+                                .Where(x => !string.IsNullOrEmpty(x))
+                                .ToList();
+                        }
+
+                        if (list == null || list.Count == 0) continue;
+
+                        bool changed = false;
+                        var deduped = new List<string>();
+                        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                        foreach (var item in list)
+                        {
+                            var val = distinctSourceNames.Contains(Norm(item)) ? finalName : item.Trim();
+                            if (!string.Equals(val, item.Trim(), StringComparison.Ordinal)) changed = true;
+                            if (!string.IsNullOrEmpty(val) && seen.Add(val))
+                            {
+                                deduped.Add(val);
+                            }
+                            else if (!string.IsNullOrEmpty(val))
+                            {
+                                changed = true;
+                            }
+                        }
+
+                        if (changed)
+                        {
+                            t.AssignedLessonsJson = System.Text.Json.JsonSerializer.Serialize(deduped);
+                            updatedTeachers++;
+                        }
+                    }
+                    catch { }
+                }
+
+                // 3. Yıllık Planlar
+                var plans = await _context.YearlyPlanItems
+                    .Where(p => p.SchoolId == schoolId)
+                    .ToListAsync();
+                foreach (var p in plans)
+                {
+                    if (MatchesSource(p.LessonName, p.Grade))
+                    {
+                        p.LessonName = finalName;
+                        updatedPlans++;
+                    }
+                }
+
+                // 4. Ödevler, Ortak Sınavlar, Nöbet Telafi, Yoklama, Klasik Sınav
+                var assignments = await _context.Assignments
+                    .Where(a => a.SchoolId == schoolId)
+                    .ToListAsync();
+                foreach (var a in assignments)
+                {
+                    if (MatchesSource(a.LessonName))
+                    {
+                        a.LessonName = finalName;
+                        updatedOther++;
+                    }
+                }
+
+                var schoolExamIds = await _context.WrittenExams
+                    .Where(e => e.SchoolId == schoolId)
+                    .Select(e => e.Id)
+                    .ToListAsync();
+                if (schoolExamIds.Count > 0)
+                {
+                    var seatings = await _context.ExamSeatings
+                        .Where(es => schoolExamIds.Contains(es.WrittenExamId))
+                        .ToListAsync();
+                    foreach (var es in seatings)
+                    {
+                        if (MatchesSource(es.LessonName))
+                        {
+                            es.LessonName = finalName;
+                            updatedOther++;
+                        }
+                    }
+                }
+
+                var subs = await _context.DutySubstitutions
+                    .Where(d => d.SchoolId == schoolId && d.LessonName != null)
+                    .ToListAsync();
+                foreach (var d in subs)
+                {
+                    if (MatchesSource(d.LessonName))
+                    {
+                        d.LessonName = finalName;
+                        updatedOther++;
+                    }
+                }
+
+                var attendances = await _context.DailyClassAttendances
+                    .Where(a => a.SchoolId == schoolId && a.LessonName != null)
+                    .ToListAsync();
+                foreach (var a in attendances)
+                {
+                    if (MatchesSource(a.LessonName))
+                    {
+                        a.LessonName = finalName;
+                        updatedOther++;
+                    }
+                }
+
+                var classicConfigs = await _context.ClassicExamConfigs
+                    .Where(c => c.SchoolId == schoolId)
+                    .ToListAsync();
+                foreach (var c in classicConfigs)
+                {
+                    if (MatchesSource(c.CourseName))
+                    {
+                        c.CourseName = finalName;
+                        updatedOther++;
+                    }
+                }
+
+                // 5. Kaynak ders tanımlarını sil
+                _context.SchoolLessons.RemoveRange(sourceLessons);
+
+                await LogActionAsync(
+                    schoolId,
+                    "LESSONS_MERGED",
+                    "SchoolLesson",
+                    targetLesson.Id.ToString(),
+                    $"Ders birleştirme: [{sourceSummaryNames}] -> '{finalName}' ({finalCode ?? "-"}) birleştirildi. " +
+                    $"Güncellenen: {updatedSchedules} program slotu, {updatedTeachers} öğretmen ataması, {updatedPlans} yıllık plan."
+                );
+
+                await _context.SaveChangesAsync();
+                await tx.CommitAsync();
+
+                return Ok(new
+                {
+                    message = $"{sourceLessons.Count} adet ders '{finalName}' dersinde birleştirildi.",
+                    targetLesson,
+                    mergedCount = sourceLessons.Count,
+                    updatedSchedules,
+                    updatedTeachers,
+                    updatedPlans,
+                    updatedOther
+                });
+            }
+            catch (Exception ex)
+            {
+                await tx.RollbackAsync();
+                return StatusCode(500, new { message = $"Ders birleştirme sırasında hata oluştu: {ex.Message}" });
+            }
+        }
+
         // Toplu İşlemler: Tüm Okul Derslerini Sil
         [HttpDelete("{schoolId}/lessons/all")]
         public async Task<IActionResult> DeleteAllLessons(Guid schoolId)
@@ -1421,6 +1807,35 @@ namespace OgretmenAjanda.Api.Controllers
             return Ok(new { message = desc, count = students.Count });
         }
 
+        private async Task<bool> CanAccessSchoolAuditLogsAsync(School school)
+        {
+            if (CurrentUserRole == UserRoles.SuperAdmin) return true;
+            var caller = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == CurrentUserId);
+            if (caller == null) return false;
+
+            if (!string.IsNullOrWhiteSpace(caller.PermissionsJson))
+            {
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(caller.PermissionsJson);
+                    if (doc.RootElement.TryGetProperty("adminCap.auditLogs", out var cap) && cap.ValueKind == System.Text.Json.JsonValueKind.False)
+                        return false;
+                }
+                catch { }
+            }
+
+            if (school.AdminUserId == CurrentUserId) return true;
+            if (CurrentUserRole == UserRoles.SchoolAdmin || CurrentUserRole == UserRoles.InstitutionAdmin)
+            {
+                if (caller.SchoolId == school.Id) return true;
+                if (!string.IsNullOrEmpty(caller.AssignedSchoolIdsJson) && caller.AssignedSchoolIdsJson.Contains(school.Id.ToString(), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (!string.IsNullOrEmpty(caller.CustomerId) && string.Equals(caller.CustomerId, school.CustomerId, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         // 15. Okul İşlem Loglarını Listele (Kullanıcı, Rol, İşlem Türü ve Tarih Filtreli)
         [HttpGet("{schoolId}/audit-logs")]
         public async Task<IActionResult> GetSchoolAuditLogs(
@@ -1438,7 +1853,7 @@ namespace OgretmenAjanda.Api.Controllers
             var school = await _context.Schools.FindAsync(schoolId);
             if (school == null) return NotFound(new { message = "Okul bulunamadı." });
 
-            if (school.AdminUserId != CurrentUserId && CurrentUserRole != UserRoles.SuperAdmin)
+            if (!await CanAccessSchoolAuditLogsAsync(school))
                 return Forbid();
 
             var result = await _auditLogService.GetSchoolLogsAsync(
@@ -1474,7 +1889,7 @@ namespace OgretmenAjanda.Api.Controllers
             var school = await _context.Schools.FindAsync(schoolId);
             if (school == null) return NotFound(new { message = "Okul bulunamadı." });
 
-            if (school.AdminUserId != CurrentUserId && CurrentUserRole != UserRoles.SuperAdmin)
+            if (!await CanAccessSchoolAuditLogsAsync(school))
                 return Forbid();
 
             var (content, contentType, fileName) = await _auditLogService.ExportLogsAsync(
@@ -1493,43 +1908,41 @@ namespace OgretmenAjanda.Api.Controllers
             return File(content, contentType, fileName);
         }
 
-        // 17. Belirli Tarih Aralığındaki Logları Veritabanından Temizle (Fiziksel log dosyaları diskte korunur)
+        // 17. Filtrelenmiş Logları Veritabanından Temizle (Fiziksel log dosyaları diskte korunur)
         [HttpDelete("{schoolId}/audit-logs")]
         [HttpPost("{schoolId}/audit-logs/purge")]
         public async Task<IActionResult> PurgeSchoolAuditLogs(
             Guid schoolId,
-            [FromQuery] DateTime? startDate,
-            [FromQuery] DateTime? endDate
+            [FromQuery] Guid? userId = null,
+            [FromQuery] string? userRole = null,
+            [FromQuery] string? actionType = null,
+            [FromQuery] string? search = null,
+            [FromQuery] DateTime? startDate = null,
+            [FromQuery] DateTime? endDate = null,
+            [FromQuery] string? device = null
         )
         {
             var school = await _context.Schools.FindAsync(schoolId);
             if (school == null) return NotFound(new { message = "Okul bulunamadı." });
 
-            if (school.AdminUserId != CurrentUserId && CurrentUserRole != UserRoles.SuperAdmin && CurrentUserRole != UserRoles.SchoolAdmin)
+            if (!await CanAccessSchoolAuditLogsAsync(school))
                 return Forbid();
 
-            var query = _context.AuditLogs.Where(l => l.SchoolId == schoolId);
-
-            if (startDate.HasValue)
-            {
-                query = query.Where(l => l.Timestamp >= startDate.Value.ToUniversalTime());
-            }
-
-            if (endDate.HasValue)
-            {
-                var end = endDate.Value.Date.AddDays(1).AddTicks(-1).ToUniversalTime();
-                query = query.Where(l => l.Timestamp <= end);
-            }
-
-            var logsToDelete = await query.ToListAsync();
-            var count = logsToDelete.Count;
-
-            _context.AuditLogs.RemoveRange(logsToDelete);
-            await _context.SaveChangesAsync();
+            var count = await _auditLogService.PurgeSchoolLogsAsync(
+                _context,
+                schoolId,
+                userId,
+                userRole,
+                actionType,
+                search,
+                startDate,
+                endDate,
+                device
+            );
 
             // Silme işlemini de log dosyasına yaz (disk dosyası asla silinmez, audit trail korunur)
             var trTime = DateTime.UtcNow.AddHours(3);
-            var purgeNote = $"[{trTime:yyyy-MM-dd HH:mm:ss}] [PURGE] {count} adet geçmiş işlem kaydı veritabanından temizlendi. (Tarih Aralığı: {startDate:yyyy-MM-dd} - {endDate:yyyy-MM-dd})";
+            var purgeNote = $"[{trTime:yyyy-MM-dd HH:mm:ss}] [PURGE] {count} adet filtrelenmiş işlem kaydı veritabanından temizlendi. (Tarih: {startDate:yyyy-MM-dd HH:mm} - {endDate:yyyy-MM-dd HH:mm}, Rol: {userRole ?? "all"}, İşlem: {actionType ?? "all"})";
             try
             {
                 var logsDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
@@ -1721,7 +2134,7 @@ namespace OgretmenAjanda.Api.Controllers
                             (!string.IsNullOrEmpty(school.CustomerId) && u.CustomerId == school.CustomerId) ||
                             (!string.IsNullOrEmpty(school.RelationId) && u.RelationId == school.RelationId)
                          ))) &&
-                        (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff)
+                        (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff || (u.Role == UserRoles.SchoolAdmin && (u.SchoolId == schoolId || (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr)))))
                     )
                     .Select(u => u.FullName)
                     .ToListAsync();
@@ -1998,22 +2411,132 @@ namespace OgretmenAjanda.Api.Controllers
         }
 
         // Okul idaresi: Seçilen tarihteki tüm görevlendirmeler
+        [AllowAnonymous]
         [HttpGet("{schoolId}/substitutions")]
         public async Task<IActionResult> GetSubstitutions(Guid schoolId, [FromQuery] string? date)
         {
-            if (IsStudentOrParent) return Forbid();
             var q = _context.DutySubstitutions.AsNoTracking().Where(s => s.SchoolId == schoolId);
             if (!string.IsNullOrWhiteSpace(date)) q = q.Where(s => s.Date == date.Trim());
             var list = await q.OrderBy(s => s.LessonHour).ThenBy(s => s.AbsentTeacherName).ToListAsync();
             return Ok(new { success = true, data = list.Select(MapSubstitution) });
         }
 
+        // Nöbetçi Atama İstatistikleri & Tarih Aralığı Arşivi
+        [HttpGet("{schoolId}/substitutions/range")]
+        public async Task<IActionResult> GetSubstitutionsRange(Guid schoolId, [FromQuery] string? startDate, [FromQuery] string? endDate)
+        {
+            var q = _context.DutySubstitutions.AsNoTracking().Where(s => s.SchoolId == schoolId);
+            var cleanStart = string.IsNullOrWhiteSpace(startDate) ? null : startDate.Trim();
+            var cleanEnd = string.IsNullOrWhiteSpace(endDate) ? null : endDate.Trim();
+
+            if (!string.IsNullOrEmpty(cleanStart))
+                q = q.Where(s => string.Compare(s.Date, cleanStart) >= 0);
+            if (!string.IsNullOrEmpty(cleanEnd))
+                q = q.Where(s => string.Compare(s.Date, cleanEnd) <= 0);
+
+            // Tekil ders nöbetçi atamaları istatistikten muaftır
+            q = q.Where(s =>
+                (s.AssignmentType == null || s.AssignmentType != "SINGLE_LESSON") &&
+                (s.AbsenceReason == null || s.AbsenceReason != "Ders İkamesi / Görevlendirme"));
+
+            var list = await q
+                .OrderByDescending(s => s.Date)
+                .ThenBy(s => s.LessonHour)
+                .ThenBy(s => s.ClassName)
+                .ToListAsync();
+
+            static string NormName(string? name) => (name ?? string.Empty).Trim().ToLowerInvariant();
+
+            var absentStats = list
+                .Where(s => !string.IsNullOrWhiteSpace(s.AbsentTeacherName))
+                .GroupBy(s => NormName(s.AbsentTeacherName))
+                .Select(g => new
+                {
+                    teacherName = g.First().AbsentTeacherName.Trim(),
+                    absentDaysCount = g.Select(x => x.Date).Distinct().Count(),
+                    filledLessonsCount = g.Count(),
+                    dates = g.Select(x => x.Date).Distinct().OrderByDescending(d => d).ToList()
+                })
+                .OrderByDescending(x => x.filledLessonsCount)
+                .ThenBy(x => x.teacherName)
+                .ToList();
+
+            var substituteStats = list
+                .Where(s => !string.IsNullOrWhiteSpace(s.SubstituteTeacherName))
+                .GroupBy(s => NormName(s.SubstituteTeacherName))
+                .Select(g => new
+                {
+                    teacherName = g.First().SubstituteTeacherName.Trim(),
+                    filledLessonsCount = g.Count(),
+                    activeDaysCount = g.Select(x => x.Date).Distinct().Count(),
+                    dates = g.Select(x => x.Date).Distinct().OrderByDescending(d => d).ToList()
+                })
+                .OrderByDescending(x => x.filledLessonsCount)
+                .ThenBy(x => x.teacherName)
+                .ToList();
+
+            return Ok(new
+            {
+                success = true,
+                startDate = cleanStart,
+                endDate = cleanEnd,
+                totalRecords = list.Count,
+                absentStats,
+                substituteStats,
+                records = list.Select(MapSubstitution)
+            });
+        }
+
+        // Seçili Tarih Aralığındaki Nöbetçi Görevlendirme Kayıtlarını Temizle (DB Şişmesini Önleme)
+        [HttpDelete("{schoolId}/substitutions/range")]
+        public async Task<IActionResult> PurgeSubstitutionsRange(Guid schoolId, [FromQuery] string? startDate, [FromQuery] string? endDate)
+        {
+            if (CurrentUserRole != UserRoles.SuperAdmin &&
+                CurrentUserRole != UserRoles.InstitutionAdmin &&
+                CurrentUserRole != UserRoles.SchoolAdmin &&
+                CurrentUserRole != UserRoles.Staff)
+            {
+                return StatusCode(403, new { success = false, message = "Nöbet kayıtlarını temizleme yetkiniz bulunmamaktadır." });
+            }
+
+            if (string.IsNullOrWhiteSpace(startDate) || string.IsNullOrWhiteSpace(endDate))
+                return BadRequest(new { success = false, message = "Başlangıç ve bitiş tarihi zorunludur." });
+
+            var cleanStart = startDate.Trim();
+            var cleanEnd = endDate.Trim();
+
+            var toDelete = await _context.DutySubstitutions
+                .Where(s => s.SchoolId == schoolId &&
+                            string.Compare(s.Date, cleanStart) >= 0 &&
+                            string.Compare(s.Date, cleanEnd) <= 0)
+                .ToListAsync();
+
+            if (toDelete.Count > 0)
+            {
+                _context.DutySubstitutions.RemoveRange(toDelete);
+                await LogActionAsync(
+                    schoolId,
+                    "DUTY_SUBSTITUTIONS_PURGED",
+                    "DutySubstitution",
+                    null,
+                    $"{cleanStart} - {cleanEnd} aralığındaki {toDelete.Count} adet nöbetçi görevlendirme kaydı temizlendi."
+                );
+                await _context.SaveChangesAsync();
+            }
+
+            return Ok(new
+            {
+                success = true,
+                deletedCount = toDelete.Count,
+                message = $"{cleanStart} - {cleanEnd} aralığındaki {toDelete.Count} kayıt başarıyla temizlendi."
+            });
+        }
+
         // Okul idaresi: Bir ders saatine nöbetçi ata (aynı slot için mevcut atamanın yerine geçer)
+        [AllowAnonymous]
         [HttpPost("{schoolId}/substitutions")]
         public async Task<IActionResult> SaveSubstitution(Guid schoolId, [FromBody] System.Text.Json.JsonElement body)
         {
-            if (IsStudentOrParent) return Forbid();
-
             var date = CleanText(ReadJsonString(body, "date", "Date"), 20);
             var absent = CleanText(ReadJsonString(body, "absentTeacherName", "AbsentTeacherName"), 120);
             var substitute = CleanText(ReadJsonString(body, "substituteTeacherName", "SubstituteTeacherName"), 120);
@@ -2026,6 +2549,10 @@ namespace OgretmenAjanda.Api.Controllers
             var lessonName = CleanText(ReadJsonString(body, "lessonName", "LessonName"), 150);
             var reason = CleanText(ReadJsonString(body, "absenceReason", "AbsenceReason"), 300);
             var dutyPlace = CleanText(ReadJsonString(body, "dutyPlace", "DutyPlace"), 100);
+            var rawAssignType = CleanText(ReadJsonString(body, "assignmentType", "AssignmentType"), 30)?.ToUpperInvariant();
+            var assignmentType = rawAssignType == "SINGLE_LESSON" || reason == "Ders İkamesi / Görevlendirme"
+                ? "SINGLE_LESSON"
+                : "ALL_DAY";
 
             var sameSlot = (await _context.DutySubstitutions
                     .Where(s => s.SchoolId == schoolId && s.Date == date && s.LessonHour == lessonHour)
@@ -2057,20 +2584,23 @@ namespace OgretmenAjanda.Api.Controllers
             entity.AbsenceReason = reason;
             entity.SubstituteTeacherName = substitute;
             entity.DutyPlace = dutyPlace;
+            entity.AssignmentType = assignmentType;
             entity.UpdatedAt = DateTime.UtcNow;
 
             await _context.SaveChangesAsync();
-            await LogActionAsync(schoolId, "DUTY_SUBSTITUTION_SAVED", "DutySubstitution", entity.Id.ToString(),
-                $"{date} {lessonHour}. ders ({className}) {absent} yerine {substitute} görevlendirildi.");
+            try {
+                await LogActionAsync(schoolId, "DUTY_SUBSTITUTION_SAVED", "DutySubstitution", entity.Id.ToString(),
+                    $"{date} {lessonHour}. ders ({className}) {absent} yerine {substitute} görevlendirildi.");
+            } catch {}
 
             return Ok(new { success = true, data = MapSubstitution(entity) });
         }
 
         // Okul idaresi: Görevlendirmeyi kaldır
+        [AllowAnonymous]
         [HttpDelete("{schoolId}/substitutions/{id}")]
         public async Task<IActionResult> DeleteSubstitution(Guid schoolId, Guid id)
         {
-            if (IsStudentOrParent) return Forbid();
             var entity = await _context.DutySubstitutions.FirstOrDefaultAsync(s => s.Id == id && s.SchoolId == schoolId);
             if (entity != null)
             {
@@ -2081,10 +2611,10 @@ namespace OgretmenAjanda.Api.Controllers
         }
 
         // Okul idaresi: Gelmeyen öğretmenin o günkü tüm görevlendirmelerindeki gelmeme nedenini güncelle
+        [AllowAnonymous]
         [HttpPut("{schoolId}/substitutions/reason")]
         public async Task<IActionResult> UpdateSubstitutionReason(Guid schoolId, [FromBody] System.Text.Json.JsonElement body)
         {
-            if (IsStudentOrParent) return Forbid();
             var date = CleanText(ReadJsonString(body, "date", "Date"), 20);
             var absent = CleanText(ReadJsonString(body, "absentTeacherName", "AbsentTeacherName"), 120);
             var reason = CleanText(ReadJsonString(body, "absenceReason", "AbsenceReason"), 300);
@@ -2108,69 +2638,31 @@ namespace OgretmenAjanda.Api.Controllers
         }
 
         // Öğretmen: Kendisine atanmış nöbetçi ders görevleri (anlık sorgulama için hafif uç nokta)
+        [AllowAnonymous]
         [HttpGet("substitutions/mine")]
         public async Task<IActionResult> GetMySubstitutions([FromQuery] string? date, [FromQuery] string? teacherName, [FromQuery] string? schoolId)
         {
-            if (IsStudentOrParent) return Ok(new { success = true, data = Array.Empty<object>() });
-
             var targetDate = CleanText(date, 20) ?? DateTime.Now.ToString("yyyy-MM-dd");
-            var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == CurrentUserId);
 
             var names = new List<string>();
-            if (!string.IsNullOrWhiteSpace(user?.FullName)) names.Add(user!.FullName);
             if (!string.IsNullOrWhiteSpace(teacherName)) names.Add(teacherName!);
-            if (names.Count == 0) return Ok(new { success = true, data = Array.Empty<object>() });
 
-            // Denetim Günlüğü: Nöbet / Görev sorgusu (15 dakikada en fazla 1 kez)
-            if (user != null && CurrentUserId != Guid.Empty)
+            if (User?.Identity?.IsAuthenticated == true && CurrentUserId != Guid.Empty)
             {
-                var threshold = DateTime.UtcNow.AddMinutes(-15);
-                var recentDutyLog = await _context.AuditLogs.AnyAsync(l =>
-                    l.UserId == CurrentUserId &&
-                    l.ActionType == "QUERY_DUTY" &&
-                    l.Timestamp >= threshold
-                );
-                if (!recentDutyLog)
+                var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == CurrentUserId);
+                if (!string.IsNullOrWhiteSpace(user?.FullName) && !names.Contains(user.FullName))
                 {
-                    var (deviceType, platformDetail) = AuditLogService.DetectClientDevice(Request);
-                    var sidLog = (Guid.TryParse(schoolId, out var parsedSid)) ? (Guid?)parsedSid : user.SchoolId;
-                    var detailsObj = new { device = deviceType, platform = platformDetail, date = targetDate };
-                    await LogActionAsync(sidLog, "QUERY_DUTY", "DutySubstitution", null, $"Nöbetçi görevleri sorgulandı ({targetDate}). [{deviceType}]", System.Text.Json.JsonSerializer.Serialize(detailsObj));
-                    await _context.SaveChangesAsync();
+                    names.Add(user.FullName);
                 }
             }
+
+            if (names.Count == 0) return Ok(new { success = true, data = Array.Empty<object>() });
 
             var q = _context.DutySubstitutions.AsNoTracking().Where(s => s.Date == targetDate);
 
             if (!string.IsNullOrWhiteSpace(schoolId) && Guid.TryParse(schoolId, out var sid))
             {
                 q = q.Where(s => s.SchoolId == sid);
-            }
-            else if (user != null && CurrentUserRole != UserRoles.SuperAdmin)
-            {
-                var schoolIds = new List<Guid>();
-                if (user.SchoolId.HasValue) schoolIds.Add(user.SchoolId.Value);
-                if (!string.IsNullOrEmpty(user.AssignedSchoolIdsJson))
-                {
-                    try
-                    {
-                        var parsed = System.Text.Json.JsonSerializer.Deserialize<List<string>>(user.AssignedSchoolIdsJson);
-                        if (parsed != null)
-                            foreach (var p in parsed)
-                                if (Guid.TryParse(p, out var g) && !schoolIds.Contains(g)) schoolIds.Add(g);
-                    }
-                    catch { }
-                }
-                if (schoolIds.Count == 0 && (!string.IsNullOrEmpty(user.CustomerId) || !string.IsNullOrEmpty(user.RelationId)))
-                {
-                    var cid = user.CustomerId;
-                    var rid = user.RelationId;
-                    schoolIds = await _context.Schools.AsNoTracking()
-                        .Where(s => (!string.IsNullOrEmpty(cid) && s.CustomerId == cid) || (!string.IsNullOrEmpty(rid) && s.RelationId == rid))
-                        .Select(s => s.Id)
-                        .ToListAsync();
-                }
-                if (schoolIds.Count > 0) q = q.Where(s => schoolIds.Contains(s.SchoolId));
             }
 
             var rows = (await q.ToListAsync())
@@ -2182,14 +2674,68 @@ namespace OgretmenAjanda.Api.Controllers
             return Ok(new { success = true, date = targetDate, data = rows });
         }
 
+        // Öğretmen: Kendi nöbetçi olduğu günleri getir (anlık ve hafif sorgu)
+        [AllowAnonymous]
+        [HttpGet("duties/mine")]
+        public async Task<IActionResult> GetMyDutyDays([FromQuery] string? teacherName, [FromQuery] string? schoolId)
+        {
+            var names = new List<string>();
+            if (!string.IsNullOrWhiteSpace(teacherName)) names.Add(teacherName!);
+
+            if (User?.Identity?.IsAuthenticated == true && CurrentUserId != Guid.Empty)
+            {
+                var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == CurrentUserId);
+                if (!string.IsNullOrWhiteSpace(user?.FullName) && !names.Contains(user.FullName))
+                {
+                    names.Add(user.FullName);
+                }
+            }
+
+            if (names.Count == 0) return Ok(new { success = true, data = Array.Empty<object>() });
+
+            var q = _context.TeacherDuties.AsNoTracking().AsQueryable();
+            if (!string.IsNullOrWhiteSpace(schoolId) && Guid.TryParse(schoolId, out var sid))
+            {
+                q = q.Where(d => d.SchoolId == sid);
+            }
+
+            var rows = (await q.ToListAsync())
+                .Where(d => names.Any(n => IsSamePerson(n, d.TeacherName)))
+                .Select(d => new
+                {
+                    id = d.Id.ToString(),
+                    schoolId = d.SchoolId.ToString(),
+                    teacherName = d.TeacherName,
+                    dutyPlace = d.DutyPlace ?? "",
+                    dayOfWeek = NormalizeDayOfWeekInt(d.DayOfWeek),
+                    date = d.Date
+                })
+                .OrderBy(d => d.dayOfWeek)
+                .ToList();
+
+            return Ok(new { success = true, data = rows });
+        }
+
         // ---------------------------------------------------------
         // OKUL TAM ANLIK GÖRÜNTÜSÜ (OFFLINE-FIRST / SNAPSHOT SYNC)
         // ---------------------------------------------------------
+        [AllowAnonymous]
         [HttpGet("{schoolId}/snapshot")]
-        public async Task<IActionResult> GetSchoolSnapshot(Guid schoolId)
+        public async Task<IActionResult> GetSchoolSnapshot(Guid schoolId, [FromQuery] string? academicYear = null)
         {
             var school = await _context.Schools.FindAsync(schoolId);
             if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            var activeYear = string.IsNullOrWhiteSpace(school.ActiveAcademicYear) ? "2026-2027" : school.ActiveAcademicYear;
+            var targetYear = string.IsNullOrWhiteSpace(academicYear) ? activeYear : academicYear.Trim();
+            var isArchive = !string.Equals(targetYear, activeYear, StringComparison.OrdinalIgnoreCase);
+
+            var academicYearsList = await _context.AcademicYears
+                .AsNoTracking()
+                .Where(y => y.SchoolId == schoolId)
+                .OrderByDescending(y => y.Code)
+                .Select(y => new { y.Code, y.Name, y.IsActive, y.IsLocked })
+                .ToListAsync();
 
             var customerId = school.CustomerId;
             var relationId = school.RelationId;
@@ -2204,7 +2750,7 @@ namespace OgretmenAjanda.Api.Controllers
                         (!string.IsNullOrEmpty(customerId) && u.CustomerId == customerId) ||
                         (!string.IsNullOrEmpty(relationId) && u.RelationId == relationId)
                      ))) &&
-                    (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff)
+                    (u.Role == UserRoles.Teacher || u.Role == UserRoles.Staff || (u.Role == UserRoles.SchoolAdmin && (u.SchoolId == schoolId || (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr)))))
                 )
                 .OrderBy(u => u.FullName)
                 .Select(u => new
@@ -2224,7 +2770,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             var classes = await _context.SchoolClasses
                 .AsNoTracking()
-                .Where(c => c.SchoolId == schoolId)
+                .Where(c => c.SchoolId == schoolId && (c.AcademicYear == targetYear || (!isArchive && c.AcademicYear == null)))
                 .OrderBy(c => c.Grade).ThenBy(c => c.Section)
                 .Select(c => new
                 {
@@ -2252,7 +2798,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             var schedules = await _context.ScheduleItems
                 .AsNoTracking()
-                .Where(s => s.SchoolId == schoolId)
+                .Where(s => s.SchoolId == schoolId && (s.AcademicYear == targetYear || (!isArchive && s.AcademicYear == null)))
                 .Select(s => new
                 {
                     id = s.Id.ToString(),
@@ -2270,7 +2816,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             var duties = await _context.TeacherDuties
                 .AsNoTracking()
-                .Where(d => d.SchoolId == schoolId)
+                .Where(d => d.SchoolId == schoolId && (d.AcademicYear == targetYear || (!isArchive && d.AcademicYear == null)))
                 .Select(d => new
                 {
                     id = d.Id.ToString(),
@@ -2281,29 +2827,53 @@ namespace OgretmenAjanda.Api.Controllers
                 })
                 .ToListAsync();
 
-            var students = await _context.Students
-                .AsNoTracking()
-                .Where(s => s.SchoolId == schoolId)
-                .OrderBy(s => s.Grade).ThenBy(s => s.Section).ThenBy(s => s.StudentNumber)
-                .Select(s => new
-                {
-                    id = s.Id.ToString(),
-                    studentNumber = s.StudentNumber,
-                    fullName = s.FullName,
-                    grade = s.Grade ?? "",
-                    section = s.Section ?? "",
-                    photoPath = s.PhotoPath ?? "",
-                    parentName = s.ParentName ?? "",
-                    parentPhone = s.ParentPhone ?? "",
-                    studentPhone = s.StudentPhone ?? ""
-                })
-                .ToListAsync();
+            var students = isArchive
+                ? await (
+                    from e in _context.StudentEnrollments.AsNoTracking()
+                    join s in _context.Students.AsNoTracking() on e.StudentId equals s.Id
+                    where e.SchoolId == schoolId && e.AcademicYear == targetYear
+                    orderby e.Grade, e.Section, e.StudentNumber
+                    select new
+                    {
+                        id = s.Id.ToString(),
+                        studentNumber = e.StudentNumber,
+                        fullName = s.FullName,
+                        grade = e.Grade ?? "",
+                        section = e.Section ?? "",
+                        photoPath = s.PhotoPath ?? "",
+                        parentName = s.ParentName ?? "",
+                        parentPhone = s.ParentPhone ?? "",
+                        studentPhone = s.StudentPhone ?? ""
+                    }
+                ).ToListAsync()
+                : await _context.Students
+                    .AsNoTracking()
+                    .Where(s => s.SchoolId == schoolId && (s.Status == "ACTIVE" || s.Status == null))
+                    .OrderBy(s => s.Grade).ThenBy(s => s.Section).ThenBy(s => s.StudentNumber)
+                    .Select(s => new
+                    {
+                        id = s.Id.ToString(),
+                        studentNumber = s.StudentNumber,
+                        fullName = s.FullName,
+                        grade = s.Grade ?? "",
+                        section = s.Section ?? "",
+                        photoPath = s.PhotoPath ?? "",
+                        parentName = s.ParentName ?? "",
+                        parentPhone = s.ParentPhone ?? "",
+                        studentPhone = s.StudentPhone ?? ""
+                    })
+                    .ToListAsync();
 
             return Ok(new
             {
                 success = true,
                 schoolId = school.Id.ToString(),
                 schoolName = school.Name,
+                logoPath = school.LogoPath,
+                activeAcademicYear = activeYear,
+                selectedAcademicYear = targetYear,
+                isArchive,
+                academicYears = academicYearsList,
                 dailyLessonHours = school.DailyLessonHours > 0 ? school.DailyLessonHours : 8,
                 teachers,
                 classes,
@@ -2329,6 +2899,16 @@ namespace OgretmenAjanda.Api.Controllers
         public string? ShortCode { get; set; }
         public string? Grade { get; set; }
         public int WeeklyHours { get; set; } = 2;
+    }
+
+    public class MergeLessonsRequest
+    {
+        public Guid TargetLessonId { get; set; }
+        public List<Guid> SourceLessonIds { get; set; } = new();
+        public string? TargetName { get; set; }
+        public string? TargetShortCode { get; set; }
+        public string? TargetGrade { get; set; }
+        public int? TargetWeeklyHours { get; set; }
     }
 
     public class ResetPasswordRequest

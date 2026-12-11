@@ -2,7 +2,8 @@
   "expo": {
     "name": "Öğretmen Ajanda",
     "slug": "ogretmen-ajanda",
-    "version": "2.0.0",
+    "version": "3.0.1",
+    "sdkVersion": "58.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -10,11 +11,11 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.gunnermg.ogretmenajanda",
-      "buildNumber": "12"
+      "buildNumber": "32"
     },
     "android": {
       "package": "com.gunnermg.ogretmenajanda",
-      "versionCode": 12,
+      "versionCode": 32,
       "adaptiveIcon": {
         "backgroundColor": "#0F172A",
         "foregroundImage": "./assets/android-icon-foreground.png"

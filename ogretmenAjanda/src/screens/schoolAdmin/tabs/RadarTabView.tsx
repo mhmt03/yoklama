@@ -17,7 +17,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../../theme/colors';
-import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
+import { SchoolAdminCtx, styles, HtmlSelect } from '../schoolAdminStyles';
 
 export function RadarTabView({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -60,35 +60,27 @@ export function RadarTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     setDutyFilterDay,
     loadingDuties,
     handleDeleteDuty,
-    handleEditDuty
+    handleEditDuty,
+    dutyExcelMappingModalVisible,
+    setDutyExcelMappingModalVisible,
+    dutyExcelUnknownNames = [],
+    dutyExcelMapping = {},
+    setDutyExcelMapping,
+    handleConfirmDutyExcelMapping,
   } = ctx;
+
+  const [mobilePickingForExcelName, setMobilePickingForExcelName] = useState<string | null>(null);
+  const [mobilePickerQuery, setMobilePickerQuery] = useState('');
 
   return (
     <View style={styles.radarContainer}>
-                {/* Radar Hero Banner */}
-                <View style={styles.radarHeaderCard}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                    <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: '#EEF2FF', alignItems: 'center', justifyContent: 'center' }}>
-                      <Ionicons name="compass" size={24} color="#4F46E5" />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 16, fontWeight: '800', color: '#1E293B' }}>
-                        Canlı Personel Konumu & Boş Ders Radarı
-                      </Text>
-                      <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
-                        Öğretmenlerin nerede olduğunu görün, şubedeki dersi takip edin, anlık boş öğretmenleri ve nöbetçileri listeleyin.
-                      </Text>
-                    </View>
-                  </View>
-                </View>
-
                 {/* Sub Tab Navigation */}
                 <View style={styles.radarSubTabsRow}>
                   {[
-                    { id: 'teacher', label: '👤 Öğretmen Nerede?', icon: 'person' },
-                    { id: 'class', label: '🏫 Şubede Kim Var?', icon: 'school' },
-                    { id: 'free_teachers', label: '⚡ Anlık Boş Ders Radarı', icon: 'flash' },
-                    { id: 'duty', label: '🚨 Nöbetçi Öğretmenler', icon: 'shield-checkmark' },
+                    { id: 'teacher', label: 'Öğretmen Nerede?', icon: 'person' },
+                    { id: 'class', label: 'Şubede Kim Var?', icon: 'school' },
+                    { id: 'free_teachers', label: 'Anlık Boş Ders Radarı', icon: 'flash' },
+                    { id: 'duty', label: 'Nöbetçi Öğretmenler', icon: 'shield-checkmark' },
                   ].map((tab: any) => (
                     <TouchableOpacity
                       key={tab.id}
@@ -868,6 +860,189 @@ export function RadarTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                     )}
                   </View>
                 )}
+
+      {/* 🔗 NÖBETÇİ EXCEL ÖĞRETMEN İSİM EŞLEME MODALI */}
+      <Modal
+        visible={!!dutyExcelMappingModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setDutyExcelMappingModalVisible?.(false)}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.55)', justifyContent: 'center', padding: 16 }}>
+          <View style={{ backgroundColor: '#FFFFFF', borderRadius: 16, padding: 16, maxHeight: '90%', maxWidth: 640, width: '100%', alignSelf: 'center' }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 16, fontWeight: '800', color: '#0F172A' }}>
+                  🔗 Excel Öğretmen İsim Eşleme ({dutyExcelUnknownNames.length})
+                </Text>
+                <Text style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
+                  Excel dosyasındaki bazı isimler okul listesiyle birebir eşleşmedi. Sistemdeki karşılıklarını seçerek yüklemeyi tamamlayabilirsiniz.
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setDutyExcelMappingModalVisible?.(false)} style={{ padding: 4 }}>
+                <Ionicons name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={{ maxHeight: 380, marginBottom: 12 }} showsVerticalScrollIndicator>
+              <View style={{ gap: 10 }}>
+                {dutyExcelUnknownNames.map((excelName: string) => {
+                  const selectedVal = dutyExcelMapping[excelName] || '';
+                  const isPickingThis = mobilePickingForExcelName === excelName;
+                  return (
+                    <View
+                      key={excelName}
+                      style={{
+                        backgroundColor: '#F8FAFC',
+                        borderWidth: 1,
+                        borderColor: selectedVal ? '#A7F3D0' : '#FED7AA',
+                        borderRadius: 10,
+                        padding: 10,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#9A3412', marginBottom: 6 }}>
+                        📄 Excel'deki İsim: "{excelName}"
+                      </Text>
+
+                      {Platform.OS === 'web' ? (
+                        <HtmlSelect
+                          value={selectedVal}
+                          onChange={(e: any) => {
+                            const val = e.target.value;
+                            setDutyExcelMapping?.((prev: any) => ({ ...prev, [excelName]: val }));
+                          }}
+                          style={{
+                            width: '100%',
+                            padding: 8,
+                            borderRadius: 8,
+                            border: '1px solid #CBD5E1',
+                            fontSize: 13,
+                            backgroundColor: '#FFFFFF',
+                            color: '#0F172A',
+                          }}
+                        >
+                          <option value="">-- Sistemden Öğretmen Seçin --</option>
+                          <option value="__SKIP__">⏭️ Bu ismi atla (Yükleme)</option>
+                          {(sortedTeachers || teachers || []).map((t: any) => {
+                            const fullName = String(t.fullName || t.name || '').trim();
+                            return (
+                              <option key={t.id || fullName} value={fullName}>
+                                {fullName}{t.branch ? ` (${t.branch})` : ''}
+                              </option>
+                            );
+                          })}
+                        </HtmlSelect>
+                      ) : (
+                        <View>
+                          <TouchableOpacity
+                            onPress={() => {
+                              setMobilePickingForExcelName(isPickingThis ? null : excelName);
+                              setMobilePickerQuery('');
+                            }}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              backgroundColor: '#FFFFFF',
+                              borderWidth: 1,
+                              borderColor: '#CBD5E1',
+                              borderRadius: 8,
+                              paddingHorizontal: 10,
+                              paddingVertical: 9,
+                            }}
+                          >
+                            <Text style={{ fontSize: 13, fontWeight: '700', color: selectedVal ? '#0F172A' : '#94A3B8' }}>
+                              {selectedVal === '__SKIP__'
+                                ? '⏭️ Bu ismi atla (Yükleme)'
+                                : selectedVal || '-- Sistemden Öğretmen Seçin --'}
+                            </Text>
+                            <Ionicons name={isPickingThis ? 'chevron-up' : 'chevron-down'} size={16} color="#64748B" />
+                          </TouchableOpacity>
+
+                          {isPickingThis && (
+                            <View style={{ marginTop: 6, backgroundColor: '#FFFFFF', borderRadius: 8, borderWidth: 1, borderColor: '#CBD5E1', padding: 8 }}>
+                              <TextInput
+                                style={{ borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, fontSize: 12.5, marginBottom: 6 }}
+                                placeholder="Öğretmen ara..."
+                                value={mobilePickerQuery}
+                                onChangeText={setMobilePickerQuery}
+                              />
+                              <TouchableOpacity
+                                onPress={() => {
+                                  setDutyExcelMapping?.((prev: any) => ({ ...prev, [excelName]: '__SKIP__' }));
+                                  setMobilePickingForExcelName(null);
+                                }}
+                                style={{ paddingVertical: 7, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' }}
+                              >
+                                <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#DC2626' }}>
+                                  ⏭️ Bu ismi atla (Yükleme)
+                                </Text>
+                              </TouchableOpacity>
+                              <ScrollView style={{ maxHeight: 150 }} nestedScrollEnabled>
+                                {(sortedTeachers || teachers || [])
+                                  .filter((t: any) => {
+                                    const q = mobilePickerQuery.trim().toLocaleLowerCase('tr');
+                                    if (!q) return true;
+                                    return String(t.fullName || t.name || '').toLocaleLowerCase('tr').includes(q);
+                                  })
+                                  .map((t: any) => {
+                                    const fullName = String(t.fullName || t.name || '').trim();
+                                    return (
+                                      <TouchableOpacity
+                                        key={t.id || fullName}
+                                        onPress={() => {
+                                          setDutyExcelMapping?.((prev: any) => ({ ...prev, [excelName]: fullName }));
+                                          setMobilePickingForExcelName(null);
+                                        }}
+                                        style={{ paddingVertical: 7, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: '#F8FAFC' }}
+                                      >
+                                        <Text style={{ fontSize: 12.5, fontWeight: '600', color: '#0F172A' }}>
+                                          {fullName}{t.branch ? ` (${t.branch})` : ''}
+                                        </Text>
+                                      </TouchableOpacity>
+                                    );
+                                  })}
+                              </ScrollView>
+                            </View>
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => setDutyExcelMappingModalVisible?.(false)}
+                style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: '#F1F5F9', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: '#475569' }}>İptal</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => handleConfirmDutyExcelMapping?.()}
+                disabled={importingDutyExcel}
+                style={{
+                  flex: 2,
+                  paddingVertical: 11,
+                  borderRadius: 10,
+                  backgroundColor: importingDutyExcel ? '#CBD5E1' : '#059669',
+                  alignItems: 'center',
+                }}
+              >
+                {importingDutyExcel ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF' }}>
+                    Eşlemeyi Uygula ve Nöbetleri Yükle
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
               </View>
   );
 }

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { View, Text, ActivityIndicator, StyleSheet, StatusBar, Platform, TouchableOpacity, LogBox } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { View, Text, ActivityIndicator, StyleSheet, Platform, TouchableOpacity, LogBox, AppState, Alert } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 
 LogBox.ignoreLogs([
   '[Çarşaf AI',
@@ -11,7 +12,7 @@ LogBox.ignoreLogs([
 ]);
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { createBottomTabNavigator, BottomTabBar } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -23,8 +24,16 @@ import { SchoolThemeProvider, useSchoolTheme } from './src/context/SchoolThemeCo
 import { DrawerProvider, useDrawer } from './src/context/DrawerContext';
 import { SideDrawer } from './src/components/SideDrawer';
 import { getActiveUserRole, setActiveUserRole, logoutUserRole, UserRole } from './src/utils/roleService';
-import { getAuthToken, clearAuthSession, isJwtExpired } from './src/services/apiClient';
-import { checkForAppUpdate } from './src/services/appUpdateService';
+import {
+  getAuthToken,
+  clearAuthSession,
+  isJwtExpired,
+  saveAuthToken,
+  getImpersonationBackup,
+  clearImpersonationBackup,
+  ImpersonationBackup,
+} from './src/services/apiClient';
+import { refreshAvailableUpdate } from './src/services/appUpdateService';
 
 // Screens
 import { HomeScreen } from './src/screens/HomeScreen';
@@ -48,6 +57,7 @@ import { ClassCockpitScreen } from './src/screens/ClassCockpitScreen';
 import { MessagesScreen } from './src/screens/MessagesScreen';
 import { ExamPlannerScreen } from './src/screens/ExamPlannerScreen';
 import { TeacherOptikResultsScreen } from './src/screens/TeacherOptikResultsScreen';
+import { ClassicExamScoringScreen } from './src/screens/ClassicExamScoringScreen';
 import { requestNotificationPermission } from './src/services/notificationPermissionService';
 
 
@@ -60,15 +70,44 @@ const navigationRef = createNavigationContainerRef<any>();
 function MainTabs() {
   const { themeColor, bgTint } = useSchoolTheme();
   const insets = useSafeAreaInsets();
-  const bottomInset = Math.max(insets.bottom + 12, Platform.OS === 'android' ? 28 : 20);
-  const tabHeight = 60 + bottomInset;
+  const isWeb = Platform.OS === 'web';
+  const bottomInset = isWeb ? Math.max(insets.bottom + 12, 20) : Math.max(insets.bottom, 6);
+  const tabHeight = isWeb ? 60 + bottomInset : 62;
 
   return (
     <Tab.Navigator
       detachInactiveScreens={true}
+      tabBar={(props) => (
+        <View
+          style={{
+            backgroundColor: bgTint || Colors.background,
+            paddingBottom: isWeb ? 0 : bottomInset,
+          }}
+        >
+          <BottomTabBar {...props} />
+          {!isWeb && (
+            <View
+              style={{
+                height: 52,
+                marginHorizontal: 0,
+                marginTop: 0,
+                marginBottom: 0,
+                borderRadius: 10,
+                backgroundColor: '#F97316',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF', letterSpacing: 0.4 }}>
+
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
       screenOptions={{
         headerShown: false,
-        ...({ unmountOnBlur: Platform.OS === 'web' } as any),
+        ...({ unmountOnBlur: isWeb } as any),
         sceneStyle: { backgroundColor: bgTint || Colors.background },
         tabBarActiveTintColor: themeColor,
         tabBarInactiveTintColor: Colors.textMuted,
@@ -77,7 +116,7 @@ function MainTabs() {
           borderTopWidth: 1,
           borderTopColor: `${themeColor}25`,
           height: tabHeight,
-          paddingBottom: bottomInset,
+          paddingBottom: isWeb ? bottomInset : 6,
           paddingTop: 6,
           elevation: 0,
           shadowOpacity: 0,
@@ -176,6 +215,113 @@ function AppContent() {
   const [roleLoaded, setRoleLoaded] = useState(false);
   const [activeSchool, setActiveSchool] = useState<School | null>(null);
   const [adminSubView, setAdminSubView] = useState<'admin' | 'exam_planner'>('admin');
+  const [impersonationBackup, setImpersonationBackup] = useState<ImpersonationBackup | null>(null);
+
+  // ⏱️ 10 Dakika Hareketsizlik (Idle) Geri Sayım & Otomatik Çıkış (Tüm Kullanıcılar)
+  const IDLE_TIMEOUT_SECONDS = 10 * 60;
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const idleLoggingOutRef = useRef<boolean>(false);
+  const [idleRemainingSeconds, setIdleRemainingSeconds] = useState<number>(IDLE_TIMEOUT_SECONDS);
+
+  const registerUserActivity = () => {
+    const now = Date.now();
+    if (now - lastActivityAtRef.current > 800) {
+      lastActivityAtRef.current = now;
+      setIdleRemainingSeconds(IDLE_TIMEOUT_SECONDS);
+    }
+  };
+
+  useEffect(() => {
+    if (!currentRole) {
+      idleLoggingOutRef.current = false;
+      setIdleRemainingSeconds(IDLE_TIMEOUT_SECONDS);
+      return;
+    }
+
+    lastActivityAtRef.current = Date.now();
+    idleLoggingOutRef.current = false;
+    setIdleRemainingSeconds(IDLE_TIMEOUT_SECONDS);
+
+    const triggerIdleLogout = async () => {
+      if (idleLoggingOutRef.current) return;
+      idleLoggingOutRef.current = true;
+      await clearImpersonationBackup();
+      setImpersonationBackup(null);
+      await logoutUserRole();
+      await clearAuthSession();
+      setCurrentRole(null);
+      setActiveSchool(null);
+      Alert.alert(
+        'Oturum Zaman Aşımı',
+        '10 dakika boyunca işlem yapılmadığı için güvenliğiniz adına oturumunuz otomatik olarak kapatıldı.'
+      );
+    };
+
+    const tick = () => {
+      const elapsed = Math.floor((Date.now() - lastActivityAtRef.current) / 1000);
+      const remaining = Math.max(0, IDLE_TIMEOUT_SECONDS - elapsed);
+      setIdleRemainingSeconds(remaining);
+      if (remaining <= 0) {
+        triggerIdleLogout();
+      }
+    };
+
+    const intervalId = setInterval(tick, 1000);
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        tick();
+      }
+    });
+
+    const webEvents = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'];
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      webEvents.forEach((evt) => window.addEventListener(evt, registerUserActivity, { passive: true }));
+    }
+
+    return () => {
+      clearInterval(intervalId);
+      appStateSub.remove();
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        webEvents.forEach((evt) => window.removeEventListener(evt, registerUserActivity));
+      }
+    };
+  }, [currentRole]);
+
+  const renderIdleCountdownBadge = () => {
+    if (!currentRole) return null;
+    const mins = Math.floor(idleRemainingSeconds / 60);
+    const secs = idleRemainingSeconds % 60;
+    const formatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const isWarning = idleRemainingSeconds <= 120;
+    return (
+      <TouchableOpacity
+        onPress={registerUserActivity}
+        activeOpacity={0.8}
+        accessibilityLabel="Oturum hareketsizlik sayacı"
+        style={{
+          position: 'absolute',
+          left: 12,
+          bottom: Platform.OS === 'web' ? 14 : 78,
+          zIndex: 9998,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 5,
+          backgroundColor: isWarning ? 'rgba(220, 38, 38, 0.92)' : 'rgba(15, 23, 42, 0.78)',
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: isWarning ? '#FCA5A5' : 'rgba(255,255,255,0.22)',
+        }}
+      >
+        <Ionicons name="time-outline" size={13} color="#FFFFFF" />
+        <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800', fontVariant: ['tabular-nums'] }}>
+          {formatted}
+        </Text>
+      </TouchableOpacity>
+    );
+  };
   const { isDrawerOpen, closeDrawer } = useDrawer();
 
   const loadRoleAndSchool = async () => {
@@ -197,6 +343,8 @@ function AppContent() {
         await activateDefaultSchoolOnStartup();
       }
       const school = await getActiveSchool();
+      const backup = await getImpersonationBackup();
+      setImpersonationBackup(backup);
       setCurrentRole(role);
       setActiveSchool(school);
     } catch (e) {
@@ -210,6 +358,8 @@ function AppContent() {
     loadRoleAndSchool();
 
     const onSessionExpired = async () => {
+      await clearImpersonationBackup();
+      setImpersonationBackup(null);
       await logoutUserRole();
       await clearAuthSession();
       setCurrentRole(null);
@@ -225,7 +375,7 @@ function AppContent() {
     }
     setTimeout(() => {
       requestNotificationPermission();
-      checkForAppUpdate(true);
+      refreshAvailableUpdate();
     }, 1200);
 
     return () => {
@@ -236,6 +386,10 @@ function AppContent() {
   }, []);
 
   const handleRoleChange = async (newRole: UserRole | null) => {
+    if (newRole === null) {
+      await clearImpersonationBackup();
+      setImpersonationBackup(null);
+    }
     await setActiveUserRole(newRole);
     if (newRole === 'teacher') {
       await activateDefaultSchoolOnStartup();
@@ -244,6 +398,50 @@ function AppContent() {
     if (newRole) {
       await loadRoleAndSchool();
     }
+  };
+
+  const handleExitImpersonation = async () => {
+    const backup = impersonationBackup || (await getImpersonationBackup());
+    if (!backup) return;
+    await saveAuthToken(backup.token, backup.user);
+    await clearImpersonationBackup();
+    setImpersonationBackup(null);
+    await handleRoleChange((backup.role as UserRole) || 'admin');
+  };
+
+  const renderImpersonationFloatingBtn = () => {
+    if (!impersonationBackup || !currentRole) return null;
+    return (
+      <TouchableOpacity
+        onPress={handleExitImpersonation}
+        activeOpacity={0.85}
+        style={{
+          position: 'absolute',
+          right: 16,
+          bottom: Platform.OS === 'web' ? 24 : 84,
+          zIndex: 9999,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          backgroundColor: '#DC2626',
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: 999,
+          borderWidth: 2,
+          borderColor: '#FFFFFF',
+          shadowColor: '#000',
+          shadowOffset: { width: 0, height: 4 },
+          shadowOpacity: 0.25,
+          shadowRadius: 8,
+          elevation: 10,
+        }}
+      >
+        <Ionicons name="close-circle" size={18} color="#FFFFFF" />
+        <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>
+          Kullanıcıyı Kapat ({impersonationBackup.targetName})
+        </Text>
+      </TouchableOpacity>
+    );
   };
 
   if (!roleLoaded) {
@@ -266,11 +464,14 @@ function AppContent() {
   // 2. Süper Admin rolü -> Doğrudan Lisans ve Sistem Yönetim Paneli
   if (currentRole === 'superadmin') {
     return (
-      <SuperAdminScreen
-        navigation={{
-          goBack: () => handleRoleChange(null),
-        }}
-      />
+      <View style={{ flex: 1 }} onTouchStart={registerUserActivity}>
+        <SuperAdminScreen
+          navigation={{
+            goBack: () => handleRoleChange(null),
+          }}
+        />
+        {renderIdleCountdownBadge()}
+      </View>
     );
   }
 
@@ -278,42 +479,53 @@ function AppContent() {
   if (currentRole === 'admin' || currentRole === 'staff') {
     if (adminSubView === 'exam_planner') {
       return (
-        <ExamPlannerScreen
-          navigation={{
-            goBack: () => setAdminSubView('admin'),
-          }}
-        />
+        <View style={{ flex: 1 }} onTouchStart={registerUserActivity}>
+          <ExamPlannerScreen
+            navigation={{
+              goBack: () => setAdminSubView('admin'),
+            }}
+          />
+          {renderIdleCountdownBadge()}
+        </View>
       );
     }
     return (
-      <SchoolAdminScreen
-        navigation={{
-          goBack: () => handleRoleChange(null),
-          switchToTeacher: () => handleRoleChange('teacher'),
-          openExamPlanner: () => setAdminSubView('exam_planner'),
-          navigate: (scr: string) => {
-            if (scr === 'ExamPlanner') setAdminSubView('exam_planner');
-          },
-        }}
-        onRoleChange={handleRoleChange}
-      />
+      <View style={{ flex: 1 }} onTouchStart={registerUserActivity}>
+        <SchoolAdminScreen
+          navigation={{
+            goBack: () => handleRoleChange(null),
+            switchToTeacher: () => handleRoleChange('teacher'),
+            openExamPlanner: () => setAdminSubView('exam_planner'),
+            navigate: (scr: string) => {
+              if (scr === 'ExamPlanner') setAdminSubView('exam_planner');
+            },
+          }}
+          onRoleChange={handleRoleChange}
+        />
+        {renderIdleCountdownBadge()}
+        {renderImpersonationFloatingBtn()}
+      </View>
     );
   }
 
   // 4. Veli / Öğrenci rolü -> Süper sade öğrenci & veli paneli
   if (currentRole === 'student' || currentRole === 'parent') {
     return (
-      <StudentDashboardScreen
-        initialMode={currentRole === 'parent' ? 'parent' : 'student'}
-        onLogout={() => handleRoleChange(null)}
-      />
+      <View style={{ flex: 1 }} onTouchStart={registerUserActivity}>
+        <StudentDashboardScreen
+          initialMode={currentRole === 'parent' ? 'parent' : 'student'}
+          onLogout={() => handleRoleChange(null)}
+        />
+        {renderIdleCountdownBadge()}
+        {renderImpersonationFloatingBtn()}
+      </View>
     );
   }
 
   // 5. Öğretmen rolü -> Tam ajanda ve yan çekmece menü
 
   return (
-    <>
+    <View style={{ flex: 1 }} onTouchStart={registerUserActivity}>
       <NavigationContainer ref={navigationRef}>
         <Stack.Navigator
           screenOptions={{
@@ -336,6 +548,7 @@ function AppContent() {
           <Stack.Screen name="ClassCockpit" component={ClassCockpitScreen} />
           <Stack.Screen name="Messages" component={MessagesScreen} />
           <Stack.Screen name="TeacherOptikResults" component={TeacherOptikResultsScreen} />
+          <Stack.Screen name="ClassicExamScoring" component={ClassicExamScoringScreen} />
         </Stack.Navigator>
       </NavigationContainer>
 
@@ -350,7 +563,10 @@ function AppContent() {
         onSchoolUpdated={loadRoleAndSchool}
         navigation={navigationRef}
       />
-    </>
+
+      {renderIdleCountdownBadge()}
+      {renderImpersonationFloatingBtn()}
+    </View>
   );
 }
 
@@ -387,7 +603,7 @@ export default function App() {
           for await (const name of root.keys()) {
             try {
               await root.removeEntry(name, { recursive: true });
-            } catch {}
+            } catch { }
           }
         }
         if (typeof window !== 'undefined') {
@@ -418,8 +634,8 @@ export default function App() {
           {isVfs
             ? 'Tarayıcı yerel dosya kilidi (VFS) uyarısı.\n1. Tarayıcınızda bu sitenin açık olduğu başka bir sekme varsa lütfen kapatın.\n2. Veya aşağıdaki butona tıklayarak tarayıcı veritabanını temizleyip yeniden başlatın.'
             : isLocked
-            ? 'Veritabanı başka bir işlem tarafından kilitli. Uygulamayı tamamen kapatıp yeniden açın.'
-            : dbError}
+              ? 'Veritabanı başka bir işlem tarafından kilitli. Uygulamayı tamamen kapatıp yeniden açın.'
+              : dbError}
         </Text>
         <View style={{ flexDirection: 'row', gap: 12, marginTop: 18 }}>
           <TouchableOpacity style={styles.retryBtn} onPress={prepare} testID="db-retry-btn">
@@ -451,7 +667,7 @@ export default function App() {
     <SafeAreaProvider>
       <SchoolThemeProvider>
         <DrawerProvider>
-          <StatusBar barStyle="dark-content" backgroundColor="transparent" translucent={true} />
+          <StatusBar style="dark" />
           <AppContent />
         </DrawerProvider>
       </SchoolThemeProvider>

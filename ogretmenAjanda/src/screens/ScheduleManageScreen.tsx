@@ -53,6 +53,8 @@ import { DAYS_OF_WEEK } from '../utils/dateUtils';
 import { ensureGradesAndClassesDefined } from '../utils/setupChecks';
 import { getActiveSchool } from '../database/operations/schoolOperations';
 import { getActiveUserRole } from '../utils/roleService';
+import { getActiveUserSession } from '../services/apiClient';
+import { resolveTeacherEffectivePermissions } from '../utils/permissionCatalog';
 export const ScheduleManageScreen: React.FC = () => {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
@@ -113,16 +115,26 @@ export const ScheduleManageScreen: React.FC = () => {
 
   const loadData = async () => {
     try {
-      const [role, active] = await Promise.all([getActiveUserRole(), getActiveSchool()]);
-      if (role === 'teacher') {
+      const [role, active, session] = await Promise.all([
+        getActiveUserRole(),
+        getActiveSchool(),
+        getActiveUserSession(),
+      ]);
+      const { isIndependent, permissions } = resolveTeacherEffectivePermissions(session, active);
+      const canManageDefinitions =
+        isIndependent ||
+        permissions['sinif.manage'] === true ||
+        permissions['program.manage'] === true ||
+        permissions['bireysel_program.upload'] !== false;
+      if (role === 'teacher' && !canManageDefinitions) {
         Alert.alert(
           'Yetki Sınırı',
-          'Öğretmen modunda "Tanımlamalar" ekranına erişim izni bulunmamaktadır. Ders saatleri, şubeler ve programlar okul idaresi tarafından merkezi olarak belirlenir.'
+          'Okul yönetiminiz "Tanımlamalar" ve bireysel program düzenleme yetkisini kısıtlamıştır. Ders saatleri, şubeler ve programlar okul idaresi tarafından merkezi olarak belirlenir.'
         );
         navigation.goBack();
         return;
       }
-      if ((role as any) === 'teacher' && active) {
+      if ((role as any) === 'teacher' && active && !isIndependent && permissions['sinif.manage'] !== true) {
         setIsSchoolTeacher(true);
         setActiveSchoolName(active.name);
       } else {

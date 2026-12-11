@@ -17,13 +17,18 @@ import { apiRequest, getActiveSchoolId } from '../services/apiClient';
 import { showAlert, showConfirm } from '../utils/webAlertPolyfill';
 import {
   downloadAnswerKeyExcelTemplate,
+  printOptikAnswerKeyPdf,
   parseAnswerKeyExcelArrayBuffer,
   exportOptikResultsToExcel,
   printOptikResultsTablePdf,
   printOptikStudentReportsPdf,
+  printOptikChartsPdf,
+  printOptikQuestionsPdf,
   findLessonResultForStudent,
   readTextWithEncodingAutoDetect,
+  normalizeLessonKeyFront,
 } from './optik/optikExportAndExcelHelpers';
+import { MgtestBridgeModal } from './optik/MgtestBridgeModal';
 
 export const parseColInput = (val: any, defaultVal = 0): number => {
   if (val === '' || val === null || val === undefined) return defaultVal;
@@ -31,10 +36,136 @@ export const parseColInput = (val: any, defaultVal = 0): number => {
   return isNaN(num) ? defaultVal : num;
 };
 
+export const getCanonicalLessonKeyFront = (raw?: string): string => {
+  const norm = normalizeLessonKeyFront(raw).replace(/[^A-Z0-9]/g, '');
+  if (!norm) return '';
+  if (norm === 'TEMELMATEMATIK' || norm === 'TYTMATEMATIK' || norm === 'AYTMATEMATIK' || norm === 'MATEMATIK' || norm === 'MAT' || norm === 'MAT1') {
+    return 'MATEMATIK';
+  }
+  if (norm === 'TURKDILIVEEDEBIYATI' || norm === 'TURKDILI' || norm === 'EDEBIYAT' || norm === 'TDE') {
+    return 'EDEBIYAT';
+  }
+  if (norm === 'TURKCE' || norm === 'TYTTURKCE' || norm === 'TRK') {
+    return 'TURKCE';
+  }
+  if (norm.includes('INKILAP')) {
+    return 'INKILAP';
+  }
+  if (norm.startsWith('DIN') || norm === 'DKAB') {
+    return 'DIN';
+  }
+  if (norm === 'YABANCIDIL' || norm === 'INGILIZCE' || norm === 'ING') {
+    return 'INGILIZCE';
+  }
+  if (norm.startsWith('FELSEFE') || norm === 'FLSF' || norm === 'FEL') {
+    return 'FELSEFE';
+  }
+  if (norm.startsWith('SOSYAL') || norm === 'SOS') {
+    return 'SOSYAL';
+  }
+  if (norm === 'FENBILIMLERI' || norm === 'FENBILGISI' || norm === 'FEN') {
+    return 'FEN';
+  }
+  if (norm === 'FIZIK' || norm === 'FZK' || norm === 'FIZ') {
+    return 'FIZIK';
+  }
+  if (norm === 'KIMYA' || norm === 'KMY' || norm === 'KIM') {
+    return 'KIMYA';
+  }
+  if (norm === 'BIYOLOJI' || norm === 'BYL' || norm === 'BIY') {
+    return 'BIYOLOJI';
+  }
+  if (norm === 'COGRAFYA' || norm === 'CGRFY' || norm === 'COG' || norm === 'COGRAFYA1') {
+    return 'COGRAFYA';
+  }
+  if (norm === 'TARIH' || norm === 'TRH' || norm === 'TAR' || norm === 'TARIH1') {
+    return 'TARIH';
+  }
+  return norm;
+};
+
+export const areLessonNamesEquivalentFront = (a?: string, b?: string): boolean => {
+  const normA = normalizeLessonKeyFront(a);
+  const normB = normalizeLessonKeyFront(b);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const canA = getCanonicalLessonKeyFront(a);
+  const canB = getCanonicalLessonKeyFront(b);
+  return Boolean(canA && canA === canB);
+};
+
+export const matchFormLessonForExamLesson = (
+  examLesson: any,
+  examIdx: number,
+  formLessons: any[],
+  allExamLessons: any[]
+): any | null => {
+  if (!Array.isArray(formLessons) || formLessons.length === 0 || !examLesson) return null;
+
+  // 1. Birebir normalize isim eşleşmesi
+  const exact = formLessons.find(
+    (fd) => normalizeLessonKeyFront(fd.dersAdi) === normalizeLessonKeyFront(examLesson.dersAdi)
+  );
+  if (exact) return exact;
+
+  // 2. Kanonik / eş anlamlı ders adı eşleşmesi (Örn: "Matematik" <-> "Temel Matematik", "KMY" <-> "Kimya")
+  const equiv = formLessons.find((fd) => areLessonNamesEquivalentFront(fd.dersAdi, examLesson.dersAdi));
+  if (equiv) return equiv;
+
+  // 3. Eğer formda tek blok "Sosyal Bilimler" veya "Fen Bilimleri" varsa alt dersin blok içi ofsetini hesapla
+  const examGroupCan = getCanonicalLessonKeyFront(examLesson.dersGrubu || '');
+  const examCan = getCanonicalLessonKeyFront(examLesson.dersAdi);
+  const isSosyalSub = examGroupCan === 'SOSYAL' || ['TARIH', 'COGRAFYA', 'FELSEFE', 'DIN'].includes(examCan);
+  const isFenSub = examGroupCan === 'FEN' || ['FIZIK', 'KIMYA', 'BIYOLOJI'].includes(examCan);
+
+  if (isSosyalSub || isFenSub) {
+    const targetGroupCan = isSosyalSub ? 'SOSYAL' : 'FEN';
+    const compositeBlock = formLessons.find(
+      (fd) => getCanonicalLessonKeyFront(fd.dersAdi) === targetGroupCan && (fd.karakterSayisi || 0) >= 15
+    );
+    if (compositeBlock) {
+      let offset = 0;
+      for (let i = 0; i < examIdx; i++) {
+        const prevEx = allExamLessons[i];
+        const prevGroupCan = getCanonicalLessonKeyFront(prevEx?.dersGrubu || '');
+        const prevCan = getCanonicalLessonKeyFront(prevEx?.dersAdi);
+        const prevSameGroup = isSosyalSub
+          ? prevGroupCan === 'SOSYAL' || ['TARIH', 'COGRAFYA', 'FELSEFE', 'DIN'].includes(prevCan)
+          : prevGroupCan === 'FEN' || ['FIZIK', 'KIMYA', 'BIYOLOJI'].includes(prevCan);
+        if (prevSameGroup) {
+          offset += Number(prevEx?.soruSayisi || 0);
+        }
+      }
+      return {
+        ...compositeBlock,
+        dersAdi: examLesson.dersAdi,
+        baslangicSutun: Number(compositeBlock.baslangicSutun || 0) + offset,
+        karakterSayisi: Number(examLesson.soruSayisi || 20),
+        _fromCompositeBlock: compositeBlock.dersAdi,
+      };
+    }
+  }
+
+  // 4. Sadece aynı indexteki form dersi sınavdaki başka bir derse ait değilse sıra bazlı eşleştir
+  if (examIdx < formLessons.length) {
+    const candidate = formLessons[examIdx];
+    const belongsToOtherExamLesson = allExamLessons.some(
+      (otherEx, otherIdx) =>
+        otherIdx !== examIdx && areLessonNamesEquivalentFront(candidate.dersAdi, otherEx.dersAdi)
+    );
+    if (!belongsToOtherExamLesson) {
+      return candidate;
+    }
+  }
+
+  return null;
+};
+
 export interface OptikModuleViewProps {
   schoolId?: string;
   mode: 'admin' | 'teacher' | 'student';
   studentNumber?: string;
+  canUseMgtest?: boolean;
 }
 
 /**
@@ -67,7 +198,7 @@ function parseFmtLocally(fmtContent: string, existingFormName?: string) {
       const direction = (parts[4] || 'D').toUpperCase();
       const normCharset = (parts[5] || '').toUpperCase();
       const rawLabel = parts[parts.length - 1] || parts[parts.length - 2] || '';
-      const upper = rawLabel.toUpperCase();
+      const upper = normalizeLessonKeyFront(rawLabel);
       const txtLen = direction === 'D' ? Math.max(1, r2 - r1 + 1) : Math.max(1, c2 - c1 + 1);
       const txtStart = currentTxtCol;
       currentTxtCol += txtLen;
@@ -92,17 +223,17 @@ function parseFmtLocally(fmtContent: string, existingFormName?: string) {
       } else if (direction === 'Y' && (normCharset.includes('ABCD') || normCharset.includes('ABC')) && txtLen >= 3) {
         let dAdi = rawLabel;
         let dGrubu: string | undefined;
-        if (upper.includes('TURK')) { dAdi = 'Türkçe'; dGrubu = 'Türkçe'; }
+        if (upper.includes('TURK') || upper === 'TRK') { dAdi = 'Türkçe'; dGrubu = 'Türkçe'; }
         else if (upper.includes('SOS')) { dAdi = 'Sosyal Bilimler'; dGrubu = 'Sosyal Bilimler'; }
         else if (upper.includes('MAT')) { dAdi = 'Temel Matematik'; dGrubu = 'Temel Matematik'; }
         else if (upper.includes('FEN')) { dAdi = 'Fen Bilimleri'; dGrubu = 'Fen Bilimleri'; }
-        else if (upper.includes('FIZ')) { dAdi = 'Fizik'; dGrubu = 'Fen Bilimleri'; }
-        else if (upper.includes('KIM')) { dAdi = 'Kimya'; dGrubu = 'Fen Bilimleri'; }
-        else if (upper.includes('BIY')) { dAdi = 'Biyoloji'; dGrubu = 'Fen Bilimleri'; }
-        else if (upper.includes('TAR')) { dAdi = 'Tarih'; dGrubu = 'Sosyal Bilimler'; }
-        else if (upper.includes('COG')) { dAdi = 'Coğrafya'; dGrubu = 'Sosyal Bilimler'; }
-        else if (upper.includes('FEL')) { dAdi = 'Felsefe'; dGrubu = 'Sosyal Bilimler'; }
-        else if (upper.includes('DIN')) { dAdi = 'Din Kültürü'; dGrubu = 'Sosyal Bilimler'; }
+        else if (upper.includes('FIZ') || upper === 'FZK') { dAdi = 'Fizik'; dGrubu = 'Fen Bilimleri'; }
+        else if (upper.includes('KIM') || upper === 'KMY') { dAdi = 'Kimya'; dGrubu = 'Fen Bilimleri'; }
+        else if (upper.includes('BIY') || upper === 'BYL') { dAdi = 'Biyoloji'; dGrubu = 'Fen Bilimleri'; }
+        else if (upper.includes('TAR') || upper === 'TRH') { dAdi = 'Tarih'; dGrubu = 'Sosyal Bilimler'; }
+        else if (upper.includes('COG') || upper.includes('CGR')) { dAdi = 'Coğrafya'; dGrubu = 'Sosyal Bilimler'; }
+        else if (upper.includes('FEL') || upper.includes('FLS')) { dAdi = 'Felsefe'; dGrubu = 'Sosyal Bilimler'; }
+        else if (upper.includes('DIN') || upper === 'DKAB') { dAdi = 'Din Kültürü'; dGrubu = 'Sosyal Bilimler'; }
 
         dersler.push({
           dersAdi: dAdi,
@@ -140,6 +271,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   schoolId,
   mode,
   studentNumber,
+  canUseMgtest = false,
 }) => {
   const [effectiveSchoolId, setEffectiveSchoolId] = useState<string | undefined>(schoolId);
 
@@ -160,6 +292,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   const [forms, setForms] = useState<any[]>([]);
   const [exams, setExams] = useState<any[]>([]);
   const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
+  const [bridgeModalVisible, setBridgeModalVisible] = useState(false);
+  const [bridgeExam, setBridgeExam] = useState<any | null>(null);
 
   // Analitik & Sonuç State
   const [analyticsTab, setAnalyticsTab] = useState<'results' | 'charts' | 'questions'>('results');
@@ -169,6 +303,9 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   const [classFilter, setClassFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedQuestionLesson, setSelectedQuestionLesson] = useState<string>('');
+  const [analyticsClassFilter, setAnalyticsClassFilter] = useState<string>('ALL');
+  const [analyticsStatsCache, setAnalyticsStatsCache] = useState<Record<string, any>>({});
+  const [statsLoading, setStatsLoading] = useState<boolean>(false);
 
   // Detaylı Tablo Sıralama ve Çoklu Seçim State'leri
   const [sortField, setSortField] = useState<string>('score');
@@ -217,6 +354,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
 
   // Sınav Tanımlama / Düzenleme Modalı
   const [examModalVisible, setExamModalVisible] = useState(false);
+  const [tytLinkDropdownOpen, setTytLinkDropdownOpen] = useState(false);
   const [pendingExcelKazanimlar, setPendingExcelKazanimlar] = useState<any[]>([]);
   // Toplu Cevap Anahtarı Yapıştırma & Dağıtma Textbox state'leri (Kitapçık türü bazında örn: { A: '...', B: '...' })
   const [bulkAnswerKeyInputs, setBulkAnswerKeyInputs] = useState<Record<string, string>>({});
@@ -236,6 +374,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     isPublishedToStudents: false,
     showRankingToStudents: false,
     isVisibleToTeachers: true,
+    isVisibleToTeachersClassOnly: false,
     hasKazanimAnalysis: false,
     dersler: [
       { dersAdi: 'Türk Dili ve Edebiyatı', soruSayisi: 20, katsayi: 1.0, siraNo: 1, cevapAnahtariA: 'ABCDABCDABCDABCDABCD', cevapAnahtariB: 'BCDABCDABCDABCDABCDA' },
@@ -272,6 +411,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   const [evalSelectedClasses, setEvalSelectedClasses] = useState<string[]>([]);
   const [evalAvailableClasses, setEvalAvailableClasses] = useState<Array<{ sinif: string; count: number }>>([]);
   const [evalPreviewFilter, setEvalPreviewFilter] = useState<'ALL' | 'MISSING_BOOKLET' | 'UNMATCHED' | 'NAME_MISMATCH'>('ALL');
+  const [recentlyMatchedLines, setRecentlyMatchedLines] = useState<number[]>([]);
   const [evalExcludedLines, setEvalExcludedLines] = useState<number[]>([]);
   const [evalRowOverrides, setEvalRowOverrides] = useState<Record<number, any>>({});
   const [evalDiagCounts, setEvalDiagCounts] = useState<{
@@ -289,6 +429,16 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   const [evalCustomParams, setEvalCustomParams] = useState<any>(null);
   const [isEvalParamsOpen, setIsEvalParamsOpen] = useState(false);
   const [isDetailParamsOpen, setIsDetailParamsOpen] = useState(false);
+  const [evalMode, setEvalMode] = useState<'ALL' | 'ONLY_NEW'>('ALL');
+  const [isEvalClassPickerOpen, setIsEvalClassPickerOpen] = useState<boolean>(true);
+  const [openExamActionMenuId, setOpenExamActionMenuId] = useState<string | null>(null);
+  const [isExamDropdownOpen, setIsExamDropdownOpen] = useState<boolean>(false);
+  const [txtRulerOneBased, setTxtRulerOneBased] = useState<boolean>(true);
+  const txtRulerScrollRef = React.useRef<ScrollView | null>(null);
+  const resultsTopScrollRef = React.useRef<ScrollView | null>(null);
+  const resultsMainScrollRef = React.useRef<ScrollView | null>(null);
+  const isSyncingResultsScrollRef = React.useRef<'TOP' | 'MAIN' | null>(null);
+  const [resultsTableContentWidth, setResultsTableContentWidth] = useState<number>(1600);
 
   // Öğrenci Kodlama ve Detay Düzenleme Modalı (Önizleme Satırı Detayı)
   const [studentDetailModalVisible, setStudentDetailModalVisible] = useState(false);
@@ -401,13 +551,44 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
       }
       if (statsRes.success && statsRes.data) {
         setExamStats(statsRes.data);
+        setAnalyticsClassFilter('ALL');
+        setAnalyticsStatsCache({ ALL: statsRes.data });
         const firstLesson = statsRes.data.lessonItemAnalyses?.[0]?.dersAdi || '';
         setSelectedQuestionLesson((prev) => prev || firstLesson);
+      } else if (!statsRes.success) {
+        console.warn('[OptikModuleView] Sınav istatistikleri alınamadı:', statsRes.error);
       }
     } finally {
       setActionLoading(false);
     }
   }, [mode]);
+
+  const loadStatisticsForClass = useCallback(async (examId: string | null, targetClass: string) => {
+    if (!examId || mode === 'student') return;
+    const cacheKey = targetClass || 'ALL';
+    if (analyticsStatsCache[cacheKey]) {
+      setExamStats(analyticsStatsCache[cacheKey]);
+      setAnalyticsClassFilter(cacheKey);
+      return;
+    }
+
+    setStatsLoading(true);
+    try {
+      const url = cacheKey !== 'ALL'
+        ? `Optik/exams/${examId}/statistics?sinif=${encodeURIComponent(cacheKey)}`
+        : `Optik/exams/${examId}/statistics`;
+
+      const statsRes = await apiRequest<any>(url, 'GET');
+      if (statsRes.success && statsRes.data) {
+        setExamStats(statsRes.data);
+        setAnalyticsClassFilter(cacheKey);
+        setAnalyticsStatsCache((prev) => ({ ...prev, [cacheKey]: statsRes.data }));
+      }
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [mode, analyticsStatsCache]);
+
 
   useEffect(() => {
     if (selectedExamId && (activeSubTab === 'analytics' || mode === 'teacher')) {
@@ -459,6 +640,22 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   }, [selectedFormForEval?.id, evalModalVisible]);
 
   // Değerlendirme parametre önizleme kesiti
+  const sliceEvalLineRaw = (start: any, len: any, customLine?: string): string => {
+    const rawLine = customLine ?? evalFirstLine ?? selectedFormForEval?.sampleLine ?? sampleLine ?? '';
+    if (!rawLine) return '';
+    const rawS = parseInt(String(start ?? 0), 10) || 0;
+    const l = Math.max(1, parseInt(String(len ?? 1), 10) || 1);
+
+    const is1Based =
+      evalCustomParams &&
+      evalCustomParams.numaraBaslangic >= 1 &&
+      evalCustomParams.adSoyadBaslangic >= evalCustomParams.numaraBaslangic + evalCustomParams.numaraUzunluk;
+
+    const s = is1Based && rawS > 0 ? rawS - 1 : Math.max(0, rawS);
+    if (s >= rawLine.length) return '';
+    return rawLine.substring(s, s + l);
+  };
+
   const sliceEvalLine = (start: any, len: any, customLine?: string) => {
     const rawLine = customLine || evalFirstLine || selectedFormForEval?.sampleLine || sampleLine || '';
     if (!rawLine) return '— (Veri yok)';
@@ -528,7 +725,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   // Görünürlük Anahtarı Güncelleme
   const handleToggleVisibility = async (
     exam: any,
-    field: 'isPublishedToStudents' | 'showRankingToStudents' | 'isVisibleToTeachers',
+    field: 'isPublishedToStudents' | 'showRankingToStudents' | 'isVisibleToTeachers' | 'isVisibleToTeachersClassOnly',
     value: boolean
   ) => {
     setExams((prev) => prev.map((e) => (e.id === exam.id ? { ...e, [field]: value } : e)));
@@ -791,8 +988,50 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
 
   // Sınav Türü (SERBEST, TYT, AYT, LGS) Şablon ve Puanlama Modeli Uygulayıcı
   const applyExamTypePreset = (presetKey: 'SERBEST' | 'LGS' | 'TYT' | 'AYT' | 'AYT_SAY' | 'AYT_EA' | 'AYT_SOZ') => {
-    const makeKeyA = (n: number) => 'ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD'.slice(0, n);
-    const makeKeyB = (n: number) => 'BCDABCDABCDABCDABCDABCDABCDABCDABCDABCDA'.slice(0, n);
+    const makeKeyA = (n: number) => 'ABCD'.repeat(Math.ceil(n / 4)).slice(0, n);
+    const makeKeyB = (n: number) => 'BCDA'.repeat(Math.ceil(n / 4)).slice(0, n);
+
+    const mergeWithExistingLessons = (
+      presetDersler: any[],
+      existingDersler: any[],
+      currentSinavTuru: string,
+      targetSinavTuru: string,
+      isEditingExisting: boolean
+    ) => {
+      const sameExamType = (currentSinavTuru || 'SERBEST').toUpperCase() === targetSinavTuru.toUpperCase();
+
+      // Yeni sınavda veya farklı bir sınav türüne geçerken doğrudan seçilen türün hazır ders şablonunu yükle
+      if (!isEditingExisting || !sameExamType || !Array.isArray(existingDersler) || existingDersler.length === 0) {
+        return presetDersler;
+      }
+
+      // Aynı sınav türüne sahip mevcut bir sınav düzenleniyorsa ve derslerin çoğu şablonla eşleşiyorsa cevap anahtarlarını koru
+      const matchedCount = existingDersler.filter((exD: any) =>
+        presetDersler.some((pr: any) => areLessonNamesEquivalentFront(pr.dersAdi, exD.dersAdi))
+      ).length;
+
+      if (matchedCount === 0) {
+        return presetDersler;
+      }
+
+      return existingDersler.map((exD: any, idx: number) => {
+        const matchedPreset = presetDersler.find((pr: any) =>
+          areLessonNamesEquivalentFront(pr.dersAdi, exD.dersAdi)
+        );
+        if (matchedPreset) {
+          return {
+            ...exD,
+            dersGrubu: exD.dersGrubu || matchedPreset.dersGrubu,
+            katsayi: matchedPreset.katsayi,
+            siraNo: exD.siraNo || idx + 1,
+          };
+        }
+        return {
+          ...exD,
+          siraNo: exD.siraNo || idx + 1,
+        };
+      });
+    };
 
     if (presetKey === 'SERBEST') {
       setEditingExam((p: any) => ({
@@ -805,42 +1044,44 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     }
 
     if (presetKey === 'LGS') {
+      const lgsPreset = [
+        { dersAdi: 'Türkçe', dersGrubu: 'Sözel Bölüm', soruSayisi: 20, katsayi: 4.0, siraNo: 1, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
+        { dersAdi: 'T.C. İnkılap Tarihi ve Atatürkçülük', dersGrubu: 'Sözel Bölüm', soruSayisi: 10, katsayi: 1.0, siraNo: 2, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
+        { dersAdi: 'Din Kültürü ve Ahlak Bilgisi', dersGrubu: 'Sözel Bölüm', soruSayisi: 10, katsayi: 1.0, siraNo: 3, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
+        { dersAdi: 'Yabancı Dil', dersGrubu: 'Sözel Bölüm', soruSayisi: 10, katsayi: 1.0, siraNo: 4, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
+        { dersAdi: 'Matematik', dersGrubu: 'Sayısal Bölüm', soruSayisi: 20, katsayi: 4.0, siraNo: 5, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
+        { dersAdi: 'Fen Bilimleri', dersGrubu: 'Sayısal Bölüm', soruSayisi: 20, katsayi: 4.0, siraNo: 6, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
+      ];
       setEditingExam((p: any) => ({
         ...p,
         sinavTuru: 'LGS',
         yanlisDogruyuGotururSayisi: 3,
         tabanPuan: 194.75,
         toplamPuan: 500,
-        dersler: [
-          { dersAdi: 'Türkçe', dersGrubu: 'Türkçe', soruSayisi: 20, katsayi: 4.0, siraNo: 1, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
-          { dersAdi: 'T.C. İnkılap Tarihi', dersGrubu: 'Sosyal Bilgiler', soruSayisi: 10, katsayi: 1.0, siraNo: 2, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
-          { dersAdi: 'Din Kültürü', dersGrubu: 'Din Kültürü', soruSayisi: 10, katsayi: 1.0, siraNo: 3, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
-          { dersAdi: 'Yabancı Dil', dersGrubu: 'Yabancı Dil', soruSayisi: 10, katsayi: 1.0, siraNo: 4, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
-          { dersAdi: 'Matematik', dersGrubu: 'Matematik', soruSayisi: 20, katsayi: 4.0, siraNo: 5, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
-          { dersAdi: 'Fen Bilimleri', dersGrubu: 'Fen Bilimleri', soruSayisi: 20, katsayi: 4.0, siraNo: 6, cevapAnahtariA: makeKeyA(20), cevapAnahtariB: makeKeyB(20) },
-        ],
+        dersler: mergeWithExistingLessons(lgsPreset, p.dersler, p.sinavTuru, 'LGS', Boolean(p.id)),
       }));
       return;
     }
 
     if (presetKey === 'TYT') {
+      const tytPreset = [
+        { dersAdi: 'Türkçe', dersGrubu: 'Türkçe', soruSayisi: 40, katsayi: 3.3, siraNo: 1, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
+        { dersAdi: 'Tarih', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 2, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
+        { dersAdi: 'Coğrafya', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 3, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
+        { dersAdi: 'Felsefe', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 4, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
+        { dersAdi: 'Din Kültürü ve Ahlak Bilgisi', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 5, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
+        { dersAdi: 'Temel Matematik', dersGrubu: 'Temel Matematik', soruSayisi: 40, katsayi: 3.3, siraNo: 6, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
+        { dersAdi: 'Fizik', dersGrubu: 'Fen Bilimleri', soruSayisi: 7, katsayi: 3.4, siraNo: 7, cevapAnahtariA: makeKeyA(7), cevapAnahtariB: makeKeyB(7) },
+        { dersAdi: 'Kimya', dersGrubu: 'Fen Bilimleri', soruSayisi: 7, katsayi: 3.4, siraNo: 8, cevapAnahtariA: makeKeyA(7), cevapAnahtariB: makeKeyB(7) },
+        { dersAdi: 'Biyoloji', dersGrubu: 'Fen Bilimleri', soruSayisi: 6, katsayi: 3.4, siraNo: 9, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
+      ];
       setEditingExam((p: any) => ({
         ...p,
         sinavTuru: 'TYT',
         yanlisDogruyuGotururSayisi: 4,
         tabanPuan: 100,
         toplamPuan: 500,
-        dersler: [
-          { dersAdi: 'Türkçe', dersGrubu: 'Türkçe', soruSayisi: 40, katsayi: 3.3, siraNo: 1, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
-          { dersAdi: 'Tarih', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 2, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
-          { dersAdi: 'Coğrafya', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 3, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
-          { dersAdi: 'Felsefe', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 4, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
-          { dersAdi: 'Din Kültürü', dersGrubu: 'Sosyal Bilimler', soruSayisi: 5, katsayi: 3.4, siraNo: 5, cevapAnahtariA: makeKeyA(5), cevapAnahtariB: makeKeyB(5) },
-          { dersAdi: 'Temel Matematik', dersGrubu: 'Temel Matematik', soruSayisi: 40, katsayi: 3.3, siraNo: 6, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
-          { dersAdi: 'Fizik', dersGrubu: 'Fen Bilimleri', soruSayisi: 7, katsayi: 3.4, siraNo: 7, cevapAnahtariA: makeKeyA(7), cevapAnahtariB: makeKeyB(7) },
-          { dersAdi: 'Kimya', dersGrubu: 'Fen Bilimleri', soruSayisi: 7, katsayi: 3.4, siraNo: 8, cevapAnahtariA: makeKeyA(7), cevapAnahtariB: makeKeyB(7) },
-          { dersAdi: 'Biyoloji', dersGrubu: 'Fen Bilimleri', soruSayisi: 6, katsayi: 3.4, siraNo: 9, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
-        ],
+        dersler: mergeWithExistingLessons(tytPreset, p.dersler, p.sinavTuru, 'TYT', Boolean(p.id)),
       }));
       return;
     }
@@ -850,14 +1091,14 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
         { dersAdi: 'Türk Dili ve Edebiyatı', dersGrubu: 'Türk Dili ve Edebiyatı - Sosyal-1', soruSayisi: 24, katsayi: 3.0, siraNo: 1, cevapAnahtariA: makeKeyA(24), cevapAnahtariB: makeKeyB(24) },
         { dersAdi: 'Tarih-1', dersGrubu: 'Türk Dili ve Edebiyatı - Sosyal-1', soruSayisi: 10, katsayi: 2.8, siraNo: 2, cevapAnahtariA: makeKeyA(10), cevapAnahtariB: makeKeyB(10) },
         { dersAdi: 'Coğrafya-1', dersGrubu: 'Türk Dili ve Edebiyatı - Sosyal-1', soruSayisi: 6, katsayi: 3.33, siraNo: 3, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
-        { dersAdi: 'Matematik', dersGrubu: 'Matematik', soruSayisi: 40, katsayi: 3.0, siraNo: 4, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
-        { dersAdi: 'Fizik', dersGrubu: 'Fen Bilimleri', soruSayisi: 14, katsayi: 2.85, siraNo: 5, cevapAnahtariA: makeKeyA(14), cevapAnahtariB: makeKeyB(14) },
-        { dersAdi: 'Kimya', dersGrubu: 'Fen Bilimleri', soruSayisi: 13, katsayi: 3.07, siraNo: 6, cevapAnahtariA: makeKeyA(13), cevapAnahtariB: makeKeyB(13) },
-        { dersAdi: 'Biyoloji', dersGrubu: 'Fen Bilimleri', soruSayisi: 13, katsayi: 3.07, siraNo: 7, cevapAnahtariA: makeKeyA(13), cevapAnahtariB: makeKeyB(13) },
-        { dersAdi: 'Tarih-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 8, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
-        { dersAdi: 'Coğrafya-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 9, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
-        { dersAdi: 'Felsefe Grubu', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 12, katsayi: 2.91, siraNo: 10, cevapAnahtariA: makeKeyA(12), cevapAnahtariB: makeKeyB(12) },
-        { dersAdi: 'Din Kültürü', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 6, katsayi: 2.91, siraNo: 11, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
+        { dersAdi: 'Tarih-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 4, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
+        { dersAdi: 'Coğrafya-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 5, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
+        { dersAdi: 'Felsefe Grubu', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 12, katsayi: 2.91, siraNo: 6, cevapAnahtariA: makeKeyA(12), cevapAnahtariB: makeKeyB(12) },
+        { dersAdi: 'Din Kültürü ve Ahlak Bilgisi', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 6, katsayi: 2.91, siraNo: 7, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
+        { dersAdi: 'Matematik', dersGrubu: 'Matematik', soruSayisi: 40, katsayi: 3.0, siraNo: 8, cevapAnahtariA: makeKeyA(40), cevapAnahtariB: makeKeyB(40) },
+        { dersAdi: 'Fizik', dersGrubu: 'Fen Bilimleri', soruSayisi: 14, katsayi: 2.85, siraNo: 9, cevapAnahtariA: makeKeyA(14), cevapAnahtariB: makeKeyB(14) },
+        { dersAdi: 'Kimya', dersGrubu: 'Fen Bilimleri', soruSayisi: 13, katsayi: 3.07, siraNo: 10, cevapAnahtariA: makeKeyA(13), cevapAnahtariB: makeKeyB(13) },
+        { dersAdi: 'Biyoloji', dersGrubu: 'Fen Bilimleri', soruSayisi: 13, katsayi: 3.07, siraNo: 11, cevapAnahtariA: makeKeyA(13), cevapAnahtariB: makeKeyB(13) },
       ];
       if (presetKey === 'AYT_SAY') {
         aytDersler = [
@@ -881,7 +1122,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
           { dersAdi: 'Tarih-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 4, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
           { dersAdi: 'Coğrafya-2', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 11, katsayi: 2.91, siraNo: 5, cevapAnahtariA: makeKeyA(11), cevapAnahtariB: makeKeyB(11) },
           { dersAdi: 'Felsefe Grubu', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 12, katsayi: 2.91, siraNo: 6, cevapAnahtariA: makeKeyA(12), cevapAnahtariB: makeKeyB(12) },
-          { dersAdi: 'Din Kültürü', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 6, katsayi: 2.91, siraNo: 7, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
+          { dersAdi: 'Din Kültürü ve Ahlak Bilgisi', dersGrubu: 'Sosyal Bilimler-2', soruSayisi: 6, katsayi: 2.91, siraNo: 7, cevapAnahtariA: makeKeyA(6), cevapAnahtariB: makeKeyB(6) },
         ];
       }
 
@@ -897,7 +1138,10 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
         yanlisDogruyuGotururSayisi: 4,
         tabanPuan: 100,
         toplamPuan: 500,
-        dersler: aytDersler,
+        dersler:
+          presetKey === 'AYT'
+            ? mergeWithExistingLessons(aytDersler, p.dersler, p.sinavTuru, 'AYT', Boolean(p.id))
+            : aytDersler,
       }));
     }
   };
@@ -1021,6 +1265,30 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
           loadInitialData();
         } else {
           showAlert('Hata', res.error || 'Sınav silinemedi.');
+        }
+      }
+    );
+  };
+
+  const handleClearExamResults = (exam: any) => {
+    showConfirm(
+      '🧹 Tüm Sonuçları Sil (Sınavı Koru)',
+      `'${exam.sinavAdi}' sınavına ait değerlendirilmiş tüm öğrenci sonuçlarını (${exam.participantCount || 0} öğrenci) ve karneleri silmek istediğinize emin misiniz?\n\nNot: Sınav tanımı, dersler, cevap anahtarları ve kazanımlar tekrar değerlendirme yapabilmeniz için korunacaktır.`,
+      async () => {
+        setActionLoading(true);
+        try {
+          const res = await apiRequest<any>(`Optik/exams/${exam.id}/results`, 'DELETE');
+          if (res.success) {
+            showAlert('Sonuçlar Sıfırlandı 🧹', res.data?.message || 'Sınava ait tüm öğrenci sonuçları silindi, sınav tanımı korundu.');
+            await loadInitialData();
+            if (selectedExamId === exam.id) {
+              await loadExamAnalyticsAndResults(exam.id);
+            }
+          } else {
+            showAlert('Hata', res.error || 'Sınav sonuçları silinemedi.');
+          }
+        } finally {
+          setActionLoading(false);
         }
       }
     );
@@ -1178,6 +1446,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     setEvalExam(exam);
     setEvalFormId(exam.optikFormId || forms[0]?.id || '');
     setEvalPreviewResults(null);
+    setEvalMode('ALL');
     setEvalFilterClassesEnabled(false);
     setEvalSelectedClasses([]);
     setEvalAvailableClasses([]);
@@ -1211,6 +1480,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
         text = await readTextWithEncodingAutoDetect(buf);
       }
       setEvalTxtContent(text);
+      setEvalAvailableClasses([]);
+      setEvalSelectedClasses([]);
       setEvalExcludedLines([]);
       setEvalRowOverrides({});
     } catch (e: any) {
@@ -1302,38 +1573,154 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     }
   };
 
+  const normalizeStuNoKey = (no: any): string => {
+    const raw = String(no ?? '').trim();
+    if (!raw || raw.toUpperCase().startsWith('OPT-')) return '';
+    const withoutZeros = raw.replace(/^0+/, '');
+    return withoutZeros || '0';
+  };
+
+  const findDuplicatePreviewRow = (
+    targetLineIndex: number,
+    candidateNo?: string,
+    candidateStudentId?: string
+  ) => {
+    if (!evalPreviewResults || evalPreviewResults.length === 0) return null;
+    const normCandidateNo = normalizeStuNoKey(candidateNo);
+    const candIdStr = candidateStudentId ? String(candidateStudentId).trim() : '';
+
+    return (
+      evalPreviewResults.find((row) => {
+        if (row.lineIndex === targetLineIndex) return false;
+        if (evalExcludedLines.includes(row.lineIndex)) return false;
+
+        if (candIdStr && row.studentId && String(row.studentId).trim() === candIdStr) {
+          return true;
+        }
+        if (normCandidateNo) {
+          const rowNo = normalizeStuNoKey(row.ogrenciNo);
+          if (rowNo && rowNo === normCandidateNo) {
+            return true;
+          }
+        }
+        return false;
+      }) || null
+    );
+  };
+
+  const formatStudentClassForOptik = (st: any): string => {
+    if (!st) return '';
+    const g = String(st.grade ?? st.sinif ?? '').trim();
+    const s = String(st.section ?? st.sube ?? '').trim();
+    if (g && s) return `${g}-${s}`;
+    if (st.className) return String(st.className).trim();
+    if (g || s) return `${g}${s}`.trim();
+    return '';
+  };
+
   const handleUpdatePreviewRowOverride = (
     lineIndex: number,
-    patch: { ogrenciNo?: string; adSoyad?: string; sinif?: string; kitapcikTuru?: string }
+    patch: { ogrenciNo?: string; adSoyad?: string; sinif?: string; kitapcikTuru?: string; studentId?: string }
   ) => {
+    // Numaraya göre sistemdeki (veya seçili şubelerdeki) öğrenciyle eşleşiyor mu kontrol et
+    let matchedSysStu: any = null;
+    if (patch.ogrenciNo !== undefined && schoolStudents.length > 0) {
+      const normPatchNo = normalizeStuNoKey(patch.ogrenciNo);
+      if (normPatchNo) {
+        const normClsKey = (c: string) => String(c || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+        const activeSelKeys =
+          evalFilterClassesEnabled && evalSelectedClasses.length > 0
+            ? new Set(evalSelectedClasses.map(normClsKey))
+            : null;
+        matchedSysStu = schoolStudents.find((st: any) => {
+          if (activeSelKeys) {
+            const stCls = `${st.grade || st.sinif || ''}-${st.section || st.sube || ''}`;
+            if (!activeSelKeys.has(normClsKey(stCls)) && !activeSelKeys.has(normClsKey(st.className || ''))) {
+              return false;
+            }
+          }
+          const sNo = st.studentNumber || st.student_number || st.ogrenciNo || '';
+          return normalizeStuNoKey(sNo) === normPatchNo;
+        });
+      }
+    }
+
+    const sysName = matchedSysStu
+      ? String(matchedSysStu.fullName || matchedSysStu.name || matchedSysStu.name_surname || matchedSysStu.adSoyad || '').trim()
+      : '';
+    const sysClass = matchedSysStu ? formatStudentClassForOptik(matchedSysStu) : '';
+    const effectivePatch = {
+      ...patch,
+      ...(patch.adSoyad === undefined && sysName ? { adSoyad: sysName } : {}),
+      ...(patch.sinif === undefined && sysClass ? { sinif: sysClass } : {}),
+      ...(patch.studentId === undefined && matchedSysStu?.id !== undefined ? { studentId: String(matchedSysStu.id) } : {}),
+    };
+
     setEvalRowOverrides((prev) => {
       const existing = prev[lineIndex] || { lineIndex };
       return {
         ...prev,
         [lineIndex]: {
           ...existing,
-          ...patch,
+          ...effectivePatch,
         },
       };
     });
+
+    if (matchedSysStu || effectivePatch.studentId) {
+      setRecentlyMatchedLines((prev) => (prev.includes(lineIndex) ? prev : [...prev, lineIndex]));
+    }
+
     // Anlık görsel güncelleme
     setEvalPreviewResults((prev) =>
       prev
         ? prev.map((r) => {
             if (r.lineIndex !== lineIndex) return r;
-            const nextKit = patch.kitapcikTuru !== undefined ? patch.kitapcikTuru : r.kitapcikTuru;
+            const nextKit = effectivePatch.kitapcikTuru !== undefined ? effectivePatch.kitapcikTuru : r.kitapcikTuru;
             const validKit = nextKit === 'A' || nextKit === 'B' || nextKit === 'C' || nextKit === 'D';
+            const nextMatched =
+              effectivePatch.ogrenciNo !== undefined ? Boolean(matchedSysStu || effectivePatch.studentId) : r.isMatchedInDb;
+            const nextStuId =
+              effectivePatch.studentId !== undefined
+                ? effectivePatch.studentId
+                : effectivePatch.ogrenciNo !== undefined
+                ? undefined
+                : r.studentId;
             return {
               ...r,
-              ogrenciNo: patch.ogrenciNo !== undefined ? patch.ogrenciNo : r.ogrenciNo,
-              adSoyad: patch.adSoyad !== undefined ? patch.adSoyad : r.adSoyad,
-              sinif: patch.sinif !== undefined ? patch.sinif : r.sinif,
+              ogrenciNo: effectivePatch.ogrenciNo !== undefined ? effectivePatch.ogrenciNo : r.ogrenciNo,
+              adSoyad: effectivePatch.adSoyad !== undefined ? effectivePatch.adSoyad : r.adSoyad,
+              sinif: effectivePatch.sinif !== undefined ? effectivePatch.sinif : r.sinif,
               kitapcikTuru: nextKit,
               hasMissingBooklet: !validKit,
+              isMatchedInDb: nextMatched,
+              studentId: nextStuId,
+              isNameMismatch: effectivePatch.adSoyad !== undefined && nextMatched ? false : r.isNameMismatch,
             };
           })
         : prev
     );
+  };
+
+  const handleAssignStudentToPreviewRow = (
+    lineIndex: number,
+    patch: { ogrenciNo: string; adSoyad: string; sinif: string; studentId?: string }
+  ) => {
+    const dupRow = findDuplicatePreviewRow(lineIndex, patch.ogrenciNo, patch.studentId);
+    if (dupRow) {
+      showConfirm(
+        '⚠️ Mükerrer Öğrenci Uyarısı!',
+        `"${patch.ogrenciNo} - ${patch.adSoyad} (${patch.sinif || 'Şubesiz'})" adlı öğrenci bu sınavda zaten #${Number(dupRow.lineIndex ?? 0) + 1}. TXT satırındaki kayıtla (${dupRow.adSoyad || dupRow.rawAdSoyad || 'Öğrenci'}) eşleşmiş durumda!\n\nAynı öğrenciyi bu satıra (#${Number(lineIndex) + 1}) da atamak istediğinize emin misiniz?`,
+        () => {
+          handleUpdatePreviewRowOverride(lineIndex, patch);
+          setSearchingStudentForLine(null);
+        }
+      );
+      return;
+    }
+
+    handleUpdatePreviewRowOverride(lineIndex, patch);
+    setSearchingStudentForLine(null);
   };
 
   const handleExcludePreviewLine = (lineIndex: number) => {
@@ -1360,6 +1747,38 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     );
   };
 
+  const handleBulkSetMissingBooklets = async (bookletType: 'A' | 'B' | 'C' | 'D' = 'A') => {
+    if (!evalPreviewResults) return;
+    const missingRows = evalPreviewResults.filter((r) => r.hasMissingBooklet);
+    if (missingRows.length === 0) {
+      showAlert('Bilgi', 'Kitapçık türü işaretlemeyen öğrenci bulunmuyor.');
+      return;
+    }
+
+    const nextOverrides: Record<number, any> = { ...evalRowOverrides };
+    missingRows.forEach((r) => {
+      const idx = r.lineIndex;
+      nextOverrides[idx] = {
+        ...(nextOverrides[idx] || { lineIndex: idx }),
+        lineIndex: idx,
+        kitapcikTuru: bookletType,
+      };
+    });
+
+    setEvalRowOverrides(nextOverrides);
+    setEvalPreviewResults((prev) =>
+      prev
+        ? prev.map((r) =>
+            r.hasMissingBooklet
+              ? { ...r, kitapcikTuru: bookletType, hasMissingBooklet: false }
+              : r
+          )
+        : prev
+    );
+
+    await handleRunEvaluation(false, undefined, undefined, nextOverrides);
+  };
+
   // Öğrenci Kodlama & Detay Popup'ı Açma
   const handleOpenStudentDetailModal = (r: any) => {
     setEditingStudentRow(r);
@@ -1368,11 +1787,10 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
     setTempStudentClass(String(r.sinif || ''));
     setTempBooklet(r.kitapcikTuru && r.kitapcikTuru !== '?' ? r.kitapcikTuru : 'A');
 
-    const ansMap: Record<string, string> = {};
-    (r.dersSonuclari || []).forEach((ds: any) => {
-      ansMap[ds.dersAdi] = ds.ogrenciCevaplari || '';
-    });
+    // Yalnızca kullanıcının daha önce elle değiştirdiği ders kodlamalarını (override) yükle;
+    // değiştirilmeyen dersler doğrudan orijinal TXT satırından ve güncel şablon sütunundan canlı okunur.
     const existingOverride = evalRowOverrides[r.lineIndex];
+    const ansMap: Record<string, string> = {};
     if (existingOverride?.dersCevaplari) {
       Object.assign(ansMap, existingOverride.dersCevaplari);
     }
@@ -1383,30 +1801,51 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   const handleSaveStudentRowDetail = async () => {
     if (!editingStudentRow) return;
     const lineIndex = editingStudentRow.lineIndex;
-    const patch = {
+    const trimmedNo = tempStudentNo.trim();
+    const hasManualAnswerEdits = Object.keys(tempRowAnswers).length > 0;
+    const patch: any = {
       lineIndex,
-      ogrenciNo: tempStudentNo.trim(),
+      ogrenciNo: trimmedNo,
       adSoyad: tempStudentName.trim(),
       sinif: tempStudentClass.trim(),
       kitapcikTuru: tempBooklet,
-      dersCevaplari: tempRowAnswers,
+      ...(hasManualAnswerEdits ? { dersCevaplari: tempRowAnswers } : {}),
     };
 
-    setEvalRowOverrides((prev) => ({
-      ...prev,
-      [lineIndex]: patch,
-    }));
+    const applyAndSave = async () => {
+      const nextOverrides = {
+        ...evalRowOverrides,
+        [lineIndex]: patch,
+      };
+      setEvalRowOverrides(nextOverrides);
 
-    setStudentDetailModalVisible(false);
+      setStudentDetailModalVisible(false);
 
-    // Otomatik olarak yeni cevap ve kodlamalarla önizlemeyi yeniden değerlendir
-    await handleRunEvaluation(false);
+      // Otomatik olarak yeni cevap ve kodlamalarla önizlemeyi yeniden değerlendir
+      await handleRunEvaluation(false, undefined, undefined, nextOverrides);
+    };
+
+    const dupRow = findDuplicatePreviewRow(lineIndex, trimmedNo);
+    if (dupRow) {
+      showConfirm(
+        '⚠️ Mükerrer Öğrenci Uyarısı!',
+        `"${trimmedNo} - ${patch.adSoyad}" numaralı öğrenci zaten #${Number(dupRow.lineIndex ?? 0) + 1}. TXT satırındaki kayıtla (${dupRow.adSoyad || dupRow.rawAdSoyad || 'Öğrenci'}) eşleşmiş durumda!\n\nYine de kaydetmek istiyor musunuz?`,
+        () => {
+          applyAndSave();
+        }
+      );
+      return;
+    }
+
+    await applyAndSave();
   };
 
   const handleRunEvaluation = async (
     saveResults: boolean,
     customExcludedLines?: number[],
-    customSelectedClasses?: string[]
+    customSelectedClasses?: string[],
+    customRowOverrides?: Record<number, any>,
+    customEvalMode?: 'ALL' | 'ONLY_NEW'
   ) => {
     if (!evalExam || !evalTxtContent.trim()) {
       showAlert('Uyarı', 'Lütfen optik veri satırlarını yükleyin veya yapıştırın.');
@@ -1417,31 +1856,96 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
       showAlert('Cevap Anahtarı Uyuşmazlığı ⚠️', val.error);
       return;
     }
+    const isDetectingClassesOnly = Array.isArray(customSelectedClasses) && customSelectedClasses.length === 0;
     const activeClasses = customSelectedClasses ?? (evalFilterClassesEnabled ? evalSelectedClasses : []);
-    if (evalFilterClassesEnabled && activeClasses.length === 0) {
+    if (evalFilterClassesEnabled && activeClasses.length === 0 && !isDetectingClassesOnly && (saveResults || evalAvailableClasses.length > 0)) {
       showAlert('Uyarı', '"Sadece Seçilen Şubeleri Değerlendir" aktif. Lütfen en az bir şube seçiniz.');
       return;
     }
 
+    const activeEvalMode = customEvalMode ?? evalMode;
+
     setActionLoading(true);
     try {
-      const overridesList = Object.values(evalRowOverrides);
+      const overridesList = Object.values(customRowOverrides ?? evalRowOverrides);
+
+      // Dinamik şablon derslerini sınavın ders isimleriyle ("Temel Matematik" <-> "Matematik" vb.) birebir eşleştir
+      let alignedDinamikForm = evalCustomParams || undefined;
+      if (evalCustomParams && Array.isArray(evalExam?.dersler) && evalExam.dersler.length > 0) {
+        const rawFormDersler = Array.isArray(evalCustomParams.dersler) ? evalCustomParams.dersler : [];
+        const examDersler = evalExam.dersler;
+        const alignedDersler: any[] = [];
+
+        examDersler.forEach((exDers: any, exIdx: number) => {
+          const matched = matchFormLessonForExamLesson(exDers, exIdx, rawFormDersler, examDersler);
+          if (matched) {
+            alignedDersler.push({
+              dersAdi: exDers.dersAdi,
+              dersGrubu: exDers.dersGrubu || matched.dersGrubu || '',
+              baslangicSutun: Number(matched.baslangicSutun ?? 0),
+              karakterSayisi: Number(exDers.soruSayisi || matched.karakterSayisi || 20),
+              siraNo: exDers.siraNo || exIdx + 1,
+            });
+          }
+        });
+
+        alignedDinamikForm = {
+          ...evalCustomParams,
+          dersler: alignedDersler.length > 0 ? alignedDersler : rawFormDersler,
+        };
+      }
+
       const res = await apiRequest<any>('Optik/evaluate', 'POST', {
         sinavId: evalExam.id,
         formId: evalFormId || evalExam?.optikFormId || selectedFormForEval?.id || undefined,
         txtContent: evalTxtContent,
         saveResults,
+        onlyNewStudents: activeEvalMode === 'ONLY_NEW',
         numarasizlariDahilEt: true,
         selectedClasses: evalFilterClassesEnabled && activeClasses.length > 0 ? activeClasses : undefined,
         excludedLineIndices: customExcludedLines ?? evalExcludedLines,
         rowOverrides: overridesList.length > 0 ? overridesList : undefined,
-        dinamikForm: evalCustomParams || undefined,
+        dinamikForm: alignedDinamikForm,
       });
 
       if (res.success && res.data) {
-        setEvalPreviewResults(res.data.results || []);
+        const resultRows = Array.isArray(res.data.results) ? res.data.results : [];
+        setEvalPreviewResults(resultRows);
+        setRecentlyMatchedLines([]);
+        if (studentDetailModalVisible && editingStudentRow) {
+          const updatedRow = resultRows.find((r: any) => r.lineIndex === editingStudentRow.lineIndex);
+          if (updatedRow) {
+            setEditingStudentRow(updatedRow);
+          }
+        }
         if (Array.isArray(res.data.availableClasses)) {
-          setEvalAvailableClasses(res.data.availableClasses);
+          const countByClass: Record<string, number> = {};
+          resultRows.forEach((r: any) => {
+            const cls = String(r?.sinif || '').trim();
+            if (cls) countByClass[cls] = (countByClass[cls] || 0) + 1;
+          });
+          const normalizedClasses = res.data.availableClasses
+            .map((c: any) => {
+              if (typeof c === 'string') {
+                const s = c.trim();
+                return s ? { sinif: s, count: countByClass[s] ?? 0 } : null;
+              }
+              if (c && typeof c === 'object') {
+                const s = String(c.sinif ?? c.Sinif ?? '').trim();
+                const cnt = Number(c.count ?? c.Count ?? countByClass[s] ?? 0);
+                return s ? { sinif: s, count: cnt } : null;
+              }
+              return null;
+            })
+            .filter(Boolean) as Array<{ sinif: string; count: number }>;
+
+          setEvalAvailableClasses((prev) => {
+            // Eğer eski sunucu sürümü sadece filtrelenen şubeleri döndürdüyse, önceki tam şube listesini koru
+            if (activeClasses.length > 0 && prev.length > normalizedClasses.length) {
+              return prev;
+            }
+            return normalizedClasses;
+          });
         }
         setEvalDiagCounts({
           unmatchedCount: res.data.unmatchedCount || 0,
@@ -1468,26 +1972,27 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   // ÖĞRENCİ & VELİ GÖRÜNÜMÜ (mode === 'student')
   // =========================================================================
   if (mode === 'student') {
+    const participatedExams = exams.filter((exam) => Boolean(exam.myResult));
     return (
       <View style={styles.container}>
         <View style={styles.headerBanner}>
           <Text style={styles.headerBannerTitle}>🎯 Optik Deneme Sınavı Sonuçlarım & Kazanım Karnem</Text>
           <Text style={styles.headerBannerSub}>
-            Okul idaresi tarafından açıklanan optik sınav sonuçlarınızı, netlerinizi ve konu bazlı eksik kazanımlarınızı buradan inceleyebilirsiniz.
+            Katıldığınız ve okul idaresi tarafından açıklanan optik sınav sonuçlarınızı, netlerinizi ve konu bazlı eksik kazanımlarınızı buradan inceleyebilirsiniz.
           </Text>
         </View>
 
         {loading ? (
           <ActivityIndicator size="large" color="#2563EB" style={{ marginVertical: 24 }} />
-        ) : exams.length === 0 ? (
+        ) : participatedExams.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyCardTitle}>Henüz açıklanan bir optik deneme sınavı bulunmuyor</Text>
+            <Text style={styles.emptyCardTitle}>Katıldığınız açıklanmış bir optik deneme sınavı bulunmuyor</Text>
             <Text style={styles.emptyCardSub}>
-              Sınav sonuçları okul idaresi tarafından erişime açıldığında bu ekranda otomatik olarak listelenecektir.
+              Katıldığınız sınavların sonuçları okul idaresi tarafından erişime açıldığında bu ekranda otomatik olarak listelenecektir.
             </Text>
           </View>
         ) : (
-          exams.map((exam) => {
+          participatedExams.map((exam) => {
             const myRes = exam.myResult;
             return (
               <View key={exam.id} style={styles.examCard}>
@@ -1509,7 +2014,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                   )}
                 </View>
 
-                {myRes ? (
+                {myRes && (
                   <>
                     <View style={styles.studentSummaryRow}>
                       <View style={styles.statMiniBox}>
@@ -1565,10 +2070,6 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                       <Text style={styles.openReportBtnText}>📄 Detaylı Konu & Kazanım Karnemi Görüntüle ➔</Text>
                     </TouchableOpacity>
                   </>
-                ) : (
-                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 8 }}>
-                    Bu sınavda öğrenci numaranızla eşleşen optik katılım kaydı bulunamadı.
-                  </Text>
                 )}
               </View>
             );
@@ -1659,6 +2160,175 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                     ) : null}
                   </View>
 
+                  {/* KARNE GÖRSEL GRAFİKLERİ (1. Soru Dağılımı & Genel Net Kıyas + 2. Ders Bazlı Net Karşılaştırma) */}
+                  {(() => {
+                    const totalQ = Math.max(
+                      1,
+                      lessons.reduce((acc: number, l: any) => acc + (Number(l.soruSayisi) || 0), 0)
+                    );
+                    const totD = Number(stu.toplamDogru ?? lessons.reduce((acc: number, l: any) => acc + (Number(l.dogruSayisi) || 0), 0));
+                    const totY = Number(stu.toplamYanlis ?? lessons.reduce((acc: number, l: any) => acc + (Number(l.yanlisSayisi) || 0), 0));
+                    const totB = Number(stu.toplamBos ?? lessons.reduce((acc: number, l: any) => acc + (Number(l.bosSayisi) || 0), 0));
+                    const pctD = Math.round((totD * 100) / totalQ);
+                    const pctY = Math.round((totY * 100) / totalQ);
+                    const pctB = Math.max(0, 100 - pctD - pctY);
+
+                    const maxNetVal = Math.max(
+                      10,
+                      totalQ,
+                      Number(stu.toplamNet) || 0,
+                      Number(stu.sinifOrtalamaNet) || 0,
+                      Number(stu.okulOrtalamaNet) || 0
+                    );
+                    const stuBarH = Math.max(10, Math.round(((Number(stu.toplamNet) || 0) / maxNetVal) * 78));
+                    const clsBarH = Math.max(10, Math.round(((Number(stu.sinifOrtalamaNet) || 0) / maxNetVal) * 78));
+                    const schBarH = Math.max(10, Math.round(((Number(stu.okulOrtalamaNet) || 0) / maxNetVal) * 78));
+
+                    return (
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                        {/* Grafik 1: Soru Dağılımı & Genel Net Kıyas Grafiği */}
+                        <View
+                          style={{
+                            flex: 1,
+                            minWidth: 270,
+                            backgroundColor: '#FFFFFF',
+                            borderWidth: 1,
+                            borderColor: '#CBD5E1',
+                            borderRadius: 12,
+                            padding: 12,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: '#1E3A8A', marginBottom: 8 }}>
+                            🎯 Genel Soru Dağılımı & Ortalamalar Kıyas Grafiği
+                          </Text>
+
+                          {/* Yığılmış (Stacked) Doğru / Yanlış / Boş Dağılım Barı */}
+                          <View style={{ marginBottom: 10 }}>
+                            <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                              <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#15803D' }}>
+                                ✔ Doğru: {totD} (%{pctD})
+                              </Text>
+                              <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#DC2626' }}>
+                                ✘ Yanlış: {totY} (%{pctY})
+                              </Text>
+                              <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#64748B' }}>
+                                ○ Boş: {totB} (%{pctB})
+                              </Text>
+                            </View>
+                            <View
+                              style={{
+                                height: 14,
+                                borderRadius: 999,
+                                backgroundColor: '#E2E8F0',
+                                flexDirection: 'row',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {pctD > 0 && <View style={{ width: `${pctD}%`, backgroundColor: '#16A34A', height: '100%' }} />}
+                              {pctY > 0 && <View style={{ width: `${pctY}%`, backgroundColor: '#DC2626', height: '100%' }} />}
+                              {pctB > 0 && <View style={{ width: `${pctB}%`, backgroundColor: '#CBD5E1', height: '100%' }} />}
+                            </View>
+                          </View>
+
+                          {/* Dikey Sütun Kıyaslama: Öğrenci vs Sınıf vs Okul */}
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'flex-end',
+                              justifyContent: 'space-around',
+                              height: 112,
+                              backgroundColor: '#F8FAFC',
+                              borderRadius: 10,
+                              paddingVertical: 8,
+                              paddingHorizontal: 10,
+                              borderWidth: 1,
+                              borderColor: '#E2E8F0',
+                            }}
+                          >
+                            {[
+                              { label: 'Öğrenci Net', val: stu.toplamNet, h: stuBarH, color: '#2563EB' },
+                              { label: 'Sınıf Ort.', val: stu.sinifOrtalamaNet, h: clsBarH, color: '#10B981' },
+                              { label: 'Okul Ort.', val: stu.okulOrtalamaNet, h: schBarH, color: '#F59E0B' },
+                            ].map((item, idx) => (
+                              <View key={idx} style={{ alignItems: 'center', flex: 1 }}>
+                                <Text style={{ fontSize: 11, fontWeight: '900', color: item.color, marginBottom: 3 }}>
+                                  {item.val}
+                                </Text>
+                                <View
+                                  style={{
+                                    width: 32,
+                                    height: item.h,
+                                    backgroundColor: item.color,
+                                    borderTopLeftRadius: 6,
+                                    borderTopRightRadius: 6,
+                                    borderBottomLeftRadius: 2,
+                                    borderBottomRightRadius: 2,
+                                  }}
+                                />
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: '#334155', marginTop: 4 }}>
+                                  {item.label}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        </View>
+
+                        {/* Grafik 2: Ders Bazlı Öğrenci / Sınıf / Okul Net Karşılaştırma Grafiği */}
+                        <View
+                          style={{
+                            flex: 1.3,
+                            minWidth: 290,
+                            backgroundColor: '#FFFFFF',
+                            borderWidth: 1,
+                            borderColor: '#CBD5E1',
+                            borderRadius: 12,
+                            padding: 12,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 4 }}>
+                            <Text style={{ fontSize: 12, fontWeight: '900', color: '#1E3A8A' }}>
+                              📊 Ders Bazlı Net Karşılaştırma Grafiği
+                            </Text>
+                            <View style={{ flexDirection: 'row', gap: 8 }}>
+                              <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#2563EB' }}>■ Öğrenci</Text>
+                              <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#10B981' }}>■ Sınıf</Text>
+                              <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#F59E0B' }}>■ Okul</Text>
+                            </View>
+                          </View>
+
+                          <View style={{ gap: 7 }}>
+                            {lessons.map((l: any, lIdx: number) => {
+                              const qMax = Math.max(1, Number(l.soruSayisi) || 20);
+                              const sPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.net) || 0) / qMax) * 100)));
+                              const cPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.sinifOrtalamaNet) || 0) / qMax) * 100)));
+                              const oPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.okulOrtalamaNet) || 0) / qMax) * 100)));
+
+                              return (
+                                <View key={lIdx}>
+                                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 2 }}>
+                                    <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#0F172A' }} numberOfLines={1}>
+                                      {l.dersAdi} ({l.soruSayisi} S.)
+                                    </Text>
+                                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#475569' }}>
+                                      Öğr: <Text style={{ color: '#2563EB', fontWeight: '900' }}>{l.net}</Text> · Snf:{' '}
+                                      <Text style={{ color: '#10B981', fontWeight: '800' }}>{l.sinifOrtalamaNet}</Text> · Okl:{' '}
+                                      <Text style={{ color: '#F59E0B', fontWeight: '800' }}>{l.okulOrtalamaNet}</Text>
+                                    </Text>
+                                  </View>
+                                  <View style={{ backgroundColor: '#F1F5F9', borderRadius: 4, padding: 2.5, gap: 2 }}>
+                                    <View style={{ height: 4.5, width: `${sPct}%`, backgroundColor: '#2563EB', borderRadius: 2 }} />
+                                    <View style={{ height: 3.5, width: `${cPct}%`, backgroundColor: '#10B981', borderRadius: 2 }} />
+                                    <View style={{ height: 3.5, width: `${oPct}%`, backgroundColor: '#F59E0B', borderRadius: 2 }} />
+                                  </View>
+                                </View>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  })()}
+
                   {/* Ders Grubu Özet Kartları (Fen Bilimleri, Sosyal Bilimler vb.) */}
                   {Array.isArray(reportModalData?.grupOzetleri) && reportModalData.grupOzetleri.length > 0 && (
                     <View style={{ marginBottom: 14, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, padding: 10 }}>
@@ -1678,48 +2348,156 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                     </View>
                   )}
 
-                  {/* Son Sınavların Karşılaştırmalı Sonuçları (Gelişim Takibi - karne örnek.pdf gibi) */}
-                  {Array.isArray(reportModalData?.recentExams) && reportModalData.recentExams.length > 0 && (
-                    <View style={{ marginBottom: 14, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 8, padding: 10 }}>
-                      <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E3A8A', marginBottom: 6 }}>
-                        📈 Son Sınavların Karşılaştırmalı Sonuçları (Gelişim Takibi)
-                      </Text>
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                        <View>
-                          <View style={{ flexDirection: 'row', backgroundColor: '#EFF6FF', borderBottomWidth: 1, borderColor: '#BFDBFE', paddingVertical: 6, paddingHorizontal: 8 }}>
-                            <Text style={{ width: 85, fontSize: 10, fontWeight: '800', color: '#1E3A8A' }}>Tarih</Text>
-                            <Text style={{ width: 140, fontSize: 10, fontWeight: '800', color: '#1E3A8A' }}>Sınav Adı</Text>
-                            <Text style={{ width: 80, fontSize: 10, fontWeight: '800', color: '#1D4ED8', textAlign: 'center' }}>Toplam Net</Text>
-                            <Text style={{ width: 70, fontSize: 10, fontWeight: '800', color: '#7C3AED', textAlign: 'center' }}>Puan</Text>
-                            <Text style={{ width: 70, fontSize: 10, fontWeight: '800', color: '#B45309', textAlign: 'center' }}>Okul Sıra</Text>
-                          </View>
-                          {reportModalData.recentExams.map((re: any, reIdx: number) => (
-                            <View key={reIdx} style={{ flexDirection: 'row', borderBottomWidth: 1, borderColor: '#E2E8F0', paddingVertical: 6, paddingHorizontal: 8, backgroundColor: reIdx % 2 === 0 ? '#FFFFFF' : '#F8FAFC' }}>
-                              <Text style={{ width: 85, fontSize: 10, color: '#475569' }}>
-                                {re.uygulamaTarihi ? new Date(re.uygulamaTarihi).toLocaleDateString('tr-TR') : '-'}
-                              </Text>
-                              <Text style={{ width: 140, fontSize: 10, fontWeight: '700', color: '#0F172A' }} numberOfLines={1}>
-                                {re.sinavAdi}
-                              </Text>
-                              <Text style={{ width: 80, fontSize: 11, fontWeight: '800', color: '#1D4ED8', textAlign: 'center' }}>
-                                {re.toplamNet}
-                              </Text>
-                              <Text style={{ width: 70, fontSize: 11, fontWeight: '800', color: '#7C3AED', textAlign: 'center' }}>
-                                {re.puan}
-                              </Text>
-                              <Text style={{ width: 70, fontSize: 10, fontWeight: '700', color: '#B45309', textAlign: 'center' }}>
-                                {re.okulSirasi ? `#${re.okulSirasi}` : '-'}
-                              </Text>
+                  {/* Son Sınavların Karşılaştırmalı Sonuçları (Aynı Sınav Türü Gelişim Takibi) */}
+                  {(() => {
+                    const currentExamType = String(reportModalData?.exam?.sinavTuru || 'SERBEST').trim().toUpperCase();
+                    const sameTypeRecentExams = (Array.isArray(reportModalData?.recentExams) ? reportModalData.recentExams : []).filter(
+                      (re: any) => String(re?.sinavTuru || currentExamType).trim().toUpperCase() === currentExamType
+                    );
+                    if (sameTypeRecentExams.length === 0) return null;
+
+                    const lessonNamesOrder: string[] = [];
+                    const seenNorms = new Set<string>();
+                    lessons.forEach((l: any) => {
+                      const nk = normalizeLessonKeyFront(l.dersAdi);
+                      if (l.dersAdi && !seenNorms.has(nk)) {
+                        seenNorms.add(nk);
+                        lessonNamesOrder.push(l.dersAdi);
+                      }
+                    });
+                    sameTypeRecentExams.forEach((re: any) => {
+                      (re.dersler || []).forEach((d: any) => {
+                        const nk = normalizeLessonKeyFront(d.dersAdi);
+                        if (d.dersAdi && !seenNorms.has(nk)) {
+                          seenNorms.add(nk);
+                          lessonNamesOrder.push(d.dersAdi);
+                        }
+                      });
+                    });
+
+                    return (
+                      <View style={{ marginBottom: 14, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 8, padding: 10 }}>
+                        <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E3A8A', marginBottom: 6 }}>
+                          📈 Son {currentExamType} Sınavları Karşılaştırmalı Sonuçları ({sameTypeRecentExams.length} Sınav · Toplam Puan & Ders Bazlı)
+                        </Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                          <View>
+                            <View style={{ flexDirection: 'row', backgroundColor: '#EFF6FF', borderBottomWidth: 1, borderColor: '#BFDBFE', paddingVertical: 6, paddingHorizontal: 8 }}>
+                              <Text style={{ width: 82, fontSize: 10, fontWeight: '800', color: '#1E3A8A' }}>Tarih</Text>
+                              <Text style={{ width: 150, fontSize: 10, fontWeight: '800', color: '#1E3A8A' }}>Sınav Adı</Text>
+                              {lessonNamesOrder.map((lName, lIdx) => (
+                                <Text key={lIdx} style={{ width: 72, fontSize: 9.5, fontWeight: '800', color: '#334155', textAlign: 'center' }} numberOfLines={1}>
+                                  {lName}
+                                </Text>
+                              ))}
+                              <Text style={{ width: 76, fontSize: 10, fontWeight: '800', color: '#1D4ED8', textAlign: 'center' }}>Toplam Net</Text>
+                              <Text style={{ width: 72, fontSize: 10, fontWeight: '800', color: '#7C3AED', textAlign: 'center' }}>Toplam Puan</Text>
+                              {(currentExamType === 'TYT' || currentExamType === 'AYT') && (
+                                <>
+                                  <Text style={{ width: 66, fontSize: 10, fontWeight: '800', color: '#059669', textAlign: 'center' }}>SAY Puan</Text>
+                                  <Text style={{ width: 66, fontSize: 10, fontWeight: '800', color: '#0284C7', textAlign: 'center' }}>EA Puan</Text>
+                                  <Text style={{ width: 66, fontSize: 10, fontWeight: '800', color: '#D97706', textAlign: 'center' }}>SÖZ Puan</Text>
+                                </>
+                              )}
+                              <Text style={{ width: 64, fontSize: 10, fontWeight: '800', color: '#B45309', textAlign: 'center' }}>Okul Sıra</Text>
                             </View>
-                          ))}
-                        </View>
-                      </ScrollView>
-                    </View>
-                  )}
+                            {sameTypeRecentExams.map((re: any, reIdx: number) => {
+                              const isCurrent = Boolean(re.isCurrentExam || re.sinavId === reportModalData?.exam?.id);
+                              const prevExam = reIdx + 1 < sameTypeRecentExams.length ? sameTypeRecentExams[reIdx + 1] : null;
+                              const puanDiff = prevExam ? Number((Number(re.puan || 0) - Number(prevExam.puan || 0)).toFixed(2)) : null;
+
+                              return (
+                                <View
+                                  key={reIdx}
+                                  style={{
+                                    flexDirection: 'row',
+                                    borderBottomWidth: 1,
+                                    borderColor: '#E2E8F0',
+                                    paddingVertical: 6,
+                                    paddingHorizontal: 8,
+                                    backgroundColor: isCurrent ? '#EEF2FF' : reIdx % 2 === 0 ? '#FFFFFF' : '#F8FAFC',
+                                    alignItems: 'center',
+                                  }}
+                                >
+                                  <Text style={{ width: 82, fontSize: 10, color: '#475569' }}>
+                                    {re.uygulamaTarihi ? new Date(re.uygulamaTarihi).toLocaleDateString('tr-TR') : '-'}
+                                  </Text>
+                                  <View style={{ width: 150, paddingRight: 6 }}>
+                                    <Text style={{ fontSize: 10, fontWeight: isCurrent ? '800' : '700', color: isCurrent ? '#3730A3' : '#0F172A' }} numberOfLines={1}>
+                                      {isCurrent ? '★ ' : ''}{re.sinavAdi}
+                                    </Text>
+                                  </View>
+                                  {lessonNamesOrder.map((lName, lIdx) => {
+                                    const matchedD = (re.dersler || []).find((d: any) =>
+                                      areLessonNamesEquivalentFront(d.dersAdi, lName) || normalizeLessonKeyFront(d.dersAdi) === normalizeLessonKeyFront(lName)
+                                    );
+                                    return (
+                                      <Text key={lIdx} style={{ width: 72, fontSize: 10.5, fontWeight: '700', color: matchedD ? '#0F172A' : '#94A3B8', textAlign: 'center' }}>
+                                        {matchedD ? matchedD.net : '-'}
+                                      </Text>
+                                    );
+                                  })}
+                                  <Text style={{ width: 76, fontSize: 11, fontWeight: '800', color: '#1D4ED8', textAlign: 'center' }}>
+                                    {re.toplamNet}
+                                  </Text>
+                                  <View style={{ width: 72, alignItems: 'center' }}>
+                                    <Text style={{ fontSize: 11, fontWeight: '800', color: '#7C3AED', textAlign: 'center' }}>
+                                      {re.puan}
+                                    </Text>
+                                    {puanDiff !== null && puanDiff !== 0 && (
+                                      <Text style={{ fontSize: 8.5, fontWeight: '800', color: puanDiff > 0 ? '#15803D' : '#DC2626' }}>
+                                        {puanDiff > 0 ? `+${puanDiff}` : puanDiff}
+                                      </Text>
+                                    )}
+                                  </View>
+                                  {(currentExamType === 'TYT' || currentExamType === 'AYT') && (
+                                    <>
+                                      <Text style={{ width: 66, fontSize: 10.5, fontWeight: '800', color: '#059669', textAlign: 'center' }}>
+                                        {re.sayPuan ?? '-'}
+                                      </Text>
+                                      <Text style={{ width: 66, fontSize: 10.5, fontWeight: '800', color: '#0284C7', textAlign: 'center' }}>
+                                        {re.eaPuan ?? '-'}
+                                      </Text>
+                                      <Text style={{ width: 66, fontSize: 10.5, fontWeight: '800', color: '#D97706', textAlign: 'center' }}>
+                                        {re.sozPuan ?? '-'}
+                                      </Text>
+                                    </>
+                                  )}
+                                  <Text style={{ width: 64, fontSize: 10, fontWeight: '700', color: '#B45309', textAlign: 'center' }}>
+                                    {re.okulSirasi ? `#${re.okulSirasi}` : '-'}
+                                  </Text>
+                                </View>
+                              );
+                            })}
+                          </View>
+                        </ScrollView>
+                      </View>
+                    );
+                  })()}
 
                   {/* 1. Ders Bazlı Karşılaştırma ve Cevap Anahtarı Şeridi */}
                   <Text style={styles.sectionHeading}>📚 Ders Bazlı Performans & Soru Cevap Anahtarı</Text>
-                  {lessons.map((l: any, idx: number) => (
+                  {lessons.map((l: any, idx: number) => {
+                    const currentExamType = String(reportModalData?.exam?.sinavTuru || 'SERBEST').trim().toUpperCase();
+                    const sameTypeRecent = (Array.isArray(reportModalData?.recentExams) ? reportModalData.recentExams : []).filter(
+                      (re: any) => String(re?.sinavTuru || currentExamType).trim().toUpperCase() === currentExamType
+                    );
+                    const lessonHistory = sameTypeRecent
+                      .map((re: any) => {
+                        const dMatch = (re.dersler || []).find((d: any) =>
+                          areLessonNamesEquivalentFront(d.dersAdi, l.dersAdi) || normalizeLessonKeyFront(d.dersAdi) === normalizeLessonKeyFront(l.dersAdi)
+                        );
+                        return dMatch
+                          ? {
+                              sinavAdi: re.sinavAdi,
+                              isCurrent: Boolean(re.isCurrentExam || re.sinavId === reportModalData?.exam?.id),
+                              net: dMatch.net,
+                            }
+                          : null;
+                      })
+                      .filter(Boolean) as Array<{ sinavAdi: string; isCurrent: boolean; net: number }>;
+
+                    return (
                     <View key={idx} style={styles.reportLessonBox}>
                       <View style={styles.reportLessonHeader}>
                         <Text style={styles.reportLessonTitle}>
@@ -1731,6 +2509,33 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                           <Text style={{ fontWeight: '800', color: '#1D4ED8' }}>{l.net} Net</Text> (Sınıf Ort: {l.sinifOrtalamaNet} · Okul Ort: {l.okulOrtalamaNet})
                         </Text>
                       </View>
+
+                      {lessonHistory.length > 1 && (
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 6 }}>
+                          <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: '#475569' }}>
+                              📊 {currentExamType} Kıyas:
+                            </Text>
+                            {lessonHistory.map((lh, lhIdx) => (
+                              <View
+                                key={lhIdx}
+                                style={{
+                                  backgroundColor: lh.isCurrent ? '#DBEAFE' : '#F1F5F9',
+                                  borderWidth: 1,
+                                  borderColor: lh.isCurrent ? '#93C5FD' : '#CBD5E1',
+                                  borderRadius: 6,
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                }}
+                              >
+                                <Text style={{ fontSize: 9.5, fontWeight: lh.isCurrent ? '800' : '600', color: lh.isCurrent ? '#1D4ED8' : '#334155' }}>
+                                  {lh.sinavAdi}: {lh.net} Net
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        </ScrollView>
+                      )}
 
                       {/* Başarı Çubuğu */}
                       <View style={styles.progressTrack}>
@@ -1746,7 +2551,18 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                       </View>
 
                       {/* Soru Soru Optik Şerit */}
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 8 }}>
+                      {(l.sorular || []).length > 12 && (
+                        <Text style={{ fontSize: 10, color: '#64748B', marginTop: 6, fontStyle: 'italic' }}>
+                          ↔️ Tüm {l.sorular.length} soruyu görmek için yatay kaydırınız:
+                        </Text>
+                      )}
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={true}
+                        nestedScrollEnabled={true}
+                        style={{ marginTop: 6, width: '100%' }}
+                        contentContainerStyle={{ paddingBottom: 6 }}
+                      >
                         <View style={{ flexDirection: 'row', gap: 4 }}>
                           {(l.sorular || []).map((q: any) => {
                             const bg =
@@ -1772,7 +2588,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                         </View>
                       </ScrollView>
                     </View>
-                  ))}
+                    );
+                  })}
 
                   {/* Soru Bazlı Konu ve Doğru/Öğrenci Cevabı Tablosu (karne örnek.pdf Sayfa 2 gibi) */}
                   {(() => {
@@ -2178,9 +2995,24 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                   d.cevapAnahtariA
                 ) || d.cevapAnahtariA || '';
 
-                const studentAns = tempRowAnswers[d.dersAdi] ?? (
-                  row.dersSonuclari?.find((ds: any) => ds.dersAdi === d.dersAdi)?.ogrenciCevaplari || ''
-                );
+                const formLessonsList = evalCustomParams?.dersler || selectedFormForEval?.dersler || [];
+                const matchedFormDers = matchFormLessonForExamLesson(d, dIdx, formLessonsList, lessons);
+                const liveSlicedAns =
+                  matchedFormDers && row.orijinalSatir
+                    ? sliceEvalLineRaw(matchedFormDers.baslangicSutun, qCount, row.orijinalSatir).toUpperCase()
+                    : null;
+
+                const serverAns =
+                  row.dersSonuclari?.find((ds: any) => areLessonNamesEquivalentFront(ds.dersAdi, d.dersAdi))?.ogrenciCevaplari || '';
+
+                const rawStudentAns =
+                  tempRowAnswers[d.dersAdi] !== undefined
+                    ? tempRowAnswers[d.dersAdi]
+                    : liveSlicedAns !== null
+                    ? liveSlicedAns
+                    : serverAns;
+
+                const studentAns = rawStudentAns.slice(0, qCount);
 
                 return (
                   <View
@@ -2194,12 +3026,27 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                       marginBottom: 10,
                     }}
                   >
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B' }}>
-                        {d.siraNo || dIdx + 1}. {d.dersAdi} ({qCount} Soru)
-                      </Text>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                        <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B' }}>
+                          {d.siraNo || dIdx + 1}. {d.dersAdi} ({qCount} Soru)
+                        </Text>
+                        {matchedFormDers ? (
+                          <View style={{ backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 1 }}>
+                            <Text style={{ fontSize: 10, fontWeight: '700', color: '#1D4ED8' }}>
+                              📍 Şablon: Sütun {matchedFormDers.baslangicSutun}–{Number(matchedFormDers.baslangicSutun) + qCount - 1} ({matchedFormDers.dersAdi})
+                            </Text>
+                          </View>
+                        ) : (
+                          <View style={{ backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FCA5A5', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 1 }}>
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: '#DC2626' }}>
+                              ⚠️ Şablonda bu ders tanımlı değil!
+                            </Text>
+                          </View>
+                        )}
+                      </View>
                       <Text style={{ fontSize: 11, color: '#64748B' }}>
-                        Karakter: {studentAns.length} / {qCount}
+                        İşaretlenen: {studentAns.replace(/\s+/g, '').length} / {qCount} Soru
                       </Text>
                     </View>
 
@@ -2320,6 +3167,21 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
   // ÖĞRETMEN VE ADMİN GÖRÜNÜMÜ (mode === 'admin' | mode === 'teacher')
   // =========================================================================
   const uniqueClasses = Array.from(new Set(examResults.map((r) => r.sinif).filter(Boolean))).sort();
+  const allAvailableClasses = React.useMemo(() => {
+    const set = new Set<string>();
+    if (Array.isArray(uniqueClasses)) {
+      uniqueClasses.forEach((c) => set.add(c));
+    }
+    if (Array.isArray(examStats?.classComparisons)) {
+      examStats.classComparisons.forEach((c: any) => {
+        if (c.sinif && c.sinif !== 'Belirsiz') set.add(c.sinif);
+      });
+    }
+    if (Array.isArray(examStats?.availableClasses)) {
+      examStats.availableClasses.forEach((c: string) => set.add(c));
+    }
+    return Array.from(set).filter(Boolean).sort();
+  }, [uniqueClasses, examStats]);
 
   // Sınavdaki derslerin sıralı listesini belirle
   const activeExamObj = exams.find((e) => e.id === selectedExamId) || examResultsMeta;
@@ -2550,10 +3412,25 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
         </View>
       ) : (
         <View style={styles.headerBanner}>
-          <Text style={styles.headerBannerTitle}>🎯 Branş & Sınıf Optik Sınav Analizlerim</Text>
-          <Text style={styles.headerBannerSub}>
-            Derse girdiğiniz şubelerin optik sınav sonuçlarını, soru zorluk/çeldirici analizlerini ve tekrar edilmesi gereken kazanımları inceleyebilirsiniz.
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.headerBannerTitle}>🎯 Branş & Sınıf Optik Sınav Analizlerim</Text>
+              <Text style={styles.headerBannerSub}>
+                Derse girdiğiniz şubelerin optik sınav sonuçlarını, soru zorluk/çeldirici analizlerini ve tekrar edilmesi gereken kazanımları inceleyebilirsiniz.
+              </Text>
+            </View>
+            {canUseMgtest && (
+              <TouchableOpacity
+                style={[styles.primaryBtn, { backgroundColor: '#0f766e' }]}
+                onPress={() => {
+                  setBridgeExam(null);
+                  setBridgeModalVisible(true);
+                }}
+              >
+                <Text style={styles.primaryBtnText}>🔗 mgtest (Soru Bankası & Optik)</Text>
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
       )}
 
@@ -2562,8 +3439,18 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
         <View>
           <View style={styles.topActionBar}>
             <Text style={styles.sectionHeading}>📝 Tanımlı Optik Sınavlar</Text>
-            <TouchableOpacity
-              style={styles.primaryBtn}
+            <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { backgroundColor: '#0f766e' }]}
+                onPress={() => {
+                  setBridgeExam(null);
+                  setBridgeModalVisible(true);
+                }}
+              >
+                <Text style={styles.primaryBtnText}>🔗 mgtest Köprüsü</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.primaryBtn}
               onPress={() => {
                 setEditingExam({
                   id: undefined,
@@ -2581,6 +3468,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                   isPublishedToStudents: false,
                   showRankingToStudents: false,
                   isVisibleToTeachers: true,
+                  isVisibleToTeachersClassOnly: false,
                   hasKazanimAnalysis: false,
                   dersler: [
                     { dersAdi: 'Türk Dili ve Edebiyatı', soruSayisi: 20, katsayi: 1.0, siraNo: 1, cevapAnahtariA: 'ABCDABCDABCDABCDABCD', cevapAnahtariB: 'BCDABCDABCDABCDABCDA' },
@@ -2593,6 +3481,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
             >
               <Text style={styles.primaryBtnText}>+ Yeni Optik Sınav Oluştur</Text>
             </TouchableOpacity>
+            </View>
           </View>
 
           {exams.length === 0 ? (
@@ -2673,79 +3562,186 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                           📋 Şablon: {forms.find((f: any) => f.id === exam.optikFormId)?.formAdi || forms[0]?.formAdi || 'Varsayılan'}
                         </Text>
                       </View>
+                      {exam.mgtestSablonKodu && (
+                        <View
+                          style={{
+                            backgroundColor: '#ECFEFF',
+                            borderWidth: 1,
+                            borderColor: '#A5F3FC',
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 6,
+                          }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '700', color: '#0E7490' }}>
+                            🔗 mgtest Form: {exam.mgtestSablonKodu} • {(exam.dersler || []).reduce((s: number, d: any) => s + (d.soruSayisi || 0), 0)} Soru Anahtarı
+                          </Text>
+                        </View>
+                      )}
                     </View>
                     <Text style={styles.examMeta}>
                       📅 {new Date(exam.uygulamaTarihi).toLocaleDateString('tr-TR')} · 👥 Katılımcı: {exam.participantCount} Öğrenci · 📈 Ort. Net: {exam.averageNet}
                       {exam.sinavTuru && exam.sinavTuru !== 'SERBEST' ? ` · 🏆 Ort. Puan: ${exam.averageScore}` : ''}
                     </Text>
                   </View>
-                  {/* Mobilde ekran dışına taşmasın diye butonlar yatay kaydırılabilir */}
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    nestedScrollEnabled
-                    style={{ maxWidth: '100%', flexGrow: 0 }}
-                    contentContainerStyle={{ flexDirection: 'row', gap: 6, paddingRight: 4 }}
-                  >
+                  {/* Ana İşlem Butonları ve Hamburger Menü Tetikleyicisi */}
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#2563EB' }]}
+                      style={[styles.smallActionBtn, { backgroundColor: '#0f766e', borderColor: '#0d9488' }]}
+                      onPress={() => {
+                        setBridgeExam(exam);
+                        setBridgeModalVisible(true);
+                      }}
+                    >
+                      <Text style={[styles.smallActionBtnText, { color: '#FFF', fontWeight: '800' }]}>🔗 mgtest</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.smallActionBtn, { backgroundColor: '#2563EB', borderColor: '#1D4ED8' }]}
                       onPress={() => handleOpenEvalModal(exam)}
                     >
-                      <Text style={[styles.smallActionBtnText, { color: '#FFF' }]}>🎯 Optik TXT Okut</Text>
+                      <Text style={[styles.smallActionBtnText, { color: '#FFF', fontWeight: '800' }]}>🎯 Optik TXT Okut</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#F0FDF4', borderColor: '#86EFAC' }]}
-                      onPress={() => downloadAnswerKeyExcelTemplate(exam)}
-                    >
-                      <Text style={[styles.smallActionBtnText, { color: '#166534' }]}>🔑 Cevap Anahtarı</Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#F3E8FF', borderColor: '#D8B4FE' }]}
-                      onPress={() => handleOpenKazanimModal(exam)}
-                    >
-                      <Text style={[styles.smallActionBtnText, { color: '#7E22CE' }]}>
-                        📑 Kazanımlar ({exam.kazanimCount || 0})
-                      </Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#EFF6FF', borderColor: '#BFDBFE' }]}
+                      style={[styles.smallActionBtn, { backgroundColor: '#EFF6FF', borderColor: '#93C5FD' }]}
                       onPress={() => {
                         setSelectedExamId(exam.id);
                         setActiveSubTab('analytics');
                       }}
                     >
-                      <Text style={[styles.smallActionBtnText, { color: '#1D4ED8' }]}>📊 Sonuç & Analiz</Text>
+                      <Text style={[styles.smallActionBtnText, { color: '#1D4ED8', fontWeight: '800' }]}>📊 Sonuç & Analiz</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#F1F5F9', borderColor: '#CBD5E1' }]}
-                      onPress={() => {
-                        const sortedDersler = [...(exam.dersler || [])].sort((a: any, b: any) => (a.siraNo || 0) - (b.siraNo || 0));
-                        setEditingExam({
-                          ...exam,
-                          dersler: sortedDersler,
-                          sinavTuru: exam.sinavTuru || 'SERBEST',
-                          bagliTytSinavId: exam.bagliTytSinavId || null,
-                          varsayilanTytPuani: exam.varsayilanTytPuani ?? 150,
-                          uygulamaTarihi: new Date(exam.uygulamaTarihi).toISOString().slice(0, 10),
-                        });
-                        setExamModalVisible(true);
-                      }}
+                      style={[
+                        styles.smallActionBtn,
+                        {
+                          backgroundColor: openExamActionMenuId === exam.id ? '#1E293B' : '#F1F5F9',
+                          borderColor: openExamActionMenuId === exam.id ? '#0F172A' : '#CBD5E1',
+                          paddingHorizontal: 11,
+                        },
+                      ]}
+                      onPress={() =>
+                        setOpenExamActionMenuId((prev) => (prev === exam.id ? null : exam.id))
+                      }
                     >
-                      <Text style={[styles.smallActionBtnText, { color: '#334155' }]}>✏️ Düzenle</Text>
+                      <Text
+                        style={[
+                          styles.smallActionBtnText,
+                          {
+                            color: openExamActionMenuId === exam.id ? '#FFFFFF' : '#334155',
+                            fontWeight: '800',
+                          },
+                        ]}
+                      >
+                        ☰ İşlemler {openExamActionMenuId === exam.id ? '▲' : '▾'}
+                      </Text>
                     </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}
-                      onPress={() => handleDeleteExam(exam)}
-                    >
-                      <Text style={[styles.smallActionBtnText, { color: '#DC2626' }]}>🗑️</Text>
-                    </TouchableOpacity>
-                  </ScrollView>
+                  </View>
                 </View>
+
+                {/* Açılır Hamburger İşlem Menüsü */}
+                {openExamActionMenuId === exam.id && (
+                  <View
+                    style={{
+                      marginTop: 10,
+                      padding: 10,
+                      backgroundColor: '#F8FAFC',
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: '#CBD5E1',
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#475569', marginRight: 4 }}>
+                        🔑 Anahtar & Kazanım:
+                      </Text>
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#FFFFFF', borderColor: '#86EFAC' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          downloadAnswerKeyExcelTemplate(exam);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#166534' }]}>📊 Cevap Anahtarı (Excel)</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#DCFCE7', borderColor: '#4ADE80' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          printOptikAnswerKeyPdf(exam);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#15803D', fontWeight: '800' }]}>🖨️ Cevap Anahtarı (PDF)</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#F3E8FF', borderColor: '#D8B4FE' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          handleOpenKazanimModal(exam);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#7E22CE' }]}>
+                          📑 Kazanımlar ({exam.kazanimCount || 0})
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#475569', marginRight: 4 }}>
+                        ⚙️ Yönetim:
+                      </Text>
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#FFFFFF', borderColor: '#CBD5E1' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          const sortedDersler = [...(exam.dersler || [])].sort((a: any, b: any) => (a.siraNo || 0) - (b.siraNo || 0));
+                          setEditingExam({
+                            ...exam,
+                            dersler: sortedDersler,
+                            sinavTuru: exam.sinavTuru || 'SERBEST',
+                            bagliTytSinavId: exam.bagliTytSinavId || null,
+                            varsayilanTytPuani: exam.varsayilanTytPuani ?? 150,
+                            uygulamaTarihi: new Date(exam.uygulamaTarihi).toISOString().slice(0, 10),
+                          });
+                          setExamModalVisible(true);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#334155' }]}>✏️ Sınavı Düzenle</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#FFF7ED', borderColor: '#FDBA74' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          handleClearExamResults(exam);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#C2410C' }]}>
+                          🧹 Tüm Sonuçları Sil ({exam.participantCount || 0})
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}
+                        onPress={() => {
+                          setOpenExamActionMenuId(null);
+                          handleDeleteExam(exam);
+                        }}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#DC2626' }]}>🗑️ Sınavı Sil</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                )}
 
                 {/* 3 Temel Görünürlük ve Yetki Anahtarı */}
                 <View style={styles.visibilityBar}>
@@ -2770,6 +3766,14 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                     <Switch
                       value={!!exam.isVisibleToTeachers}
                       onValueChange={(v) => handleToggleVisibility(exam, 'isVisibleToTeachers', v)}
+                    />
+                  </View>
+
+                  <View style={styles.visibilitySwitchItem}>
+                    <Text style={styles.visibilityLabel}>🏫 Öğretmenlere Açık (Sınıf İzole)</Text>
+                    <Switch
+                      value={!!exam.isVisibleToTeachersClassOnly}
+                      onValueChange={(v) => handleToggleVisibility(exam, 'isVisibleToTeachersClassOnly', v)}
                     />
                   </View>
                 </View>
@@ -2874,23 +3878,128 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
       {/* 3. SONUÇLAR, KARNELER VE GÖRSEL İSTATİSTİKLER (ADMİN & ÖĞRETMEN) */}
       {(activeSubTab === 'analytics' || mode === 'teacher') && (
         <View>
-          {/* Sınav Seçici Şerit */}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
-            {exams.map((ex) => {
-              const isSel = selectedExamId === ex.id;
-              return (
-                <TouchableOpacity
-                  key={ex.id}
-                  style={[styles.examSelectorChip, isSel && styles.examSelectorChipActive]}
-                  onPress={() => setSelectedExamId(ex.id)}
-                >
-                  <Text style={[styles.examSelectorChipText, isSel && { color: '#FFFFFF' }]}>
-                    🎯 {ex.sinavAdi} ({ex.participantCount} Öğr.)
+          {/* Şık Açılır Sınav Seçici (Dropdown) */}
+          <View style={{ marginBottom: 10, zIndex: 20 }}>
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                backgroundColor: '#FFFFFF',
+                borderWidth: 1.5,
+                borderColor: isExamDropdownOpen ? '#2563EB' : '#CBD5E1',
+                borderRadius: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 9,
+                shadowColor: '#0F172A',
+                shadowOffset: { width: 0, height: 1 },
+                shadowOpacity: 0.05,
+                shadowRadius: 3,
+                elevation: 2,
+              }}
+              onPress={() => setIsExamDropdownOpen((prev) => !prev)}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, flexWrap: 'wrap' }}>
+                <View style={{ backgroundColor: '#DBEAFE', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 }}>
+                  <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
+                    🎯 {activeExamObj?.sinavTuru || 'SINAV'}
                   </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
+                </View>
+                <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A' }} numberOfLines={1}>
+                  {activeExamObj ? activeExamObj.sinavAdi : 'İncelenecek Sınavı Seçiniz...'}
+                </Text>
+                {activeExamObj && (
+                  <Text style={{ fontSize: 11.5, color: '#64748B', fontWeight: '600' }}>
+                    · 📅 {new Date(activeExamObj.uygulamaTarihi).toLocaleDateString('tr-TR')} · 👥 {activeExamObj.participantCount || 0} Öğr. · 📈 Ort. Net: {activeExamObj.averageNet ?? 0}
+                  </Text>
+                )}
+              </View>
+
+              <View
+                style={{
+                  backgroundColor: isExamDropdownOpen ? '#2563EB' : '#EFF6FF',
+                  borderWidth: 1,
+                  borderColor: isExamDropdownOpen ? '#1D4ED8' : '#BFDBFE',
+                  borderRadius: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  marginLeft: 8,
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: '800', color: isExamDropdownOpen ? '#FFFFFF' : '#1D4ED8' }}>
+                  Sınav Değiştir ({exams.length}) {isExamDropdownOpen ? '▲' : '▾'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+
+            {isExamDropdownOpen && (
+              <View
+                style={{
+                  marginTop: 4,
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#CBD5E1',
+                  borderRadius: 10,
+                  maxHeight: 250,
+                  overflow: 'hidden',
+                  shadowColor: '#0F172A',
+                  shadowOffset: { width: 0, height: 4 },
+                  shadowOpacity: 0.1,
+                  shadowRadius: 8,
+                  elevation: 5,
+                }}
+              >
+                <ScrollView nestedScrollEnabled={true}>
+                  {exams.map((ex, idx) => {
+                    const isSel = selectedExamId === ex.id;
+                    return (
+                      <TouchableOpacity
+                        key={ex.id}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          paddingHorizontal: 12,
+                          paddingVertical: 9,
+                          backgroundColor: isSel ? '#EFF6FF' : idx % 2 === 0 ? '#FFFFFF' : '#F8FAFC',
+                          borderBottomWidth: idx < exams.length - 1 ? 1 : 0,
+                          borderBottomColor: '#E2E8F0',
+                        }}
+                        onPress={() => {
+                          setSelectedExamId(ex.id);
+                          setIsExamDropdownOpen(false);
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                          <Text style={{ fontSize: 13 }}>{isSel ? '🔘' : '⚪'}</Text>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 12.5, fontWeight: isSel ? '800' : '700', color: isSel ? '#1D4ED8' : '#0F172A' }}>
+                              {ex.sinavAdi}
+                            </Text>
+                            <Text style={{ fontSize: 10.5, color: '#64748B', marginTop: 1 }}>
+                              📅 {new Date(ex.uygulamaTarihi).toLocaleDateString('tr-TR')} · Tür: {ex.sinavTuru || 'SERBEST'} · Ort. Net: {ex.averageNet ?? 0}
+                            </Text>
+                          </View>
+                        </View>
+                        <View
+                          style={{
+                            backgroundColor: isSel ? '#2563EB' : '#F1F5F9',
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: isSel ? '#FFFFFF' : '#334155' }}>
+                            👥 {ex.participantCount || 0} Öğr.
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            )}
+          </View>
 
           {!selectedExamId ? (
             <View style={styles.emptyCard}>
@@ -2967,87 +4076,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                     </ScrollView>
                   </View>
 
-                  {/* 2. Sıralama Seçenekleri Şeridi (Çok Satırlı Flex) */}
-                  <View style={styles.sortToolbarBox}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginRight: 2 }}>
-                      <Ionicons name="swap-vertical" size={14} color="#475569" />
-                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#475569' }}>Sırala:</Text>
-                    </View>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center', flex: 1 }}>
-                      {[
-                        { key: 'score', label: '🏆 Puana Göre', defDir: 'desc' as const },
-                        { key: 'totalNet', label: '📈 Toplam Nete Göre', defDir: 'desc' as const },
-                        { key: 'totalCorrect', label: '✅ Toplam Doğruya Göre', defDir: 'desc' as const },
-                        { key: 'name', label: '🔤 Ada Göre (A-Z)', defDir: 'asc' as const },
-                        { key: 'class', label: '🏫 Sınıfa Göre', defDir: 'asc' as const },
-                        { key: 'studentNo', label: '🔢 Numaraya Göre', defDir: 'asc' as const },
-                      ].map((sp) => {
-                        const active = sortField === sp.key;
-                        return (
-                          <TouchableOpacity
-                            key={sp.key}
-                            style={[styles.sortPill, active && styles.sortPillActive]}
-                            onPress={() => handleToggleSort(sp.key, sp.defDir)}
-                          >
-                            <Text style={[styles.sortPillText, active && { color: '#FFF' }]}>
-                              {sp.label} {active ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-
-                      {/* Çoklu Ders Grupları İçin Grup Neti Sıralama Butonları */}
-                      {Array.from(multiLessonGroups.keys()).map((gName) => {
-                        const gNetKey = `groupNet:${gName}`;
-                        const activeGNet = sortField === gNetKey;
-                        return (
-                          <TouchableOpacity
-                            key={gNetKey}
-                            style={[
-                              styles.sortPill,
-                              { backgroundColor: activeGNet ? '#0284C7' : '#F0F9FF', borderColor: activeGNet ? '#0369A1' : '#BAE6FD' },
-                            ]}
-                            onPress={() => handleToggleSort(gNetKey, 'desc')}
-                          >
-                            <Text style={[styles.sortPillText, { color: activeGNet ? '#FFF' : '#0369A1', fontWeight: '800' }]}>
-                              ⚡ [{gName}] Grup Neti {activeGNet ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-
-                      {examLessonNames.map((lName) => {
-                        const netKey = `lessonNet:${lName}`;
-                        const corKey = `lessonCorrect:${lName}`;
-                        const activeNet = sortField === netKey;
-                        const activeCor = sortField === corKey;
-                        const grp = examLessonGroupMap.get(lName);
-                        const prefix = grp ? `[${grp}] ` : '';
-                        return (
-                          <React.Fragment key={lName}>
-                            <TouchableOpacity
-                              style={[styles.sortPill, activeNet && styles.sortPillActive]}
-                              onPress={() => handleToggleSort(netKey, 'desc')}
-                            >
-                              <Text style={[styles.sortPillText, activeNet && { color: '#FFF' }]}>
-                                📚 {prefix}{lName} (Net) {activeNet ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                              </Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                              style={[styles.sortPill, activeCor && styles.sortPillActive]}
-                              onPress={() => handleToggleSort(corKey, 'desc')}
-                            >
-                              <Text style={[styles.sortPillText, activeCor && { color: '#FFF' }]}>
-                                ✅ {prefix}{lName} (D) {activeCor ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                              </Text>
-                            </TouchableOpacity>
-                          </React.Fragment>
-                        );
-                      })}
-                    </View>
-                  </View>
-
-                  {/* 3. Toplu Dışa Aktarım (Excel, PDF Liste, Toplu Karne PDF) ve Toplu Silme Çubuğu */}
+                  {/* 2. Toplu Dışa Aktarım (Excel, PDF Liste, Toplu Karne PDF) ve Toplu Silme Çubuğu (Sıralama tablo sütun başlıklarına tıklanarak yapılır) */}
                   <View style={styles.exportActionBar}>
                     <Text style={{ fontSize: 12, fontWeight: '700', color: '#334155' }}>
                       📋 Gösterilen: <Text style={{ color: '#1D4ED8', fontWeight: '800' }}>{sortedResults.length} Öğrenci</Text>
@@ -3126,907 +4155,1620 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                       Bu kriterlere uygun değerlendirilmiş öğrenci sonucu bulunamadı.
                     </Text>
                   ) : (
-                    <ScrollView horizontal showsHorizontalScrollIndicator={true} style={{ marginTop: 6 }}>
-                      <View>
-                        {/* TABLO ÜST BAŞLIK SATIRI 1 (DERS GRUPLARI) */}
-                        <View style={styles.tableHeaderRowTop}>
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 36, alignItems: 'center', justifyContent: 'center' }]}
-                            onPress={() => {
-                              const allFilteredIds = sortedResults.map((r) => r.id).filter(Boolean);
-                              const allSelected =
-                                allFilteredIds.length > 0 &&
-                                allFilteredIds.every((id) => selectedResultIds.includes(id));
-                              if (allSelected) {
-                                setSelectedResultIds((prev) => prev.filter((id) => !allFilteredIds.includes(id)));
-                              } else {
-                                setSelectedResultIds((prev) => Array.from(new Set([...prev, ...allFilteredIds])));
-                              }
-                            }}
-                          >
-                            <Text style={styles.tHeaderText}>
-                              {sortedResults.length > 0 &&
-                              sortedResults.every((r) => selectedResultIds.includes(r.id))
-                                ? '☑️'
-                                : '⬜'}
-                            </Text>
-                          </TouchableOpacity>
+                    <View style={{ marginTop: 6 }}>
+                      {(() => {
+                        const maxNoChars = Math.max(
+                          6,
+                          ...sortedResults.map((r) => String(r.ogrenciNo || '').length)
+                        );
+                        const maxNameChars = Math.max(
+                          10,
+                          ...sortedResults.map((r) => String(r.adSoyad || '').length)
+                        );
+                        const maxClassChars = Math.max(
+                          5,
+                          ...sortedResults.map((r) => String(r.sinif || '').length)
+                        );
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 54 }]}
-                            onPress={() => handleToggleSort('score', 'desc')}
-                          >
-                            <Text style={styles.tHeaderText}>Okul</Text>
-                            <Text style={styles.tHeaderSubText}>Sıra</Text>
-                          </TouchableOpacity>
+                        const wCheck = 28;
+                        const wRank = 42;
+                        const wNo = Math.max(46, Math.min(68, maxNoChars * 6.5 + 10));
+                        const wName = Math.max(105, Math.min(155, maxNameChars * 6.2 + 12));
+                        const wClass = Math.max(42, Math.min(58, maxClassChars * 6.5 + 10));
+                        const wBooklet = 32;
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 54 }]}
-                            onPress={() => handleToggleSort('class', 'asc')}
-                          >
-                            <Text style={styles.tHeaderText}>Sınıf</Text>
-                            <Text style={styles.tHeaderSubText}>Sıra</Text>
-                          </TouchableOpacity>
+                        const wLD = 26;
+                        const wLY = 26;
+                        const wLNet = 38;
+                        const wLesson = wLD + wLY + wLNet; // 90
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 72 }]}
-                            onPress={() => handleToggleSort('studentNo', 'asc')}
-                          >
-                            <Text style={styles.tHeaderText}>
-                              Öğr. No {sortField === 'studentNo' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
+                        const wGD = 28;
+                        const wGY = 28;
+                        const wGNet = 40;
+                        const wGroup = wGD + wGY + wGNet; // 96
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 170, alignItems: 'flex-start', paddingLeft: 8 }]}
-                            onPress={() => handleToggleSort('name', 'asc')}
-                          >
-                            <Text style={styles.tHeaderText}>
-                              Ad Soyad {sortField === 'name' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
+                        const wTD = 30;
+                        const wTY = 30;
+                        const wTB = 26;
+                        const wTNet = 44;
+                        const wTotal = wTD + wTY + wTB + wTNet; // 130
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 64 }]}
-                            onPress={() => handleToggleSort('class', 'asc')}
-                          >
-                            <Text style={styles.tHeaderText}>
-                              Sınıf {sortField === 'class' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
+                        const wScore = 66;
+                        const wActions = mode === 'admin' ? 92 : 60;
 
-                          <View style={[styles.tCell, { width: 42 }]}>
-                            <Text style={styles.tHeaderText}>Kit.</Text>
-                          </View>
+                        return (
+                          <>
+                            {/* ÜST YATAY KAYDIRMA (SCROLL) ÇUBUĞU (BAŞLIKSIZ KOMPAKT) */}
+                            <View
+                              style={{
+                                backgroundColor: '#F8FAFC',
+                                borderWidth: 1,
+                                borderColor: '#CBD5E1',
+                                borderRadius: 6,
+                                paddingVertical: 2,
+                                paddingHorizontal: 4,
+                                marginBottom: 4,
+                              }}
+                            >
+                              <ScrollView
+                                ref={resultsTopScrollRef}
+                                horizontal
+                                showsHorizontalScrollIndicator={true}
+                                scrollEventThrottle={16}
+                                onScroll={(e) => {
+                                  if (isSyncingResultsScrollRef.current === 'MAIN') return;
+                                  isSyncingResultsScrollRef.current = 'TOP';
+                                  const x = e.nativeEvent.contentOffset.x;
+                                  resultsMainScrollRef.current?.scrollTo({ x, animated: false });
+                                  setTimeout(() => {
+                                    if (isSyncingResultsScrollRef.current === 'TOP') {
+                                      isSyncingResultsScrollRef.current = null;
+                                    }
+                                  }, 30);
+                                }}
+                              >
+                                <View style={{ width: resultsTableContentWidth, height: 8 }} />
+                              </ScrollView>
+                            </View>
 
-                          {/* Her Ders İçin 3 Sütunluk (D / Y / Net) Başlık Grubu ve Çoklu Gruplar İçin Grup Toplam Sütunu */}
-                          {examLessonNames.map((lName) => {
-                            const grp = examLessonGroupMap.get(lName);
-                            const isMulti = grp && multiLessonGroups.has(grp);
-                            const isLastInGroup = isMulti && multiLessonGroups.get(grp)![multiLessonGroups.get(grp)!.length - 1] === lName;
-
-                            return (
-                              <React.Fragment key={lName}>
-                                <View style={[styles.tLessonGroupHeader, { width: 126 }]}>
+                            <ScrollView
+                              ref={resultsMainScrollRef}
+                              horizontal
+                              showsHorizontalScrollIndicator={true}
+                              scrollEventThrottle={16}
+                              onScroll={(e) => {
+                                if (isSyncingResultsScrollRef.current === 'TOP') return;
+                                isSyncingResultsScrollRef.current = 'MAIN';
+                                const x = e.nativeEvent.contentOffset.x;
+                                resultsTopScrollRef.current?.scrollTo({ x, animated: false });
+                                setTimeout(() => {
+                                  if (isSyncingResultsScrollRef.current === 'MAIN') {
+                                    isSyncingResultsScrollRef.current = null;
+                                  }
+                                }, 30);
+                              }}
+                            >
+                              <View
+                                onLayout={(e) => {
+                                  const w = e.nativeEvent.layout.width;
+                                  if (w > 200 && Math.abs(w - resultsTableContentWidth) > 5) {
+                                    setResultsTableContentWidth(w);
+                                  }
+                                }}
+                              >
+                                {/* TABLO ÜST BAŞLIK SATIRI 1 (DERS GRUPLARI) */}
+                                <View style={styles.tableHeaderRowTop}>
                                   <TouchableOpacity
-                                    onPress={() => handleToggleSort(`lessonNet:${lName}`, 'desc')}
-                                    style={{ paddingVertical: 2, alignItems: 'center' }}
+                                    style={[styles.tCell, { width: wCheck, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 2 }]}
+                                    onPress={() => {
+                                      const allFilteredIds = sortedResults.map((r) => r.id).filter(Boolean);
+                                      const allSelected =
+                                        allFilteredIds.length > 0 &&
+                                        allFilteredIds.every((id) => selectedResultIds.includes(id));
+                                      if (allSelected) {
+                                        setSelectedResultIds((prev) => prev.filter((id) => !allFilteredIds.includes(id)));
+                                      } else {
+                                        setSelectedResultIds((prev) => Array.from(new Set([...prev, ...allFilteredIds])));
+                                      }
+                                    }}
                                   >
-                                    {grp ? (
-                                      <Text style={{ fontSize: 9, color: '#93C5FD', fontWeight: '800' }} numberOfLines={1}>
-                                        {grp}
-                                      </Text>
-                                    ) : null}
-                                    <Text style={styles.tLessonGroupTitle} numberOfLines={1}>
-                                      {lName}
+                                    <Text style={styles.tHeaderText}>
+                                      {sortedResults.length > 0 &&
+                                      sortedResults.every((r) => selectedResultIds.includes(r.id))
+                                        ? '☑️'
+                                        : '⬜'}
                                     </Text>
                                   </TouchableOpacity>
-                                  <View style={styles.tLessonSubRow}>
-                                    <TouchableOpacity
-                                      style={[styles.tSubCell, { width: 38 }]}
-                                      onPress={() => handleToggleSort(`lessonCorrect:${lName}`, 'desc')}
-                                    >
-                                      <Text style={[styles.tSubHeaderText, { color: '#15803D' }]}>
-                                        D{sortField === `lessonCorrect:${lName}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                                      </Text>
-                                    </TouchableOpacity>
-                                    <View style={[styles.tSubCell, { width: 38 }]}>
-                                      <Text style={[styles.tSubHeaderText, { color: '#DC2626' }]}>Y</Text>
-                                    </View>
-                                    <TouchableOpacity
-                                      style={[styles.tSubCell, { width: 50, backgroundColor: '#DBEAFE' }]}
-                                      onPress={() => handleToggleSort(`lessonNet:${lName}`, 'desc')}
-                                    >
-                                      <Text style={[styles.tSubHeaderText, { color: '#1D4ED8', fontWeight: '900' }]}>
-                                        Net{sortField === `lessonNet:${lName}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                                      </Text>
-                                    </TouchableOpacity>
-                                  </View>
-                                </View>
 
-                                {/* Ders Grubunun Son Dersi İse: Grup Toplam Sütunu */}
-                                {isLastInGroup && (
-                                  <View style={[styles.tLessonGroupHeader, { width: 136, backgroundColor: '#EFF6FF', borderColor: '#93C5FD' }]}>
+                                  <TouchableOpacity
+                                    style={[styles.tCell, { width: wRank, paddingHorizontal: 2 }]}
+                                    onPress={() => handleToggleSort('score', 'desc')}
+                                  >
+                                    <Text style={styles.tHeaderText}>Okul</Text>
+                                    <Text style={styles.tHeaderSubText}>Sıra</Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={[styles.tCell, { width: wRank, paddingHorizontal: 2 }]}
+                                    onPress={() => handleToggleSort('class', 'asc')}
+                                  >
+                                    <Text style={styles.tHeaderText}>Sınıf</Text>
+                                    <Text style={styles.tHeaderSubText}>Sıra</Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={[styles.tCell, { width: wNo, paddingHorizontal: 3 }]}
+                                    onPress={() => handleToggleSort('studentNo', 'asc')}
+                                  >
+                                    <Text style={styles.tHeaderText} numberOfLines={1}>
+                                      No{sortField === 'studentNo' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={[
+                                      styles.tCell,
+                                      { width: wName, alignItems: 'flex-start', paddingLeft: 6, paddingRight: 4 },
+                                      Platform.OS === 'web'
+                                        ? ({ position: 'sticky', left: 0, zIndex: 12, backgroundColor: '#1E293B', borderRightWidth: 2, borderRightColor: '#475569' } as any)
+                                        : null,
+                                    ]}
+                                    onPress={() => handleToggleSort('name', 'asc')}
+                                  >
+                                    <Text style={styles.tHeaderText} numberOfLines={1}>
+                                      Ad Soyad {sortField === 'name' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={[styles.tCell, { width: wClass, paddingHorizontal: 2 }]}
+                                    onPress={() => handleToggleSort('class', 'asc')}
+                                  >
+                                    <Text style={styles.tHeaderText} numberOfLines={1}>
+                                      Sınıf{sortField === 'class' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  <View style={[styles.tCell, { width: wBooklet, paddingHorizontal: 2 }]}>
+                                    <Text style={styles.tHeaderText}>Kit.</Text>
+                                  </View>
+
+                                  {/* Her Ders İçin 3 Sütunluk (D / Y / Net) Başlık Grubu ve Çoklu Gruplar İçin Grup Toplam Sütunu */}
+                                  {examLessonNames.map((lName) => {
+                                    const grp = examLessonGroupMap.get(lName);
+                                    const isMulti = grp && multiLessonGroups.has(grp);
+                                    const isLastInGroup = isMulti && multiLessonGroups.get(grp)![multiLessonGroups.get(grp)!.length - 1] === lName;
+
+                                    return (
+                                      <React.Fragment key={lName}>
+                                        <View style={[styles.tLessonGroupHeader, { width: wLesson }]}>
+                                          <TouchableOpacity
+                                            onPress={() => handleToggleSort(`lessonNet:${lName}`, 'desc')}
+                                            style={{ paddingVertical: 2, paddingHorizontal: 2, alignItems: 'center' }}
+                                          >
+                                            {grp ? (
+                                              <Text style={{ fontSize: 8, color: '#93C5FD', fontWeight: '800' }} numberOfLines={1}>
+                                                {grp}
+                                              </Text>
+                                            ) : null}
+                                            <Text style={[styles.tLessonGroupTitle, { fontSize: 10 }]} numberOfLines={1}>
+                                              {lName}
+                                            </Text>
+                                          </TouchableOpacity>
+                                          <View style={styles.tLessonSubRow}>
+                                            <TouchableOpacity
+                                              style={[styles.tSubCell, { width: wLD, paddingHorizontal: 1 }]}
+                                              onPress={() => handleToggleSort(`lessonCorrect:${lName}`, 'desc')}
+                                            >
+                                              <Text style={[styles.tSubHeaderText, { color: '#15803D', fontSize: 10 }]}>
+                                                D{sortField === `lessonCorrect:${lName}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                              </Text>
+                                            </TouchableOpacity>
+                                            <View style={[styles.tSubCell, { width: wLY, paddingHorizontal: 1 }]}>
+                                              <Text style={[styles.tSubHeaderText, { color: '#DC2626', fontSize: 10 }]}>Y</Text>
+                                            </View>
+                                            <TouchableOpacity
+                                              style={[styles.tSubCell, { width: wLNet, backgroundColor: '#DBEAFE', paddingHorizontal: 1 }]}
+                                              onPress={() => handleToggleSort(`lessonNet:${lName}`, 'desc')}
+                                            >
+                                              <Text style={[styles.tSubHeaderText, { color: '#1D4ED8', fontWeight: '900', fontSize: 10 }]}>
+                                                Net{sortField === `lessonNet:${lName}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                              </Text>
+                                            </TouchableOpacity>
+                                          </View>
+                                        </View>
+
+                                        {/* Ders Grubunun Son Dersi İse: Grup Toplam Sütunu */}
+                                        {isLastInGroup && (
+                                          <View style={[styles.tLessonGroupHeader, { width: wGroup, backgroundColor: '#EFF6FF', borderColor: '#93C5FD' }]}>
+                                            <TouchableOpacity
+                                              onPress={() => handleToggleSort(`groupNet:${grp}`, 'desc')}
+                                              style={{ paddingVertical: 2, paddingHorizontal: 2, alignItems: 'center' }}
+                                            >
+                                              <Text style={{ fontSize: 8, color: '#1D4ED8', fontWeight: '900' }}>⚡ GRUP</Text>
+                                              <Text style={[styles.tLessonGroupTitle, { color: '#1E3A8A', fontSize: 10 }]} numberOfLines={1}>
+                                                {grp}
+                                              </Text>
+                                            </TouchableOpacity>
+                                            <View style={styles.tLessonSubRow}>
+                                              <TouchableOpacity
+                                                style={[styles.tSubCell, { width: wGD, paddingHorizontal: 1 }]}
+                                                onPress={() => handleToggleSort(`groupCorrect:${grp}`, 'desc')}
+                                              >
+                                                <Text style={[styles.tSubHeaderText, { color: '#15803D', fontSize: 10 }]}>
+                                                  D{sortField === `groupCorrect:${grp}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                                </Text>
+                                              </TouchableOpacity>
+                                              <View style={[styles.tSubCell, { width: wGY, paddingHorizontal: 1 }]}>
+                                                <Text style={[styles.tSubHeaderText, { color: '#DC2626', fontSize: 10 }]}>Y</Text>
+                                              </View>
+                                              <TouchableOpacity
+                                                style={[styles.tSubCell, { width: wGNet, backgroundColor: '#DBEAFE', paddingHorizontal: 1 }]}
+                                                onPress={() => handleToggleSort(`groupNet:${grp}`, 'desc')}
+                                              >
+                                                <Text style={[styles.tSubHeaderText, { color: '#1D4ED8', fontWeight: '900', fontSize: 10 }]}>
+                                                  Net{sortField === `groupNet:${grp}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                                </Text>
+                                              </TouchableOpacity>
+                                            </View>
+                                          </View>
+                                        )}
+                                      </React.Fragment>
+                                    );
+                                  })}
+
+                                  {/* TOPLAM GRUBU (Top. D / Y / B / Net) */}
+                                  <View style={[styles.tLessonGroupHeader, { width: wTotal, backgroundColor: '#DCFCE7' }]}>
                                     <TouchableOpacity
-                                      onPress={() => handleToggleSort(`groupNet:${grp}`, 'desc')}
-                                      style={{ paddingVertical: 2, alignItems: 'center' }}
+                                      onPress={() => handleToggleSort('totalNet', 'desc')}
+                                      style={{ paddingVertical: 3, alignItems: 'center' }}
                                     >
-                                      <Text style={{ fontSize: 9, color: '#1D4ED8', fontWeight: '900' }}>⚡ GRUP TOPLAM</Text>
-                                      <Text style={[styles.tLessonGroupTitle, { color: '#1E3A8A' }]} numberOfLines={1}>
-                                        {grp}
-                                      </Text>
+                                      <Text style={[styles.tLessonGroupTitle, { color: '#166534', fontSize: 10 }]}>GENEL TOPLAM</Text>
                                     </TouchableOpacity>
                                     <View style={styles.tLessonSubRow}>
                                       <TouchableOpacity
-                                        style={[styles.tSubCell, { width: 42 }]}
-                                        onPress={() => handleToggleSort(`groupCorrect:${grp}`, 'desc')}
+                                        style={[styles.tSubCell, { width: wTD, paddingHorizontal: 1 }]}
+                                        onPress={() => handleToggleSort('totalCorrect', 'desc')}
                                       >
-                                        <Text style={[styles.tSubHeaderText, { color: '#15803D' }]}>
-                                          D{sortField === `groupCorrect:${grp}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                        <Text style={[styles.tSubHeaderText, { color: '#15803D', fontSize: 10 }]}>
+                                          D{sortField === 'totalCorrect' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
                                         </Text>
                                       </TouchableOpacity>
-                                      <View style={[styles.tSubCell, { width: 42 }]}>
-                                        <Text style={[styles.tSubHeaderText, { color: '#DC2626' }]}>Y</Text>
+                                      <TouchableOpacity
+                                        style={[styles.tSubCell, { width: wTY, paddingHorizontal: 1 }]}
+                                        onPress={() => handleToggleSort('totalWrong', 'desc')}
+                                      >
+                                        <Text style={[styles.tSubHeaderText, { color: '#DC2626', fontSize: 10 }]}>
+                                          Y{sortField === 'totalWrong' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                        </Text>
+                                      </TouchableOpacity>
+                                      <View style={[styles.tSubCell, { width: wTB, paddingHorizontal: 1 }]}>
+                                        <Text style={[styles.tSubHeaderText, { color: '#64748B', fontSize: 10 }]}>B</Text>
                                       </View>
                                       <TouchableOpacity
-                                        style={[styles.tSubCell, { width: 52, backgroundColor: '#DBEAFE' }]}
-                                        onPress={() => handleToggleSort(`groupNet:${grp}`, 'desc')}
+                                        style={[styles.tSubCell, { width: wTNet, backgroundColor: '#BFDBFE', paddingHorizontal: 1 }]}
+                                        onPress={() => handleToggleSort('totalNet', 'desc')}
                                       >
-                                        <Text style={[styles.tSubHeaderText, { color: '#1D4ED8', fontWeight: '900' }]}>
-                                          Net{sortField === `groupNet:${grp}` ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                        <Text style={[styles.tSubHeaderText, { color: '#1E3A8A', fontWeight: '900', fontSize: 10 }]}>
+                                          Net{sortField === 'totalNet' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
                                         </Text>
                                       </TouchableOpacity>
                                     </View>
                                   </View>
-                                )}
-                              </React.Fragment>
-                            );
-                          })}
 
-                          {/* TOPLAM GRUBU (Top. D / Y / B / Net) */}
-                          <View style={[styles.tLessonGroupHeader, { width: 176, backgroundColor: '#DCFCE7' }]}>
-                            <TouchableOpacity
-                              onPress={() => handleToggleSort('totalNet', 'desc')}
-                              style={{ paddingVertical: 3, alignItems: 'center' }}
-                            >
-                              <Text style={[styles.tLessonGroupTitle, { color: '#166534' }]}>GENEL TOPLAM</Text>
-                            </TouchableOpacity>
-                            <View style={styles.tLessonSubRow}>
-                              <TouchableOpacity
-                                style={[styles.tSubCell, { width: 40 }]}
-                                onPress={() => handleToggleSort('totalCorrect', 'desc')}
-                              >
-                                <Text style={[styles.tSubHeaderText, { color: '#15803D' }]}>
-                                  D{sortField === 'totalCorrect' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                                </Text>
-                              </TouchableOpacity>
-                              <TouchableOpacity
-                                style={[styles.tSubCell, { width: 40 }]}
-                                onPress={() => handleToggleSort('totalWrong', 'desc')}
-                              >
-                                <Text style={[styles.tSubHeaderText, { color: '#DC2626' }]}>
-                                  Y{sortField === 'totalWrong' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                                </Text>
-                              </TouchableOpacity>
-                              <View style={[styles.tSubCell, { width: 38 }]}>
-                                <Text style={[styles.tSubHeaderText, { color: '#64748B' }]}>B</Text>
-                              </View>
-                              <TouchableOpacity
-                                style={[styles.tSubCell, { width: 58, backgroundColor: '#BFDBFE' }]}
-                                onPress={() => handleToggleSort('totalNet', 'desc')}
-                              >
-                                <Text style={[styles.tSubHeaderText, { color: '#1E3A8A', fontWeight: '900' }]}>
-                                  Net{sortField === 'totalNet' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                                </Text>
-                              </TouchableOpacity>
-                            </View>
-                          </View>
+                                  <TouchableOpacity
+                                    style={[styles.tCell, { width: wScore, backgroundColor: '#F3E8FF', paddingHorizontal: 2 }]}
+                                    onPress={() => handleToggleSort('score', 'desc')}
+                                  >
+                                    <Text style={[styles.tHeaderText, { color: '#6D28D9' }]}>
+                                      PUAN{sortField === 'score' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
+                                    </Text>
+                                  </TouchableOpacity>
 
-                          <TouchableOpacity
-                            style={[styles.tCell, { width: 92, backgroundColor: '#F3E8FF' }]}
-                            onPress={() => handleToggleSort('score', 'desc')}
-                          >
-                            <Text style={[styles.tHeaderText, { color: '#6D28D9' }]}>
-                              PUAN {sortField === 'score' ? (sortDirection === 'asc' ? '↑' : '↓') : ''}
-                            </Text>
-                          </TouchableOpacity>
+                                  <View style={[styles.tCell, { width: wActions, paddingHorizontal: 2 }]}>
+                                    <Text style={styles.tHeaderText}>İşlem</Text>
+                                  </View>
+                                </View>
 
-                          <View style={[styles.tCell, { width: mode === 'admin' ? 115 : 80 }]}>
-                            <Text style={styles.tHeaderText}>İşlemler</Text>
-                          </View>
-                        </View>
+                                {/* ÖĞRENCİ SATIRLARI */}
+                                {sortedResults.map((r, rIdx) => {
+                                  const isChecked = selectedResultIds.includes(r.id);
+                                  return (
+                                    <View
+                                      key={r.id || rIdx}
+                                      style={[
+                                        styles.tableDataRow,
+                                        { backgroundColor: isChecked ? '#EFF6FF' : rIdx % 2 === 0 ? '#FFFFFF' : '#F8FAFC' },
+                                      ]}
+                                    >
+                                      <TouchableOpacity
+                                        style={[styles.tDataCell, { width: wCheck, paddingHorizontal: 1 }]}
+                                        onPress={() => {
+                                          setSelectedResultIds((prev) =>
+                                            prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
+                                          );
+                                        }}
+                                      >
+                                        <Text style={{ fontSize: 12 }}>{isChecked ? '☑️' : '⬜'}</Text>
+                                      </TouchableOpacity>
 
-                        {/* ÖĞRENCİ SATIRLARI */}
-                        {sortedResults.map((r, rIdx) => {
-                          const isChecked = selectedResultIds.includes(r.id);
-                          return (
-                            <View
-                              key={r.id || rIdx}
-                              style={[
-                                styles.tableDataRow,
-                                { backgroundColor: isChecked ? '#EFF6FF' : rIdx % 2 === 0 ? '#FFFFFF' : '#F8FAFC' },
-                              ]}
-                            >
-                              <TouchableOpacity
-                                style={[styles.tDataCell, { width: 36 }]}
-                                onPress={() => {
-                                  setSelectedResultIds((prev) =>
-                                    prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
-                                  );
-                                }}
-                              >
-                                <Text style={{ fontSize: 13 }}>{isChecked ? '☑️' : '⬜'}</Text>
-                              </TouchableOpacity>
-
-                              <View style={[styles.tDataCell, { width: 54 }]}>
-                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#1D4ED8' }}>
-                                  #{r.okulSirasi ?? rIdx + 1}
-                                </Text>
-                              </View>
-
-                              <View style={[styles.tDataCell, { width: 54 }]}>
-                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
-                                  #{r.sinifSirasi ?? '-'}
-                                </Text>
-                              </View>
-
-                              <View style={[styles.tDataCell, { width: 72 }]}>
-                                <Text style={{ fontSize: 12, fontWeight: '700', color: '#334155' }}>
-                                  {r.ogrenciNo}
-                                </Text>
-                              </View>
-
-                              <View style={[styles.tDataCell, { width: 170, alignItems: 'flex-start', paddingHorizontal: 8 }]}>
-                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }} numberOfLines={1}>
-                                  {r.adSoyad}
-                                </Text>
-                              </View>
-
-                              <View style={[styles.tDataCell, { width: 64 }]}>
-                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>{r.sinif}</Text>
-                              </View>
-
-                              <View style={[styles.tDataCell, { width: 42 }]}>
-                                <Text style={{ fontSize: 11, fontWeight: '800', color: '#334155' }}>
-                                  {r.kitapcikTuru}
-                                </Text>
-                              </View>
-
-                              {/* Ders Ders D / Y / Net Hücreleri ve Çoklu Gruplar İçin Grup Toplam Hücreleri */}
-                              {examLessonNames.map((lName) => {
-                                const ds = findLessonResultForStudent(r, lName);
-                                const grp = examLessonGroupMap.get(lName);
-                                const isMulti = grp && multiLessonGroups.has(grp);
-                                const isLastInGroup = isMulti && multiLessonGroups.get(grp)![multiLessonGroups.get(grp)!.length - 1] === lName;
-
-                                return (
-                                  <React.Fragment key={lName}>
-                                    <View style={{ flexDirection: 'row', width: 126 }}>
-                                      <View style={[styles.tDataCell, { width: 38 }]}>
-                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
-                                          {ds?.dogruSayisi ?? 0}
-                                        </Text>
-                                      </View>
-                                      <View style={[styles.tDataCell, { width: 38 }]}>
-                                        <Text style={{ fontSize: 11, color: '#DC2626' }}>
-                                          {ds?.yanlisSayisi ?? 0}
-                                        </Text>
-                                      </View>
-                                      <View style={[styles.tDataCell, { width: 50, backgroundColor: '#F0F9FF' }]}>
+                                      <View style={[styles.tDataCell, { width: wRank, paddingHorizontal: 2 }]}>
                                         <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
-                                          {ds?.net ?? 0}
+                                          #{r.okulSirasi ?? rIdx + 1}
                                         </Text>
+                                      </View>
+
+                                      <View style={[styles.tDataCell, { width: wRank, paddingHorizontal: 2 }]}>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
+                                          #{r.sinifSirasi ?? '-'}
+                                        </Text>
+                                      </View>
+
+                                      <View style={[styles.tDataCell, { width: wNo, paddingHorizontal: 2 }]}>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }} numberOfLines={1}>
+                                          {r.ogrenciNo}
+                                        </Text>
+                                      </View>
+
+                                      <View
+                                        style={[
+                                          styles.tDataCell,
+                                          { width: wName, alignItems: 'flex-start', paddingHorizontal: 6 },
+                                          Platform.OS === 'web'
+                                            ? ({
+                                                position: 'sticky',
+                                                left: 0,
+                                                zIndex: 10,
+                                                backgroundColor: isChecked ? '#EFF6FF' : rIdx % 2 === 0 ? '#FFFFFF' : '#F8FAFC',
+                                                borderRightWidth: 2,
+                                                borderRightColor: '#CBD5E1',
+                                              } as any)
+                                            : null,
+                                        ]}
+                                      >
+                                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#0F172A' }} numberOfLines={1}>
+                                          {r.adSoyad}
+                                        </Text>
+                                      </View>
+
+                                      <View style={[styles.tDataCell, { width: wClass, paddingHorizontal: 2 }]}>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }} numberOfLines={1}>
+                                          {r.sinif}
+                                        </Text>
+                                      </View>
+
+                                      <View style={[styles.tDataCell, { width: wBooklet, paddingHorizontal: 2 }]}>
+                                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#334155' }}>
+                                          {r.kitapcikTuru}
+                                        </Text>
+                                      </View>
+
+                                      {/* Ders Ders D / Y / Net Hücreleri ve Çoklu Gruplar İçin Grup Toplam Hücreleri */}
+                                      {examLessonNames.map((lName) => {
+                                        const ds = findLessonResultForStudent(r, lName);
+                                        const grp = examLessonGroupMap.get(lName);
+                                        const isMulti = grp && multiLessonGroups.has(grp);
+                                        const isLastInGroup = isMulti && multiLessonGroups.get(grp)![multiLessonGroups.get(grp)!.length - 1] === lName;
+
+                                        return (
+                                          <React.Fragment key={lName}>
+                                            <View style={{ flexDirection: 'row', width: wLesson }}>
+                                              <View style={[styles.tDataCell, { width: wLD, paddingHorizontal: 1 }]}>
+                                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
+                                                  {ds?.dogruSayisi ?? 0}
+                                                </Text>
+                                              </View>
+                                              <View style={[styles.tDataCell, { width: wLY, paddingHorizontal: 1 }]}>
+                                                <Text style={{ fontSize: 11, color: '#DC2626' }}>
+                                                  {ds?.yanlisSayisi ?? 0}
+                                                </Text>
+                                              </View>
+                                              <View style={[styles.tDataCell, { width: wLNet, backgroundColor: '#F0F9FF', paddingHorizontal: 1 }]}>
+                                                <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
+                                                  {ds?.net ?? 0}
+                                                </Text>
+                                              </View>
+                                            </View>
+
+                                            {/* Grup Toplam Hücreleri */}
+                                            {isLastInGroup && (
+                                              <View style={{ flexDirection: 'row', width: wGroup, backgroundColor: '#F0F9FF', borderRightWidth: 1, borderRightColor: '#BAE6FD' }}>
+                                                <View style={[styles.tDataCell, { width: wGD, paddingHorizontal: 1 }]}>
+                                                  <Text style={{ fontSize: 11, fontWeight: '800', color: '#15803D' }}>
+                                                    {getStudentGroupCorrect(r, grp)}
+                                                  </Text>
+                                                </View>
+                                                <View style={[styles.tDataCell, { width: wGY, paddingHorizontal: 1 }]}>
+                                                  <Text style={{ fontSize: 11, color: '#DC2626' }}>
+                                                    {getStudentGroupWrong(r, grp)}
+                                                  </Text>
+                                                </View>
+                                                <View style={[styles.tDataCell, { width: wGNet, backgroundColor: '#E0F2FE', paddingHorizontal: 1 }]}>
+                                                  <Text style={{ fontSize: 11, fontWeight: '900', color: '#0284C7' }}>
+                                                    {getStudentGroupNet(r, grp)}
+                                                  </Text>
+                                                </View>
+                                              </View>
+                                            )}
+                                          </React.Fragment>
+                                        );
+                                      })}
+
+                                      {/* Genel Toplam D / Y / B / Net Hücreleri */}
+                                      <View style={{ flexDirection: 'row', width: wTotal }}>
+                                        <View style={[styles.tDataCell, { width: wTD, paddingHorizontal: 1 }]}>
+                                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#15803D' }}>
+                                            {r.toplamDogru}
+                                          </Text>
+                                        </View>
+                                        <View style={[styles.tDataCell, { width: wTY, paddingHorizontal: 1 }]}>
+                                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>
+                                            {r.toplamYanlis}
+                                          </Text>
+                                        </View>
+                                        <View style={[styles.tDataCell, { width: wTB, paddingHorizontal: 1 }]}>
+                                          <Text style={{ fontSize: 10, color: '#64748B' }}>{r.toplamBos}</Text>
+                                        </View>
+                                        <View style={[styles.tDataCell, { width: wTNet, backgroundColor: '#EFF6FF', paddingHorizontal: 1 }]}>
+                                          <Text style={{ fontSize: 11, fontWeight: '900', color: '#1D4ED8' }}>
+                                            {r.toplamNet}
+                                          </Text>
+                                        </View>
+                                      </View>
+
+                                      {/* Puan Hücresi */}
+                                      <View style={[styles.tDataCell, { width: wScore, backgroundColor: '#FAF5FF', paddingHorizontal: 2 }]}>
+                                        <Text style={{ fontSize: 11, fontWeight: '900', color: '#6D28D9' }} numberOfLines={1}>
+                                          {(activeExamObj?.sinavTuru || 'SERBEST').toUpperCase() === 'SERBEST'
+                                            ? 'Net'
+                                            : r.puan}
+                                        </Text>
+                                        {(activeExamObj?.sinavTuru || '').toUpperCase().startsWith('AYT') &&
+                                          r.tytPuan !== undefined &&
+                                          r.tytPuan !== null && (
+                                            <Text
+                                              style={{
+                                                fontSize: 8,
+                                                fontWeight: '700',
+                                                color: r.tytGirildiMi ? '#1D4ED8' : '#B45309',
+                                                marginTop: 1,
+                                              }}
+                                              numberOfLines={1}
+                                            >
+                                              TYT:{r.tytPuan}
+                                            </Text>
+                                          )}
+                                      </View>
+
+                                      {/* İşlem Butonları (Karne & Sil) */}
+                                      <View
+                                        style={[
+                                          styles.tDataCell,
+                                          {
+                                            width: wActions,
+                                            flexDirection: 'row',
+                                            gap: 3,
+                                            justifyContent: 'center',
+                                            paddingHorizontal: 2,
+                                          },
+                                        ]}
+                                      >
+                                        <TouchableOpacity
+                                          style={[styles.karneBtn, { paddingHorizontal: 6, paddingVertical: 4 }]}
+                                          onPress={() => handleOpenStudentReport(selectedExamId, r.id || r.ogrenciNo)}
+                                        >
+                                          <Text style={[styles.karneBtnText, { fontSize: 10 }]}>📄 Karne</Text>
+                                        </TouchableOpacity>
+
+                                        {mode === 'admin' && (
+                                          <TouchableOpacity
+                                            style={[styles.deleteRowMiniBtn, { paddingHorizontal: 5, paddingVertical: 4 }]}
+                                            onPress={() =>
+                                              handleDeleteResultsFromExam(
+                                                [r.id],
+                                                `'${r.adSoyad} (${r.ogrenciNo})'`
+                                              )
+                                            }
+                                          >
+                                            <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '800' }}>🗑️</Text>
+                                          </TouchableOpacity>
+                                        )}
                                       </View>
                                     </View>
-
-                                    {/* Grup Toplam Hücreleri */}
-                                    {isLastInGroup && (
-                                      <View style={{ flexDirection: 'row', width: 136, backgroundColor: '#F0F9FF', borderRightWidth: 1, borderRightColor: '#BAE6FD' }}>
-                                        <View style={[styles.tDataCell, { width: 42 }]}>
-                                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#15803D' }}>
-                                            {getStudentGroupCorrect(r, grp)}
-                                          </Text>
-                                        </View>
-                                        <View style={[styles.tDataCell, { width: 42 }]}>
-                                          <Text style={{ fontSize: 11, color: '#DC2626' }}>
-                                            {getStudentGroupWrong(r, grp)}
-                                          </Text>
-                                        </View>
-                                        <View style={[styles.tDataCell, { width: 52, backgroundColor: '#E0F2FE' }]}>
-                                          <Text style={{ fontSize: 11, fontWeight: '900', color: '#0284C7' }}>
-                                            {getStudentGroupNet(r, grp)}
-                                          </Text>
-                                        </View>
-                                      </View>
-                                    )}
-                                  </React.Fragment>
-                                );
-                              })}
-
-                              {/* Genel Toplam D / Y / B / Net Hücreleri */}
-                              <View style={{ flexDirection: 'row', width: 176 }}>
-                                <View style={[styles.tDataCell, { width: 40 }]}>
-                                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#15803D' }}>
-                                    {r.toplamDogru}
-                                  </Text>
-                                </View>
-                                <View style={[styles.tDataCell, { width: 40 }]}>
-                                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#DC2626' }}>
-                                    {r.toplamYanlis}
-                                  </Text>
-                                </View>
-                                <View style={[styles.tDataCell, { width: 38 }]}>
-                                  <Text style={{ fontSize: 11, color: '#64748B' }}>{r.toplamBos}</Text>
-                                </View>
-                                <View style={[styles.tDataCell, { width: 58, backgroundColor: '#EFF6FF' }]}>
-                                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#1D4ED8' }}>
-                                    {r.toplamNet}
-                                  </Text>
-                                </View>
+                                  );
+                                })}
                               </View>
+                            </ScrollView>
+                          </>
+                        );
+                      })()}
+                    </View>
+                  )}
+                </View>
+              ) : analyticsTab === 'charts' ? (
+                /* B. OKUL VE ŞUBE GÖRSEL BAŞARI GRAFİKLERİ */
+                !examStats ? (
+                  actionLoading ? (
+                    <View style={{ padding: 40, alignItems: 'center', backgroundColor: '#FFFFFF', borderRadius: 12, borderWidth: 1, borderColor: '#E2E8F0', marginVertical: 12 }}>
+                      <ActivityIndicator size="large" color="#2563EB" />
+                      <Text style={{ marginTop: 12, fontSize: 14, fontWeight: '700', color: '#334155' }}>
+                        📊 Başarı Grafikleri Hesaplanıyor...
+                      </Text>
+                      <Text style={{ marginTop: 4, fontSize: 12, color: '#64748B' }}>
+                        Okul ve şube istatistikleri sunucudan alınıyor, lütfen bekleyiniz.
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={{ padding: 26, alignItems: 'center', backgroundColor: '#FEF2F2', borderRadius: 12, borderWidth: 1, borderColor: '#FCA5A5', marginVertical: 12 }}>
+                      <Text style={{ fontSize: 16, fontWeight: '800', color: '#DC2626', marginBottom: 6 }}>
+                        ⚠️ Başarı Grafikleri Yüklenemedi
+                      </Text>
+                      <Text style={{ fontSize: 13, color: '#7F1D1D', textAlign: 'center', marginBottom: 14 }}>
+                        Sınav istatistik verileri henüz hesaplanamadı veya sunucudan alınamadı.
+                      </Text>
+                      <TouchableOpacity
+                        style={{ backgroundColor: '#2563EB', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8 }}
+                        onPress={() => loadExamAnalyticsAndResults(selectedExamId)}
+                      >
+                        <Text style={{ color: '#FFF', fontWeight: '800', fontSize: 13 }}>🔄 Yeniden Getir / Hesapla</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )
+                ) : (
+                  <View style={{ gap: 14, marginTop: 4 }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+                      <TouchableOpacity
+                        style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5', paddingHorizontal: 12, paddingVertical: 7 }]}
+                        onPress={() => printOptikChartsPdf(activeExamObj, examStats)}
+                      >
+                        <Text style={[styles.smallActionBtnText, { color: '#DC2626', fontSize: 12 }]}>
+                          🖨️ Başarı Grafiklerini PDF Al
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                    {/* 1. Modern Genel KPI Kartları */}
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+                      {[
+                        {
+                          icon: '👥',
+                          title: 'Sınava Katılım',
+                          value: `${examStats.schoolSummary?.participantCount ?? 0}`,
+                          sub: `Katılım Oranı: %${examStats.schoolSummary?.participationRate ?? 0}`,
+                          accent: '#0284C7',
+                          bg: '#F0F9FF',
+                          border: '#BAE6FD',
+                        },
+                        {
+                          icon: '🎯',
+                          title: 'Okul Ortalama Net',
+                          value: `${examStats.schoolSummary?.averageNet ?? 0}`,
+                          sub: 'Tüm dersler genel net ort.',
+                          accent: '#2563EB',
+                          bg: '#EFF6FF',
+                          border: '#BFDBFE',
+                        },
+                        {
+                          icon: '📊',
+                          title: 'Ortalama Puan',
+                          value: `${examStats.schoolSummary?.averageScore ?? 0}`,
+                          sub: `Min: ${examStats.schoolSummary?.minScore ?? '-'} · Maks: ${examStats.schoolSummary?.maxScore ?? '-'}`,
+                          accent: '#7C3AED',
+                          bg: '#F5F3FF',
+                          border: '#DDD6FE',
+                        },
+                        {
+                          icon: '🏆',
+                          title: 'En Yüksek Puan',
+                          value: `${examStats.schoolSummary?.maxScore ?? 0}`,
+                          sub: 'Okul zirve derecesi',
+                          accent: '#059669',
+                          bg: '#ECFDF5',
+                          border: '#A7F3D0',
+                        },
+                      ].map((kpi, idx) => (
+                        <View
+                          key={idx}
+                          style={{
+                            flex: 1,
+                            minWidth: 185,
+                            backgroundColor: '#FFFFFF',
+                            borderRadius: 14,
+                            borderWidth: 1,
+                            borderColor: kpi.border,
+                            borderLeftWidth: 5,
+                            borderLeftColor: kpi.accent,
+                            padding: 14,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 12,
+                            shadowColor: '#0F172A',
+                            shadowOpacity: 0.04,
+                            shadowRadius: 6,
+                            shadowOffset: { width: 0, height: 2 },
+                            elevation: 2,
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: 44,
+                              height: 44,
+                              borderRadius: 12,
+                              backgroundColor: kpi.bg,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              borderWidth: 1,
+                              borderColor: kpi.border,
+                            }}
+                          >
+                            <Text style={{ fontSize: 20 }}>{kpi.icon}</Text>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 11, fontWeight: '700', color: '#64748B', textTransform: 'uppercase' }}>
+                              {kpi.title}
+                            </Text>
+                            <Text style={{ fontSize: 22, fontWeight: '900', color: kpi.accent, marginTop: 1 }}>
+                              {kpi.value}
+                            </Text>
+                            <Text style={{ fontSize: 11, fontWeight: '600', color: '#475569', marginTop: 2 }} numberOfLines={1}>
+                              {kpi.sub}
+                            </Text>
+                          </View>
+                        </View>
+                      ))}
+                    </View>
 
-                              {/* Puan Hücresi */}
-                              <View style={[styles.tDataCell, { width: 92, backgroundColor: '#FAF5FF' }]}>
-                                <Text style={{ fontSize: 12, fontWeight: '900', color: '#6D28D9' }}>
-                                  {(activeExamObj?.sinavTuru || 'SERBEST').toUpperCase() === 'SERBEST'
-                                    ? 'Sadece Net'
-                                    : r.puan}
-                                </Text>
-                                {(activeExamObj?.sinavTuru || '').toUpperCase().startsWith('AYT') &&
-                                  r.tytPuan !== undefined &&
-                                  r.tytPuan !== null && (
-                                    <Text
-                                      style={{
-                                        fontSize: 9,
-                                        fontWeight: '700',
-                                        color: r.tytGirildiMi ? '#1D4ED8' : '#B45309',
-                                        marginTop: 1,
-                                      }}
-                                    >
-                                      TYT: {r.tytPuan}
-                                      {r.tytGirildiMi ? '' : ' (Taban)'}
-                                    </Text>
-                                  )}
-                              </View>
+                    {/* 2. Puan Aralığı Dağılım Grafiği (Dikey Sütun + Yatay Dağılım) */}
+                    <View
+                      style={{
+                        backgroundColor: '#FFFFFF',
+                        borderRadius: 16,
+                        padding: 18,
+                        borderWidth: 1,
+                        borderColor: '#E2E8F0',
+                        shadowColor: '#0F172A',
+                        shadowOpacity: 0.04,
+                        shadowRadius: 8,
+                        shadowOffset: { width: 0, height: 3 },
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+                        <View>
+                          <Text style={{ fontSize: 16, fontWeight: '900', color: '#0F172A' }}>
+                            📈 Puan Aralığı Dağılım Analizi
+                          </Text>
+                          <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                            Öğrencilerin puan dilimlerine göre yoğunluk ve yüzdelik dağılımı
+                          </Text>
+                        </View>
+                        <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20, borderWidth: 1, borderColor: '#BFDBFE' }}>
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
+                            Toplam {examStats.schoolSummary?.participantCount ?? 0} Öğrenci
+                          </Text>
+                        </View>
+                      </View>
 
-                              {/* İşlem Butonları (Karne & Sil) */}
+                      {/* Dikey Sütun (Histogram) Görünümü */}
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'flex-end',
+                          justifyContent: 'space-around',
+                          height: 155,
+                          backgroundColor: '#F8FAFC',
+                          borderRadius: 12,
+                          paddingHorizontal: 12,
+                          paddingTop: 22,
+                          paddingBottom: 12,
+                          marginBottom: 16,
+                          borderWidth: 1,
+                          borderColor: '#E2E8F0',
+                        }}
+                      >
+                        {(examStats.schoolSummary?.scoreDistribution || []).map((b: any, i: number) => {
+                          const total = Math.max(1, examStats.schoolSummary?.participantCount || 1);
+                          const pct = Math.round((b.count * 100) / total);
+                          const barH = Math.max(8, Math.round((pct / 100) * 90));
+                          const barColor = b.color || '#3B82F6';
+                          return (
+                            <View key={i} style={{ alignItems: 'center', flex: 1, maxWidth: 90 }}>
+                              <Text style={{ fontSize: 11, fontWeight: '900', color: barColor, marginBottom: 2 }}>
+                                {b.count} Öğr.
+                              </Text>
+                              <Text style={{ fontSize: 9, fontWeight: '700', color: '#64748B', marginBottom: 5 }}>
+                                %{pct}
+                              </Text>
                               <View
-                                style={[
-                                  styles.tDataCell,
-                                  {
-                                    width: mode === 'admin' ? 115 : 80,
-                                    flexDirection: 'row',
-                                    gap: 4,
-                                    justifyContent: 'center',
-                                  },
-                                ]}
+                                style={{
+                                  width: '54%',
+                                  minWidth: 24,
+                                  maxWidth: 44,
+                                  height: barH,
+                                  backgroundColor: barColor,
+                                  borderTopLeftRadius: 8,
+                                  borderTopRightRadius: 8,
+                                  borderBottomLeftRadius: 3,
+                                  borderBottomRightRadius: 3,
+                                }}
+                              />
+                              <Text
+                                style={{ fontSize: 10, fontWeight: '800', color: '#334155', marginTop: 6, textAlign: 'center' }}
+                                numberOfLines={1}
                               >
-                                <TouchableOpacity
-                                  style={styles.karneBtn}
-                                  onPress={() => handleOpenStudentReport(selectedExamId, r.id || r.ogrenciNo)}
-                                >
-                                  <Text style={styles.karneBtnText}>📄 Karne</Text>
-                                </TouchableOpacity>
+                                {b.label}
+                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
 
-                                {mode === 'admin' && (
-                                  <TouchableOpacity
-                                    style={styles.deleteRowMiniBtn}
-                                    onPress={() =>
-                                      handleDeleteResultsFromExam(
-                                        [r.id],
-                                        `'${r.adSoyad} (${r.ogrenciNo})'`
-                                      )
-                                    }
-                                  >
-                                    <Text style={{ fontSize: 12, color: '#DC2626', fontWeight: '800' }}>🗑️</Text>
-                                  </TouchableOpacity>
-                                )}
+                      {/* Yatay Detay Barları */}
+                      <View style={{ gap: 8 }}>
+                        {(examStats.schoolSummary?.scoreDistribution || []).map((b: any, i: number) => {
+                          const total = Math.max(1, examStats.schoolSummary?.participantCount || 1);
+                          const pct = Math.round((b.count * 100) / total);
+                          const barColor = b.color || '#3B82F6';
+                          return (
+                            <View
+                              key={i}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 10,
+                                backgroundColor: '#F8FAFC',
+                                paddingHorizontal: 10,
+                                paddingVertical: 7,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: '#F1F5F9',
+                              }}
+                            >
+                              <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: barColor }} />
+                              <Text style={{ width: 105, fontSize: 12, fontWeight: '800', color: '#1E293B' }} numberOfLines={1}>
+                                {b.label}
+                              </Text>
+                              <View
+                                style={{
+                                  flex: 1,
+                                  height: 10,
+                                  backgroundColor: '#E2E8F0',
+                                  borderRadius: 999,
+                                  overflow: 'hidden',
+                                }}
+                              >
+                                <View
+                                  style={{
+                                    width: `${Math.max(pct > 0 ? 3 : 0, pct)}%`,
+                                    height: '100%',
+                                    backgroundColor: barColor,
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </View>
+                              <View style={{ width: 92, alignItems: 'flex-end' }}>
+                                <Text style={{ fontSize: 11, fontWeight: '800', color: barColor }}>
+                                  {b.count} Öğr. (%{pct})
+                                </Text>
                               </View>
                             </View>
                           );
                         })}
                       </View>
-                    </ScrollView>
-                  )}
-                </View>
-              ) : analyticsTab === 'charts' && examStats ? (
-                /* B. OKUL VE ŞUBE GÖRSEL BAŞARI GRAFİKLERİ */
-                <View>
-                  {/* 1. Genel KPI Kartları */}
-                  <View style={styles.studentSummaryRow}>
-                    <View style={styles.statMiniBox}>
-                      <Text style={styles.statMiniVal}>{examStats.schoolSummary?.participantCount}</Text>
-                      <Text style={styles.statMiniLbl}>Katılımcı (%{examStats.schoolSummary?.participationRate})</Text>
                     </View>
-                    <View style={styles.statMiniBox}>
-                      <Text style={[styles.statMiniVal, { color: '#1D4ED8' }]}>{examStats.schoolSummary?.averageNet}</Text>
-                      <Text style={styles.statMiniLbl}>Ortalama Net</Text>
-                    </View>
-                    <View style={styles.statMiniBox}>
-                      <Text style={[styles.statMiniVal, { color: '#7C3AED' }]}>{examStats.schoolSummary?.averageScore}</Text>
-                      <Text style={styles.statMiniLbl}>Ortalama Puan</Text>
-                    </View>
-                    <View style={styles.statMiniBox}>
-                      <Text style={[styles.statMiniVal, { color: '#16A34A' }]}>{examStats.schoolSummary?.maxScore}</Text>
-                      <Text style={styles.statMiniLbl}>En Yüksek Puan</Text>
-                    </View>
-                  </View>
 
-                  {/* 2. Puan Dağılım Grafiği */}
-                  <View style={styles.examCard}>
-                    <Text style={styles.sectionHeading}>📈 Puan Aralığı Dağılım Grafiği</Text>
-                    {(examStats.schoolSummary?.scoreDistribution || []).map((b: any, i: number) => {
-                      const total = Math.max(1, examStats.schoolSummary?.participantCount || 1);
-                      const pct = Math.round((b.count * 100) / total);
-                      return (
-                        <View key={i} style={{ marginBottom: 10 }}>
-                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                            <Text style={{ fontSize: 12, fontWeight: '700', color: '#334155' }}>{b.label}</Text>
-                            <Text style={{ fontSize: 12, fontWeight: '700', color: b.color }}>
-                              {b.count} Öğrenci (%{pct})
-                            </Text>
-                          </View>
-                          <View style={styles.progressTrack}>
-                            <View style={[styles.progressFill, { width: `${pct}%`, backgroundColor: b.color }]} />
-                          </View>
-                        </View>
-                      );
-                    })}
-                  </View>
-
-                  {/* 3. Ders Bazında Başarı Ortalamaları */}
-                  <View style={styles.examCard}>
-                    <Text style={styles.sectionHeading}>📚 Ders Bazında Başarı Yüzdesi & Net Ortalamaları</Text>
-                    {(examStats.lessonAverages || []).map((la: any, i: number) => (
-                      <View key={i} style={{ marginBottom: 12 }}>
-                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                          <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A' }}>
-                            {la.dersAdi} ({la.soruSayisi} Soru)
-                          </Text>
-                          <Text style={{ fontSize: 12, fontWeight: '700', color: '#1D4ED8' }}>
-                            Ort: {la.ortalamaNet} Net ({la.ortalamaDogru}D / {la.ortalamaYanlis}Y) · Başarı: %{la.basariYuzdesi}
-                          </Text>
-                        </View>
-                        <View style={styles.progressTrack}>
-                          <View
-                            style={[
-                              styles.progressFill,
-                              {
-                                width: `${Math.min(100, la.basariYuzdesi)}%`,
-                                backgroundColor:
-                                  la.basariYuzdesi >= 70 ? '#10B981' : la.basariYuzdesi >= 45 ? '#3B82F6' : '#EF4444',
-                              },
-                            ]}
-                          />
-                        </View>
+                    {/* 3. Ders Bazında Başarı Yüzdesi & Net Ortalamaları (Modern Kart Grid) */}
+                    <View
+                      style={{
+                        backgroundColor: '#FFFFFF',
+                        borderRadius: 16,
+                        padding: 18,
+                        borderWidth: 1,
+                        borderColor: '#E2E8F0',
+                        shadowColor: '#0F172A',
+                        shadowOpacity: 0.04,
+                        shadowRadius: 8,
+                        shadowOffset: { width: 0, height: 3 },
+                      }}
+                    >
+                      <View style={{ marginBottom: 14 }}>
+                        <Text style={{ fontSize: 16, fontWeight: '900', color: '#0F172A' }}>
+                          📚 Ders Bazında Başarı Yüzdesi & Net Ortalamaları
+                        </Text>
+                        <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                          Her ders için ortalama doğru, yanlış, net ve genel başarı oranı
+                        </Text>
                       </View>
-                    ))}
-                  </View>
 
-                  {/* 4. Şubeler Arası Karşılaştırma Grafiği */}
-                  <View style={styles.examCard}>
-                    <Text style={styles.sectionHeading}>🏫 Sınıf / Şube Karşılaştırmalı Başarı Analizi</Text>
-                    {(examStats.classComparisons || []).map((cc: any, i: number) => {
-                      const pct = Math.min(100, Math.round((cc.ortalamaPuan / 500) * 100));
-                      return (
-                        <View key={i} style={styles.classCompareRow}>
-                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                            <Text style={{ fontSize: 13, fontWeight: '800', color: '#0F172A' }}>
-                              🏫 {cc.sinif} Şubesi ({cc.katilimciSayisi} Öğrenci)
-                            </Text>
-                            <Text style={{ fontSize: 12, fontWeight: '700', color: '#1D4ED8' }}>
-                              Ort. Net: {cc.ortalamaNet} · Ort. Puan: {cc.ortalamaPuan}
-                            </Text>
-                          </View>
-                          <View style={styles.progressTrack}>
-                            <View style={[styles.progressFill, { width: `${pct}%`, backgroundColor: '#6366F1' }]} />
-                          </View>
-                          <Text style={{ fontSize: 11, color: '#64748B', marginTop: 4 }}>
-                            🥇 Şube Birincisi: {cc.birinciOgrenci}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-                </View>
-              ) : analyticsTab === 'questions' && examStats ? (
-                /* C. SORU ZORLUK İNDEKSİ, ÇELDİRİCİ & KONU-KAZANIM ANALİZİ */
-                <View>
-                  {/* 1. En Çok Fire Verilen Konu ve Kazanımlar */}
-                  <View style={styles.examCard}>
-                    <Text style={styles.sectionHeading}>🎯 Konu & Kazanım Başarı Özeti (Öncelikli Tekrar Konuları)</Text>
-                    {(examStats.topicSummaries || []).length === 0 ? (
-                      <Text style={{ fontSize: 12, color: '#64748B' }}>
-                        Bu sınav için henüz konu/kazanım eşleştirmesi girilmemiştir.
-                      </Text>
-                    ) : (
-                      (examStats.topicSummaries || []).map((t: any, i: number) => (
-                        <View key={i} style={styles.kazanimRowCard}>
-                          <View style={{ flex: 1 }}>
-                            <Text style={styles.kazanimTopicTitle}>
-                              [{t.dersAdi}] {t.konuAdi}
-                            </Text>
-                            {t.kazanimAciklamasi ? (
-                              <Text style={styles.kazanimDescText}>{t.kazanimAciklamasi}</Text>
-                            ) : null}
-                            <Text style={styles.kazanimCountsText}>
-                              Doğru: {t.toplamDogru} · Yanlış: {t.toplamYanlis} · Boş: {t.toplamBos}
-                            </Text>
-                          </View>
-                          <View
-                            style={[
-                              styles.badge,
-                              {
-                                backgroundColor:
-                                  t.basariYuzdesi >= 75 ? '#DCFCE7' : t.basariYuzdesi >= 50 ? '#FEF3C7' : '#FEE2E2',
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.badgeText,
-                                {
-                                  color:
-                                    t.basariYuzdesi >= 75 ? '#15803D' : t.basariYuzdesi >= 50 ? '#B45309' : '#DC2626',
-                                },
-                              ]}
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+                        {(examStats.lessonAverages || []).map((la: any, i: number) => {
+                          const rate = Number(la.basariYuzdesi || 0);
+                          const accent = rate >= 70 ? '#10B981' : rate >= 45 ? '#3B82F6' : rate >= 25 ? '#F59E0B' : '#EF4444';
+                          const badgeBg = rate >= 70 ? '#ECFDF5' : rate >= 45 ? '#EFF6FF' : rate >= 25 ? '#FFFBEB' : '#FEF2F2';
+                          const badgeBorder = rate >= 70 ? '#A7F3D0' : rate >= 45 ? '#BFDBFE' : rate >= 25 ? '#FDE68A' : '#FECACA';
+
+                          return (
+                            <View
+                              key={i}
+                              style={{
+                                flex: 1,
+                                minWidth: 250,
+                                backgroundColor: '#F8FAFC',
+                                borderRadius: 12,
+                                padding: 12,
+                                borderWidth: 1,
+                                borderColor: '#E2E8F0',
+                                borderTopWidth: 4,
+                                borderTopColor: accent,
+                              }}
                             >
-                              %{t.basariYuzdesi} · {t.durum}
-                            </Text>
-                          </View>
-                        </View>
-                      ))
-                    )}
-                  </View>
+                              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                                <View style={{ flex: 1, paddingRight: 8 }}>
+                                  <Text style={{ fontSize: 13, fontWeight: '900', color: '#0F172A' }} numberOfLines={1}>
+                                    {la.dersAdi}
+                                  </Text>
+                                  <Text style={{ fontSize: 11, fontWeight: '600', color: '#64748B' }}>
+                                    Toplam {la.soruSayisi} Soru
+                                  </Text>
+                                </View>
+                                <View
+                                  style={{
+                                    backgroundColor: badgeBg,
+                                    borderColor: badgeBorder,
+                                    borderWidth: 1,
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                    borderRadius: 8,
+                                    alignItems: 'center',
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 12, fontWeight: '900', color: accent }}>%{rate}</Text>
+                                  <Text style={{ fontSize: 8, fontWeight: '700', color: accent }}>BAŞARI</Text>
+                                </View>
+                              </View>
 
-                  {/* 2. Ders Ders Soru Zorluk ve Şık (Çeldirici) Dağılımı */}
-                  <View style={styles.examCard}>
-                    <Text style={styles.sectionHeading}>🔬 Soru Zorluk İndeksi ve Çeldirici (Şık) Analizi</Text>
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
-                      {(examStats.lessonItemAnalyses || []).map((la: any) => (
-                        <TouchableOpacity
-                          key={la.dersAdi}
-                          style={[
-                            styles.classFilterChip,
-                            selectedQuestionLesson === la.dersAdi && styles.classFilterChipActive,
-                          ]}
-                          onPress={() => setSelectedQuestionLesson(la.dersAdi)}
-                        >
-                          <Text
-                            style={[
-                              styles.classFilterText,
-                              selectedQuestionLesson === la.dersAdi && { color: '#FFF' },
-                            ]}
-                          >
-                            {la.dersAdi}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
-                    </ScrollView>
+                              {/* D / Y / Net Mini Rozetleri */}
+                              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 10 }}>
+                                <View style={{ flex: 1, backgroundColor: '#DCFCE7', paddingVertical: 5, paddingHorizontal: 6, borderRadius: 6, alignItems: 'center' }}>
+                                  <Text style={{ fontSize: 9, fontWeight: '700', color: '#166534' }}>ORT. DOĞRU</Text>
+                                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#15803D' }}>{la.ortalamaDogru}</Text>
+                                </View>
+                                <View style={{ flex: 1, backgroundColor: '#FEE2E2', paddingVertical: 5, paddingHorizontal: 6, borderRadius: 6, alignItems: 'center' }}>
+                                  <Text style={{ fontSize: 9, fontWeight: '700', color: '#991B1B' }}>ORT. YANLIŞ</Text>
+                                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#DC2626' }}>{la.ortalamaYanlis}</Text>
+                                </View>
+                                <View style={{ flex: 1, backgroundColor: '#DBEAFE', paddingVertical: 5, paddingHorizontal: 6, borderRadius: 6, alignItems: 'center' }}>
+                                  <Text style={{ fontSize: 9, fontWeight: '700', color: '#1E40AF' }}>ORT. NET</Text>
+                                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#1D4ED8' }}>{la.ortalamaNet}</Text>
+                                </View>
+                              </View>
 
-                    {(
-                      examStats.lessonItemAnalyses?.find((x: any) => x.dersAdi === selectedQuestionLesson)?.sorular ||
-                      examStats.lessonItemAnalyses?.[0]?.sorular ||
-                      []
-                    ).map((q: any) => {
-                      const getOptCount = (secMap: any, optKey: string) => {
-                        if (!secMap) return 0;
-                        const upper = optKey.toUpperCase();
-                        const lower = optKey.toLowerCase();
-                        return Number(secMap[upper] ?? secMap[lower] ?? 0);
-                      };
+                              {/* İlerleme Çubuğu */}
+                              <View style={{ height: 8, backgroundColor: '#E2E8F0', borderRadius: 999, overflow: 'hidden' }}>
+                                <View
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, rate))}%`,
+                                    height: '100%',
+                                    backgroundColor: accent,
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </View>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </View>
 
-                      const getEmptyCount = (secMap: any) => {
-                        if (!secMap) return 0;
-                        return Number(secMap.Bos ?? secMap.bos ?? secMap.BOS ?? 0);
-                      };
+                    {/* 4. Sınıf / Şube Karşılaştırmalı Başarı Analizi */}
+                    <View
+                      style={{
+                        backgroundColor: '#FFFFFF',
+                        borderRadius: 16,
+                        padding: 18,
+                        borderWidth: 1,
+                        borderColor: '#E2E8F0',
+                        shadowColor: '#0F172A',
+                        shadowOpacity: 0.04,
+                        shadowRadius: 8,
+                        shadowOffset: { width: 0, height: 3 },
+                      }}
+                    >
+                      <View style={{ marginBottom: 14 }}>
+                        <Text style={{ fontSize: 16, fontWeight: '900', color: '#0F172A' }}>
+                          🏫 Sınıf / Şube Karşılaştırmalı Başarı Sıralaması
+                        </Text>
+                        <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                          Şubelerin ortalama net, puan ve şube birincisi karşılaştırması
+                        </Text>
+                      </View>
 
-                      const correctKey = String(q.dogruCevapA || '').toUpperCase().trim();
-                      const optionsList = ['A', 'B', 'C', 'D', 'E'];
-                      const optCounts: Record<string, number> = {};
-                      let sumOptions = 0;
-                      optionsList.forEach((opt) => {
-                        const c = getOptCount(q.secenekDagilimi, opt);
-                        optCounts[opt] = c;
-                        sumOptions += c;
-                      });
-                      const countBos = getEmptyCount(q.secenekDagilimi) || (Number(q.bosSayisi) || 0);
+                      <View style={{ gap: 10 }}>
+                        {(examStats.classComparisons || []).map((cc: any, i: number) => {
+                          const pct = Math.min(100, Math.max(4, Math.round((Number(cc.ortalamaPuan || 0) / 500) * 100)));
+                          const rankMedal = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `#${i + 1}`;
+                          const isTop3 = i < 3;
+                          const barColor = i === 0 ? '#F59E0B' : i === 1 ? '#6366F1' : i === 2 ? '#10B981' : '#3B82F6';
 
-                      const totalStudents = Math.max(
-                        (Number(q.dogruSayisi) || 0) + (Number(q.yanlisSayisi) || 0) + (Number(q.bosSayisi) || 0),
-                        sumOptions + countBos
-                      );
+                          return (
+                            <View
+                              key={i}
+                              style={{
+                                backgroundColor: isTop3 ? '#F8FAFC' : '#FFFFFF',
+                                borderRadius: 12,
+                                padding: 12,
+                                borderWidth: 1,
+                                borderColor: i === 0 ? '#FCD34D' : '#E2E8F0',
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                  <View
+                                    style={{
+                                      width: 32,
+                                      height: 32,
+                                      borderRadius: 8,
+                                      backgroundColor: i === 0 ? '#FEF3C7' : '#EFF6FF',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderWidth: 1,
+                                      borderColor: i === 0 ? '#FDE68A' : '#BFDBFE',
+                                    }}
+                                  >
+                                    <Text style={{ fontSize: isTop3 ? 16 : 12, fontWeight: '900', color: '#1E3A8A' }}>
+                                      {rankMedal}
+                                    </Text>
+                                  </View>
+                                  <View>
+                                    <Text style={{ fontSize: 14, fontWeight: '900', color: '#0F172A' }}>
+                                      {cc.sinif} Şubesi
+                                    </Text>
+                                    <Text style={{ fontSize: 11, fontWeight: '600', color: '#64748B' }}>
+                                      👥 {cc.katilimciSayisi} Öğrenci Katıldı
+                                    </Text>
+                                  </View>
+                                </View>
 
-                      const pctDogru = totalStudents > 0 ? Math.round(((Number(q.dogruSayisi) || 0) * 1000) / totalStudents) / 10 : (Number(q.dogruYuzdesi) || 0);
-                      const pctYanlis = totalStudents > 0 ? Math.round(((Number(q.yanlisSayisi) || 0) * 1000) / totalStudents) / 10 : 0;
-                      const pctBos = totalStudents > 0 ? Math.round((countBos * 1000) / totalStudents) / 10 : 0;
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                  <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: '#BFDBFE', alignItems: 'center' }}>
+                                    <Text style={{ fontSize: 9, fontWeight: '800', color: '#1D4ED8' }}>ORT. NET</Text>
+                                    <Text style={{ fontSize: 13, fontWeight: '900', color: '#1E3A8A' }}>{cc.ortalamaNet}</Text>
+                                  </View>
+                                  <View style={{ backgroundColor: '#F5F3FF', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: '#DDD6FE', alignItems: 'center' }}>
+                                    <Text style={{ fontSize: 9, fontWeight: '800', color: '#6D28D9' }}>ORT. PUAN</Text>
+                                    <Text style={{ fontSize: 13, fontWeight: '900', color: '#5B21B6' }}>{cc.ortalamaPuan}</Text>
+                                  </View>
+                                </View>
+                              </View>
 
-                      // En Güçlü Çeldirici (Doğru cevap dışındaki en çok işaretlenen şık)
-                      let topDistractorKey = '';
-                      let topDistractorCount = 0;
-                      optionsList.forEach((opt) => {
-                        if (opt !== correctKey) {
-                          const count = optCounts[opt];
-                          if (count > topDistractorCount) {
-                            topDistractorCount = count;
-                            topDistractorKey = opt;
-                          }
-                        }
-                      });
+                              {/* Şube Başarı Çubuğu */}
+                              <View style={{ height: 9, backgroundColor: '#E2E8F0', borderRadius: 999, overflow: 'hidden', marginBottom: 8 }}>
+                                <View
+                                  style={{
+                                    width: `${pct}%`,
+                                    height: '100%',
+                                    backgroundColor: barColor,
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </View>
 
-                      const diffBg = pctDogru >= 75 ? '#DCFCE7' : pctDogru >= 45 ? '#FEF3C7' : '#FEE2E2';
-                      const diffColor = pctDogru >= 75 ? '#15803D' : pctDogru >= 45 ? '#B45309' : '#DC2626';
+                              {/* Şube Birincisi Rozeti */}
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#FFFBEB', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#FDE68A' }}>
+                                  <Text style={{ fontSize: 11 }}>🏆</Text>
+                                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#92400E' }}>
+                                    Şube Birincisi: <Text style={{ fontWeight: '900', color: '#78350F' }}>{cc.birinciOgrenci}</Text>
+                                  </Text>
+                                </View>
+                                <Text style={{ fontSize: 10, fontWeight: '700', color: '#64748B' }}>
+                                  Puan Dilimi: %{pct}
+                                </Text>
+                              </View>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </View>
 
+                    {/* 5. Sınav Türüne Göre Son Sınavların Karşılaştırmalı Gelişimi */}
+                    {Array.isArray(examStats.recentSameTypeExams) && examStats.recentSameTypeExams.length > 0 && (() => {
+                      const sameTypeList = examStats.recentSameTypeExams;
+                      const examTypeLbl = String(examStats?.exam?.sinavTuru || activeExamObj?.sinavTuru || 'SERBEST').toUpperCase();
+                      const maxAvgNet = Math.max(1, ...sameTypeList.map((x: any) => Number(x.averageNet || 0)));
                       return (
                         <View
-                          key={q.soruNo}
                           style={{
                             backgroundColor: '#FFFFFF',
                             borderRadius: 12,
                             padding: 14,
-                            marginBottom: 12,
                             borderWidth: 1,
                             borderColor: '#E2E8F0',
-                            shadowColor: '#000',
-                            shadowOffset: { width: 0, height: 1 },
-                            shadowOpacity: 0.05,
-                            shadowRadius: 3,
-                            elevation: 1,
                           }}
                         >
-                          {/* Üst Başlık Satırı */}
-                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 200 }}>
-                              <View style={{ backgroundColor: '#EEF2FF', paddingHorizontal: 9, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#C7D2FE' }}>
-                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#4F46E5' }}>Soru #{q.soruNo}</Text>
-                              </View>
-                              <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A', flex: 1 }} numberOfLines={1}>
-                                {q.konuAdi || `Soru #${q.soruNo}`}
-                              </Text>
-                            </View>
-
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                              <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#86EFAC' }}>
-                                <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#166534' }}>
-                                  Cevap: {correctKey || '-'}
-                                </Text>
-                              </View>
-                              <View style={{ backgroundColor: diffBg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: diffColor + '40' }}>
-                                <Text style={{ fontSize: 11.5, fontWeight: '800', color: diffColor }}>
-                                  %{pctDogru} ({q.zorlukDuzeyi})
-                                </Text>
-                              </View>
-                            </View>
-                          </View>
-
-                          {q.kazanimAciklamasi ? (
-                            <Text style={{ fontSize: 11.5, color: '#64748B', marginBottom: 8, fontStyle: 'italic' }}>
-                              🎯 {q.kazanimAciklamasi}
-                            </Text>
-                          ) : null}
-
-                          {/* 📊 Segmented Genel Başarı Çubuğu (Doğru / Yanlış / Boş) */}
-                          <View style={{ marginVertical: 6 }}>
-                            <View style={{ height: 14, backgroundColor: '#E2E8F0', borderRadius: 7, overflow: 'hidden', flexDirection: 'row' }}>
-                              {pctDogru > 0 && (
-                                <View style={{ width: `${pctDogru}%`, backgroundColor: '#10B981' }} />
-                              )}
-                              {pctYanlis > 0 && (
-                                <View style={{ width: `${pctYanlis}%`, backgroundColor: '#EF4444' }} />
-                              )}
-                              {pctBos > 0 && (
-                                <View style={{ width: `${pctBos}%`, backgroundColor: '#94A3B8' }} />
-                              )}
-                            </View>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 5, flexWrap: 'wrap', gap: 6 }}>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
-                                  ✅ Doğru: {q.dogruSayisi} (%{pctDogru})
-                                </Text>
-                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>
-                                  ❌ Yanlış: {q.yanlisSayisi} (%{pctYanlis})
-                                </Text>
-                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#64748B' }}>
-                                  ⚪ Boş: {countBos} (%{pctBos})
-                                </Text>
-                              </View>
-                              <Text style={{ fontSize: 11, fontWeight: '600', color: '#475569' }}>
-                                Toplam: {totalStudents} öğrenci
-                              </Text>
-                            </View>
-                          </View>
-
-                          {/* 🔬 Şık Dağılımı ve Çeldirici Grafiği */}
-                          <View
-                            style={{
-                              marginTop: 10,
-                              backgroundColor: '#F8FAFC',
-                              borderRadius: 10,
-                              padding: 10,
-                              borderWidth: 1,
-                              borderColor: '#E2E8F0',
-                            }}
-                          >
-                            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 4 }}>
-                              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#334155' }}>
-                                📊 Şık İşaretlenme Dağılımı ve Çeldirici Grafiği:
-                              </Text>
-                              {topDistractorKey && topDistractorCount > 0 ? (
-                                <View style={{ backgroundColor: '#FEF2F2', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: '#FCA5A5' }}>
-                                  <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#DC2626' }}>
-                                    ⚠️ En Güçlü Çeldirici: {topDistractorKey} ({topDistractorCount} öğr. - %{totalStudents > 0 ? Math.round((topDistractorCount * 1000) / totalStudents) / 10 : 0})
-                                  </Text>
-                                </View>
-                              ) : null}
-                            </View>
-
-                            <View style={{ gap: 6 }}>
-                              {optionsList.map((opt) => {
-                                const count = optCounts[opt];
-                                const optPct = totalStudents > 0 ? Math.round((count * 1000) / totalStudents) / 10 : 0;
-                                const isCorrect = opt === correctKey;
-                                const isTopDistractor = !isCorrect && opt === topDistractorKey && count > 0;
-
-                                const barColor = isCorrect
-                                  ? '#10B981'
-                                  : isTopDistractor
-                                  ? '#F43F5E'
-                                  : count > 0
-                                  ? '#6366F1'
-                                  : '#CBD5E1';
-
-                                return (
-                                  <View
-                                    key={opt}
-                                    style={{
-                                      flexDirection: 'row',
-                                      alignItems: 'center',
-                                      gap: 8,
-                                      backgroundColor: isCorrect ? '#F0FDF4' : isTopDistractor ? '#FFF1F2' : '#FFFFFF',
-                                      paddingVertical: 5,
-                                      paddingHorizontal: 8,
-                                      borderRadius: 8,
-                                      borderWidth: 1,
-                                      borderColor: isCorrect ? '#BBF7D0' : isTopDistractor ? '#FECDD3' : '#E2E8F0',
-                                    }}
-                                  >
-                                    {/* Şık Harfi Rozeti */}
-                                    <View
-                                      style={{
-                                        width: 26,
-                                        height: 26,
-                                        borderRadius: 13,
-                                        backgroundColor: isCorrect ? '#16A34A' : isTopDistractor ? '#E11D48' : '#F1F5F9',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        borderWidth: 1,
-                                        borderColor: isCorrect ? '#15803D' : isTopDistractor ? '#BE123C' : '#CBD5E1',
-                                      }}
-                                    >
-                                      <Text
-                                        style={{
-                                          fontSize: 12,
-                                          fontWeight: '900',
-                                          color: isCorrect || isTopDistractor ? '#FFFFFF' : '#334155',
-                                        }}
-                                      >
-                                        {opt}
-                                      </Text>
-                                    </View>
-
-                                    {/* Görsel İlerleme Çubuğu */}
-                                    <View
-                                      style={{
-                                        flex: 1,
-                                        height: 14,
-                                        backgroundColor: '#F1F5F9',
-                                        borderRadius: 7,
-                                        overflow: 'hidden',
-                                        borderWidth: 0.5,
-                                        borderColor: '#E2E8F0',
-                                      }}
-                                    >
-                                      <View
-                                        style={{
-                                          width: `${Math.min(100, Math.max(optPct, count > 0 ? 3 : 0))}%`,
-                                          height: '100%',
-                                          backgroundColor: barColor,
-                                          borderRadius: 7,
-                                        }}
-                                      />
-                                    </View>
-
-                                    {/* Sayı ve Yüzde Değeri */}
-                                    <View style={{ minWidth: 95, alignItems: 'flex-end' }}>
-                                      <Text
-                                        style={{
-                                          fontSize: 11.5,
-                                          fontWeight: isCorrect || isTopDistractor ? '800' : '700',
-                                          color: isCorrect ? '#15803D' : isTopDistractor ? '#BE123C' : '#334155',
-                                        }}
-                                      >
-                                        {count} öğr. (%{optPct})
-                                      </Text>
-                                    </View>
-
-                                    {/* Etiket */}
-                                    <View style={{ width: 85, alignItems: 'flex-start' }}>
-                                      {isCorrect ? (
-                                        <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 4 }}>
-                                          <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#166534' }}>✓ Doğru</Text>
-                                        </View>
-                                      ) : isTopDistractor ? (
-                                        <View style={{ backgroundColor: '#FEE2E2', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 4 }}>
-                                          <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#DC2626' }}>⚠️ Çeldirici</Text>
-                                        </View>
-                                      ) : null}
-                                    </View>
-                                  </View>
-                                );
-                              })}
-
-                              {/* Boş Bırakanlar Çubuğu */}
-                              <View
-                                style={{
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                  backgroundColor: '#FFFFFF',
-                                  paddingVertical: 5,
-                                  paddingHorizontal: 8,
-                                  borderRadius: 8,
-                                  borderWidth: 1,
-                                  borderColor: '#E2E8F0',
-                                }}
-                              >
+                          <Text style={{ fontSize: 14, fontWeight: '900', color: '#0F172A', marginBottom: 4 }}>
+                            📈 Son {examTypeLbl} Sınavları Okul/Şube Karşılaştırması ({sameTypeList.length} Sınav)
+                          </Text>
+                          <Text style={{ fontSize: 11.5, color: '#64748B', marginBottom: 10 }}>
+                            Aynı sınav türündeki son sınavların ortalama net, ortalama puan ve en yüksek puan gelişimi.
+                          </Text>
+                          <View style={{ gap: 8 }}>
+                            {sameTypeList.map((se: any, seIdx: number) => {
+                              const pctW = Math.max(4, Math.min(100, Math.round((Number(se.averageNet || 0) / maxAvgNet) * 100)));
+                              const isCur = Boolean(se.isCurrentExam);
+                              return (
                                 <View
+                                  key={se.sinavId || seIdx}
                                   style={{
-                                    width: 26,
-                                    height: 26,
-                                    borderRadius: 13,
-                                    backgroundColor: '#F1F5F9',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
+                                    backgroundColor: isCur ? '#EEF2FF' : '#F8FAFC',
                                     borderWidth: 1,
-                                    borderColor: '#CBD5E1',
+                                    borderColor: isCur ? '#A5B4FC' : '#E2E8F0',
+                                    borderRadius: 8,
+                                    padding: 10,
                                   }}
                                 >
-                                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#64748B' }}>Boş</Text>
+                                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                                    <Text style={{ fontSize: 12, fontWeight: '800', color: isCur ? '#3730A3' : '#0F172A' }}>
+                                      {isCur ? '★ ' : ''}{se.sinavAdi} ({se.uygulamaTarihi ? new Date(se.uygulamaTarihi).toLocaleDateString('tr-TR') : '-'})
+                                    </Text>
+                                    <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>
+                                      👥 {se.participantCount ?? 0} Öğr. · 🎯 Ort. Net: <Text style={{ color: '#1D4ED8', fontWeight: '900' }}>{se.averageNet ?? 0}</Text> · 📊 Ort. Puan: <Text style={{ color: '#7C3AED', fontWeight: '900' }}>{se.averageScore ?? 0}</Text> · 🏆 Maks: <Text style={{ color: '#059669', fontWeight: '900' }}>{se.maxScore ?? 0}</Text>
+                                    </Text>
+                                  </View>
+                                  <View style={{ height: 8, backgroundColor: '#E2E8F0', borderRadius: 4, overflow: 'hidden' }}>
+                                    <View style={{ width: `${pctW}%`, height: '100%', backgroundColor: isCur ? '#4F46E5' : '#3B82F6', borderRadius: 4 }} />
+                                  </View>
                                 </View>
-                                <View
-                                  style={{
-                                    flex: 1,
-                                    height: 12,
-                                    backgroundColor: '#F1F5F9',
-                                    borderRadius: 6,
-                                    overflow: 'hidden',
-                                    borderWidth: 0.5,
-                                    borderColor: '#E2E8F0',
-                                  }}
-                                >
-                                  <View
-                                    style={{
-                                      width: `${Math.min(100, Math.max(pctBos, countBos > 0 ? 3 : 0))}%`,
-                                      height: '100%',
-                                      backgroundColor: '#94A3B8',
-                                      borderRadius: 6,
-                                    }}
-                                  />
-                                </View>
-                                <View style={{ minWidth: 95, alignItems: 'flex-end' }}>
-                                  <Text style={{ fontSize: 11, fontWeight: '600', color: '#64748B' }}>
-                                    {countBos} öğr. (%{pctBos})
-                                  </Text>
-                                </View>
-                                <View style={{ width: 85 }} />
-                              </View>
-                            </View>
+                              );
+                            })}
                           </View>
                         </View>
                       );
-                    })}
+                    })()}
                   </View>
-                </View>
+                )
+              ) : analyticsTab === 'questions' ? (
+                /* C. SORU ZORLUK İNDEKSİ, ÇELDİRİCİ & KONU-KAZANIM ANALİZİ */
+                !examStats ? (
+                  actionLoading ? (
+                    <View style={{ padding: 40, alignItems: 'center', backgroundColor: '#FFFFFF', borderRadius: 12, borderWidth: 1, borderColor: '#E2E8F0', marginVertical: 12 }}>
+                      <ActivityIndicator size="large" color="#2563EB" />
+                      <Text style={{ marginTop: 12, fontSize: 14, fontWeight: '700', color: '#334155' }}>
+                        🔬 Soru ve Çeldirici Analizleri Hesaplanıyor...
+                      </Text>
+                      <Text style={{ marginTop: 4, fontSize: 12, color: '#64748B' }}>
+                        Şık işaretlenme dağılımları ve konu/kazanım verileri getiriliyor.
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={{ padding: 26, alignItems: 'center', backgroundColor: '#FEF2F2', borderRadius: 12, borderWidth: 1, borderColor: '#FCA5A5', marginVertical: 12 }}>
+                      <Text style={{ fontSize: 16, fontWeight: '800', color: '#DC2626', marginBottom: 6 }}>
+                        ⚠️ Soru Analizleri Yüklenemedi
+                      </Text>
+                      <Text style={{ fontSize: 13, color: '#7F1D1D', textAlign: 'center', marginBottom: 14 }}>
+                        Soru zorluk indeksleri ve şık işaretlenme verileri sunucudan alınamadı.
+                      </Text>
+                      <TouchableOpacity
+                        style={{ backgroundColor: '#2563EB', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8 }}
+                        onPress={() => loadExamAnalyticsAndResults(selectedExamId)}
+                      >
+                        <Text style={{ color: '#FFF', fontWeight: '800', fontSize: 13 }}>🔄 Yeniden Getir / Hesapla</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )
+                ) : (
+                  <View>
+                    {/* 1. En Çok Fire Verilen Konu ve Kazanımlar */}
+                    {/* 🏫 Şube / Sınıf Filtre Çubuğu (Şubeye Özel Çeldirici & Kazanım Analizi) */}
+                    <View
+                      style={{
+                        backgroundColor: '#FFFFFF',
+                        borderRadius: 12,
+                        padding: 12,
+                        marginBottom: 12,
+                        borderWidth: 1,
+                        borderColor: '#E2E8F0',
+                        shadowColor: '#000',
+                        shadowOffset: { width: 0, height: 1 },
+                        shadowOpacity: 0.05,
+                        shadowRadius: 2,
+                        elevation: 1,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Ionicons name="filter" size={16} color="#2563EB" />
+                          <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
+                            🏫 Şube / Sınıf Filtresi (Şubeye Özel Çeldirici Analizi):
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <TouchableOpacity
+                            style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5', paddingHorizontal: 10, paddingVertical: 4 }]}
+                            onPress={() => printOptikQuestionsPdf(activeExamObj, examStats, analyticsClassFilter)}
+                          >
+                            <Text style={[styles.smallActionBtnText, { color: '#DC2626', fontSize: 11 }]}>
+                              🖨️ Soru & Çeldirici Analizini PDF Al
+                            </Text>
+                          </TouchableOpacity>
+                          <View
+                            style={{
+                              backgroundColor: analyticsClassFilter === 'ALL' ? '#F1F5F9' : '#EFF6FF',
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: analyticsClassFilter === 'ALL' ? '#CBD5E1' : '#BFDBFE',
+                          }}
+                        >
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: analyticsClassFilter === 'ALL' ? '#475569' : '#1D4ED8' }}>
+                            {analyticsClassFilter === 'ALL'
+                              ? `Tüm Okul (${examStats?.schoolSummary?.participantCount || 0} Öğrenci)`
+                              : `${analyticsClassFilter} Şubesi (${examStats?.schoolSummary?.participantCount || 0} Öğrenci)`}
+                          </Text>
+                        </View>
+                        </View>
+                      </View>
+
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row' }}>
+                        <TouchableOpacity
+                          style={[
+                            styles.classFilterChip,
+                            analyticsClassFilter === 'ALL' && styles.classFilterChipActive,
+                          ]}
+                          onPress={() => loadStatisticsForClass(selectedExamId, 'ALL')}
+                        >
+                          <Text
+                            style={[
+                              styles.classFilterText,
+                              analyticsClassFilter === 'ALL' && { color: '#FFF' },
+                            ]}
+                          >
+                            🏫 Tüm Şubeler ({examResults.length || examStats?.schoolSummary?.totalSchoolStudents || 0})
+                          </Text>
+                        </TouchableOpacity>
+
+                        {allAvailableClasses.map((cls: string) => {
+                          const isAct = analyticsClassFilter === cls;
+                          const clsCount = examResults.filter((x: any) => x.sinif === cls).length;
+                          return (
+                            <TouchableOpacity
+                              key={cls}
+                              style={[
+                                styles.classFilterChip,
+                                isAct && styles.classFilterChipActive,
+                              ]}
+                              onPress={() => loadStatisticsForClass(selectedExamId, cls)}
+                            >
+                              <Text
+                                style={[
+                                  styles.classFilterText,
+                                  isAct && { color: '#FFF' },
+                                ]}
+                              >
+                                {cls} {clsCount > 0 ? `(${clsCount})` : ''}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+
+                      {statsLoading && (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 8 }}>
+                          <ActivityIndicator size="small" color="#2563EB" />
+                          <Text style={{ fontSize: 12, color: '#64748B', fontWeight: '600' }}>
+                            {analyticsClassFilter} şubesi için çeldiriciler ve soru zorlukları hesaplanıyor...
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+
+                    {/* 1. En Çok Fire Verilen Konu ve Kazanımlar */}
+                    <View style={styles.examCard}>
+                      <Text style={styles.sectionHeading}>
+                        🎯 Konu & Kazanım Başarı Özeti {analyticsClassFilter !== 'ALL' ? `(${analyticsClassFilter} Şubesi)` : '(Tüm Şubeler)'}
+                      </Text>
+                      {(examStats.topicSummaries || []).length === 0 ? (
+                        <Text style={{ fontSize: 12, color: '#64748B' }}>
+                          Bu sınav için henüz konu/kazanım eşleştirmesi girilmemiştir.
+                        </Text>
+                      ) : (
+                        (examStats.topicSummaries || []).map((t: any, i: number) => (
+                          <View key={i} style={styles.kazanimRowCard}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.kazanimTopicTitle}>
+                                [{t.dersAdi}] {t.konuAdi}
+                              </Text>
+                              {t.kazanimAciklamasi ? (
+                                <Text style={styles.kazanimDescText}>{t.kazanimAciklamasi}</Text>
+                              ) : null}
+                              <Text style={styles.kazanimCountsText}>
+                                Doğru: {t.toplamDogru} · Yanlış: {t.toplamYanlis} · Boş: {t.toplamBos}
+                              </Text>
+                            </View>
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor:
+                                    t.basariYuzdesi >= 75 ? '#DCFCE7' : t.basariYuzdesi >= 50 ? '#FEF3C7' : '#FEE2E2',
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.badgeText,
+                                  {
+                                    color:
+                                      t.basariYuzdesi >= 75 ? '#15803D' : t.basariYuzdesi >= 50 ? '#B45309' : '#DC2626',
+                                  },
+                                ]}
+                              >
+                                %{t.basariYuzdesi} · {t.durum}
+                              </Text>
+                            </View>
+                          </View>
+                        ))
+                      )}
+                    </View>
+
+                    {/* 2. Ders Ders Soru Zorluk ve Şık (Çeldirici) Dağılımı */}
+                    <View style={styles.examCard}>
+                      <Text style={styles.sectionHeading}>🔬 Soru Zorluk İndeksi ve Çeldirici (Şık) Analizi {analyticsClassFilter !== 'ALL' ? `(${analyticsClassFilter} Şubesi)` : '(Tüm Şubeler)'}</Text>
+                      {(() => {
+                        const activeLesson = selectedQuestionLesson || examStats.lessonItemAnalyses?.[0]?.dersAdi || '';
+                        return (
+                          <>
+                            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
+                              {(examStats.lessonItemAnalyses || []).map((la: any) => {
+                                const isSelected = activeLesson === la.dersAdi;
+                                return (
+                                  <TouchableOpacity
+                                    key={la.dersAdi}
+                                    style={[
+                                      styles.classFilterChip,
+                                      isSelected && styles.classFilterChipActive,
+                                    ]}
+                                    onPress={() => setSelectedQuestionLesson(la.dersAdi)}
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.classFilterText,
+                                        isSelected && { color: '#FFF' },
+                                      ]}
+                                    >
+                                      {la.dersAdi}
+                                    </Text>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </ScrollView>
+
+                            {(
+                              examStats.lessonItemAnalyses?.find((x: any) => x.dersAdi === activeLesson)?.sorular ||
+                              examStats.lessonItemAnalyses?.[0]?.sorular ||
+                              []
+                            ).map((q: any) => {
+                              const getOptCount = (secMap: any, optKey: string) => {
+                                if (!secMap) return 0;
+                                const upper = optKey.toUpperCase();
+                                const lower = optKey.toLowerCase();
+                                return Number(secMap[upper] ?? secMap[lower] ?? 0);
+                              };
+
+                              const getEmptyCount = (secMap: any) => {
+                                if (!secMap) return 0;
+                                return Number(secMap.Bos ?? secMap.bos ?? secMap.BOS ?? 0);
+                              };
+
+                              const correctKey = String(q.dogruCevapA || '').toUpperCase().trim();
+                              const optionsList = ['A', 'B', 'C', 'D', 'E'];
+                              const optCounts: Record<string, number> = {};
+                              let sumOptions = 0;
+                              optionsList.forEach((opt) => {
+                                const c = getOptCount(q.secenekDagilimi, opt);
+                                optCounts[opt] = c;
+                                sumOptions += c;
+                              });
+                              const countBos = getEmptyCount(q.secenekDagilimi) || (Number(q.bosSayisi) || 0);
+
+                              const totalStudents = Math.max(
+                                (Number(q.dogruSayisi) || 0) + (Number(q.yanlisSayisi) || 0) + (Number(q.bosSayisi) || 0),
+                                sumOptions + countBos
+                              );
+
+                              const pctDogru = totalStudents > 0 ? Math.round(((Number(q.dogruSayisi) || 0) * 1000) / totalStudents) / 10 : (Number(q.dogruYuzdesi) || 0);
+                              const pctYanlis = totalStudents > 0 ? Math.round(((Number(q.yanlisSayisi) || 0) * 1000) / totalStudents) / 10 : 0;
+                              const pctBos = totalStudents > 0 ? Math.round((countBos * 1000) / totalStudents) / 10 : 0;
+
+                              // En Güçlü Çeldirici (Doğru cevap dışındaki en çok işaretlenen şık)
+                              let topDistractorKey = '';
+                              let topDistractorCount = 0;
+                              optionsList.forEach((opt) => {
+                                if (opt !== correctKey) {
+                                  const count = optCounts[opt];
+                                  if (count > topDistractorCount) {
+                                    topDistractorCount = count;
+                                    topDistractorKey = opt;
+                                  }
+                                }
+                              });
+
+                              const diffBg = pctDogru >= 75 ? '#DCFCE7' : pctDogru >= 45 ? '#FEF3C7' : '#FEE2E2';
+                              const diffColor = pctDogru >= 75 ? '#15803D' : pctDogru >= 45 ? '#B45309' : '#DC2626';
+
+                              return (
+                                <View
+                                  key={q.soruNo}
+                                  style={{
+                                    backgroundColor: '#FFFFFF',
+                                    borderRadius: 12,
+                                    padding: 14,
+                                    marginBottom: 12,
+                                    borderWidth: 1,
+                                    borderColor: '#E2E8F0',
+                                    shadowColor: '#000',
+                                    shadowOffset: { width: 0, height: 1 },
+                                    shadowOpacity: 0.05,
+                                    shadowRadius: 3,
+                                    elevation: 1,
+                                  }}
+                                >
+                                  {/* Üst Başlık Satırı */}
+                                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 200 }}>
+                                      <View style={{ backgroundColor: '#EEF2FF', paddingHorizontal: 9, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#C7D2FE' }}>
+                                        <Text style={{ fontSize: 12, fontWeight: '800', color: '#4F46E5' }}>Soru #{q.soruNo}</Text>
+                                      </View>
+                                      <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A', flex: 1 }} numberOfLines={1}>
+                                        {q.konuAdi || `Soru #${q.soruNo}`}
+                                      </Text>
+                                    </View>
+
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#86EFAC' }}>
+                                        <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#166534' }}>
+                                          Cevap: {correctKey || '-'}
+                                        </Text>
+                                      </View>
+                                      <View style={{ backgroundColor: diffBg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: diffColor }}>
+                                        <Text style={{ fontSize: 11.5, fontWeight: '800', color: diffColor }}>
+                                          %{pctDogru} ({q.zorlukDuzeyi})
+                                        </Text>
+                                      </View>
+                                    </View>
+                                  </View>
+
+                                  {q.kazanimAciklamasi ? (
+                                    <Text style={{ fontSize: 11.5, color: '#64748B', marginBottom: 8, fontStyle: 'italic' }}>
+                                      🎯 {q.kazanimAciklamasi}
+                                    </Text>
+                                  ) : null}
+
+                                  {/* 📊 Segmented Genel Başarı Çubuğu (Doğru / Yanlış / Boş) */}
+                                  <View style={{ marginVertical: 6 }}>
+                                    <View style={{ height: 14, backgroundColor: '#E2E8F0', borderRadius: 7, overflow: 'hidden', flexDirection: 'row' }}>
+                                      {pctDogru > 0 && (
+                                        <View style={{ width: `${pctDogru}%`, backgroundColor: '#10B981' }} />
+                                      )}
+                                      {pctYanlis > 0 && (
+                                        <View style={{ width: `${pctYanlis}%`, backgroundColor: '#EF4444' }} />
+                                      )}
+                                      {pctBos > 0 && (
+                                        <View style={{ width: `${pctBos}%`, backgroundColor: '#94A3B8' }} />
+                                      )}
+                                    </View>
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 5, flexWrap: 'wrap', gap: 6 }}>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#15803D' }}>
+                                          ✅ Doğru: {q.dogruSayisi} (%{pctDogru})
+                                        </Text>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>
+                                          ❌ Yanlış: {q.yanlisSayisi} (%{pctYanlis})
+                                        </Text>
+                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#64748B' }}>
+                                          ⚪ Boş: {countBos} (%{pctBos})
+                                        </Text>
+                                      </View>
+                                      <Text style={{ fontSize: 11, fontWeight: '600', color: '#475569' }}>
+                                        Toplam: {totalStudents} öğrenci
+                                      </Text>
+                                    </View>
+                                  </View>
+
+                                  {/* 🔬 Şık Dağılımı ve Çeldirici Grafiği */}
+                                  <View
+                                    style={{
+                                      marginTop: 10,
+                                      backgroundColor: '#F8FAFC',
+                                      borderRadius: 10,
+                                      padding: 10,
+                                      borderWidth: 1,
+                                      borderColor: '#E2E8F0',
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 4 }}>
+                                      <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#334155' }}>
+                                        📊 Şık İşaretlenme Dağılımı ve Çeldirici Grafiği:
+                                      </Text>
+                                      {topDistractorKey && topDistractorCount > 0 ? (
+                                        <View style={{ backgroundColor: '#FEF2F2', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: '#FCA5A5' }}>
+                                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#DC2626' }}>
+                                            ⚠️ {analyticsClassFilter !== 'ALL' ? `${analyticsClassFilter} İçin ` : ''}En Güçlü Çeldirici: {topDistractorKey} ({topDistractorCount} öğr. - %{totalStudents > 0 ? Math.round((topDistractorCount * 1000) / totalStudents) / 10 : 0})
+                                          </Text>
+                                        </View>
+                                      ) : null}
+                                    </View>
+
+                                    <View style={{ gap: 6 }}>
+                                      {optionsList.map((opt) => {
+                                        const count = optCounts[opt];
+                                        const optPct = totalStudents > 0 ? Math.round((count * 1000) / totalStudents) / 10 : 0;
+                                        const isCorrect = opt === correctKey;
+                                        const isTopDistractor = !isCorrect && opt === topDistractorKey && count > 0;
+
+                                        const barColor = isCorrect
+                                          ? '#10B981'
+                                          : isTopDistractor
+                                            ? '#F43F5E'
+                                            : count > 0
+                                              ? '#6366F1'
+                                              : '#CBD5E1';
+
+                                        return (
+                                          <View
+                                            key={opt}
+                                            style={{
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              gap: 8,
+                                              backgroundColor: isCorrect ? '#F0FDF4' : isTopDistractor ? '#FFF1F2' : '#FFFFFF',
+                                              paddingVertical: 5,
+                                              paddingHorizontal: 8,
+                                              borderRadius: 8,
+                                              borderWidth: 1,
+                                              borderColor: isCorrect ? '#BBF7D0' : isTopDistractor ? '#FECDD3' : '#E2E8F0',
+                                            }}
+                                          >
+                                            {/* Şık Harfi Rozeti */}
+                                            <View
+                                              style={{
+                                                width: 26,
+                                                height: 26,
+                                                borderRadius: 13,
+                                                backgroundColor: isCorrect ? '#16A34A' : isTopDistractor ? '#E11D48' : '#F1F5F9',
+                                                alignItems: 'center',
+                                                justifyContent: 'center',
+                                                borderWidth: 1,
+                                                borderColor: isCorrect ? '#15803D' : isTopDistractor ? '#BE123C' : '#CBD5E1',
+                                              }}
+                                            >
+                                              <Text
+                                                style={{
+                                                  fontSize: 12,
+                                                  fontWeight: '900',
+                                                  color: isCorrect || isTopDistractor ? '#FFFFFF' : '#334155',
+                                                }}
+                                              >
+                                                {opt}
+                                              </Text>
+                                            </View>
+
+                                            {/* Görsel İlerleme Çubuğu */}
+                                            <View
+                                              style={{
+                                                flex: 1,
+                                                height: 14,
+                                                backgroundColor: '#F1F5F9',
+                                                borderRadius: 7,
+                                                overflow: 'hidden',
+                                                borderWidth: 0.5,
+                                                borderColor: '#E2E8F0',
+                                              }}
+                                            >
+                                              <View
+                                                style={{
+                                                  width: `${Math.min(100, Math.max(optPct, count > 0 ? 3 : 0))}%`,
+                                                  height: '100%',
+                                                  backgroundColor: barColor,
+                                                  borderRadius: 7,
+                                                }}
+                                              />
+                                            </View>
+
+                                            {/* Sayı ve Yüzde Değeri */}
+                                            <View style={{ minWidth: 95, alignItems: 'flex-end' }}>
+                                              <Text
+                                                style={{
+                                                  fontSize: 11.5,
+                                                  fontWeight: isCorrect || isTopDistractor ? '800' : '700',
+                                                  color: isCorrect ? '#15803D' : isTopDistractor ? '#BE123C' : '#334155',
+                                                }}
+                                              >
+                                                {count} öğr. (%{optPct})
+                                              </Text>
+                                            </View>
+
+                                            {/* Etiket */}
+                                            <View style={{ width: 85, alignItems: 'flex-start' }}>
+                                              {isCorrect ? (
+                                                <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 4 }}>
+                                                  <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#166534' }}>✓ Doğru</Text>
+                                                </View>
+                                              ) : isTopDistractor ? (
+                                                <View style={{ backgroundColor: '#FEE2E2', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 4 }}>
+                                                  <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#DC2626' }}>⚠️ Çeldirici</Text>
+                                                </View>
+                                              ) : null}
+                                            </View>
+                                          </View>
+                                        );
+                                      })}
+
+                                      {/* Boş Bırakanlar Çubuğu */}
+                                      <View
+                                        style={{
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          gap: 8,
+                                          backgroundColor: '#FFFFFF',
+                                          paddingVertical: 5,
+                                          paddingHorizontal: 8,
+                                          borderRadius: 8,
+                                          borderWidth: 1,
+                                          borderColor: '#E2E8F0',
+                                        }}
+                                      >
+                                        <View
+                                          style={{
+                                            width: 26,
+                                            height: 26,
+                                            borderRadius: 13,
+                                            backgroundColor: '#F1F5F9',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderWidth: 1,
+                                            borderColor: '#CBD5E1',
+                                          }}
+                                        >
+                                          <Text style={{ fontSize: 10, fontWeight: '800', color: '#64748B' }}>Boş</Text>
+                                        </View>
+                                        <View
+                                          style={{
+                                            flex: 1,
+                                            height: 12,
+                                            backgroundColor: '#F1F5F9',
+                                            borderRadius: 6,
+                                            overflow: 'hidden',
+                                            borderWidth: 0.5,
+                                            borderColor: '#E2E8F0',
+                                          }}
+                                        >
+                                          <View
+                                            style={{
+                                              width: `${Math.min(100, Math.max(pctBos, countBos > 0 ? 3 : 0))}%`,
+                                              height: '100%',
+                                              backgroundColor: '#94A3B8',
+                                              borderRadius: 6,
+                                            }}
+                                          />
+                                        </View>
+                                        <View style={{ minWidth: 95, alignItems: 'flex-end' }}>
+                                          <Text style={{ fontSize: 11, fontWeight: '600', color: '#64748B' }}>
+                                            {countBos} öğr. (%{pctBos})
+                                          </Text>
+                                        </View>
+                                        <View style={{ width: 85 }} />
+                                      </View>
+                                    </View>
+                                  </View>
+                                </View>
+                              );
+                            })}
+                          </>
+                        );
+                      })()}
+                    </View>
+                  </View>
+                )
               ) : null}
             </>
           )}
@@ -4893,63 +6635,106 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                         YKS (AYT) puanı hesaplanırken öğrencinin seçtiğiniz TYT sınavından aldığı puanın %40'ı ile AYT puanının %60'ı birleştirilir. Öğrenci bağlı TYT sınavına girmemişse aşağıdaki varsayılan TYT taban puanı (100 veya 150 gibi) kullanılır.
                       </Text>
 
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
-                        <TouchableOpacity
-                          onPress={() => setEditingExam((p: any) => ({ ...p, bagliTytSinavId: null }))}
-                          style={{
-                            backgroundColor: !editingExam.bagliTytSinavId ? '#4F46E5' : '#FFFFFF',
-                            borderWidth: 1,
-                            borderColor: !editingExam.bagliTytSinavId ? '#4338CA' : '#CBD5E1',
-                            borderRadius: 6,
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              fontWeight: '700',
-                              color: !editingExam.bagliTytSinavId ? '#FFFFFF' : '#334155',
-                            }}
-                          >
-                            {!editingExam.bagliTytSinavId ? '☑️ ' : '⬜ '}
-                            Bağlı TYT Yok (Varsayılan Taban Puanı Kullan)
-                          </Text>
-                        </TouchableOpacity>
+                      {(() => {
+                        const tytExamsOnly = exams.filter(
+                          (ex: any) => ex.id !== editingExam.id && (ex.sinavTuru || '').toUpperCase() === 'TYT'
+                        );
+                        const selectedTytExam = tytExamsOnly.find((ex: any) => ex.id === editingExam.bagliTytSinavId);
 
-                        {exams
-                          .filter((ex: any) => ex.id !== editingExam.id && (ex.sinavTuru || '').toUpperCase() !== 'AYT')
-                          .map((ex: any) => {
-                            const isLinked = editingExam.bagliTytSinavId === ex.id;
-                            const isTytType = (ex.sinavTuru || '').toUpperCase() === 'TYT';
-                            return (
-                              <TouchableOpacity
-                                key={ex.id}
-                                onPress={() => setEditingExam((p: any) => ({ ...p, bagliTytSinavId: ex.id }))}
+                        return (
+                          <View style={{ marginBottom: 10 }}>
+                            <TouchableOpacity
+                              onPress={() => setTytLinkDropdownOpen((prev) => !prev)}
+                              style={{
+                                flexDirection: 'row',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                backgroundColor: '#FFFFFF',
+                                borderWidth: 1.5,
+                                borderColor: selectedTytExam ? '#2563EB' : '#CBD5E1',
+                                borderRadius: 8,
+                                paddingHorizontal: 12,
+                                paddingVertical: 9,
+                              }}
+                            >
+                              <Text style={{ fontSize: 12, fontWeight: '700', color: selectedTytExam ? '#1D4ED8' : '#334155', flex: 1 }} numberOfLines={1}>
+                                {selectedTytExam
+                                  ? `🏛️ [TYT] ${selectedTytExam.sinavAdi} (${selectedTytExam.participantCount || 0} Öğr.)`
+                                  : 'Bağlı TYT Yok (Varsayılan Taban Puanı Kullan)'}
+                              </Text>
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: '#4338CA', marginLeft: 8 }}>
+                                {tytLinkDropdownOpen ? '▲ Kapat' : `▼ TYT Seç (${tytExamsOnly.length})`}
+                              </Text>
+                            </TouchableOpacity>
+
+                            {tytLinkDropdownOpen && (
+                              <View
                                 style={{
-                                  backgroundColor: isLinked ? '#2563EB' : '#FFFFFF',
+                                  marginTop: 4,
+                                  backgroundColor: '#FFFFFF',
                                   borderWidth: 1,
-                                  borderColor: isLinked ? '#1D4ED8' : isTytType ? '#93C5FD' : '#CBD5E1',
-                                  borderRadius: 6,
-                                  paddingHorizontal: 10,
-                                  paddingVertical: 6,
+                                  borderColor: '#C7D2FE',
+                                  borderRadius: 8,
+                                  maxHeight: 180,
+                                  overflow: 'hidden',
                                 }}
                               >
-                                <Text
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: '700',
-                                    color: isLinked ? '#FFFFFF' : '#1E293B',
-                                  }}
-                                >
-                                  {isLinked ? '☑️ ' : '⬜ '}
-                                  {isTytType ? '🏛️ [TYT] ' : ''}
-                                  {ex.sinavAdi} ({ex.participantCount || 0} Öğr.)
-                                </Text>
-                              </TouchableOpacity>
-                            );
-                          })}
-                      </View>
+                                <ScrollView nestedScrollEnabled={true}>
+                                  <TouchableOpacity
+                                    onPress={() => {
+                                      setEditingExam((p: any) => ({ ...p, bagliTytSinavId: null }));
+                                      setTytLinkDropdownOpen(false);
+                                    }}
+                                    style={{
+                                      paddingHorizontal: 12,
+                                      paddingVertical: 9,
+                                      borderBottomWidth: 1,
+                                      borderBottomColor: '#E2E8F0',
+                                      backgroundColor: !editingExam.bagliTytSinavId ? '#EEF2FF' : '#FFFFFF',
+                                    }}
+                                  >
+                                    <Text style={{ fontSize: 11.5, fontWeight: !editingExam.bagliTytSinavId ? '800' : '600', color: !editingExam.bagliTytSinavId ? '#4338CA' : '#334155' }}>
+                                      {!editingExam.bagliTytSinavId ? '☑️ ' : '⬜ '}
+                                      Bağlı TYT Yok (Varsayılan Taban Puanı Kullan)
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  {tytExamsOnly.length === 0 ? (
+                                    <Text style={{ padding: 10, fontSize: 11, color: '#64748B', fontStyle: 'italic' }}>
+                                      Henüz TYT türünde tanımlı bir sınav bulunmuyor.
+                                    </Text>
+                                  ) : (
+                                    tytExamsOnly.map((ex: any) => {
+                                      const isLinked = editingExam.bagliTytSinavId === ex.id;
+                                      return (
+                                        <TouchableOpacity
+                                          key={ex.id}
+                                          onPress={() => {
+                                            setEditingExam((p: any) => ({ ...p, bagliTytSinavId: ex.id }));
+                                            setTytLinkDropdownOpen(false);
+                                          }}
+                                          style={{
+                                            paddingHorizontal: 12,
+                                            paddingVertical: 9,
+                                            borderBottomWidth: 1,
+                                            borderBottomColor: '#E2E8F0',
+                                            backgroundColor: isLinked ? '#EFF6FF' : '#FFFFFF',
+                                          }}
+                                        >
+                                          <Text style={{ fontSize: 11.5, fontWeight: isLinked ? '800' : '600', color: isLinked ? '#1D4ED8' : '#1E293B' }}>
+                                            {isLinked ? '☑️ ' : '⬜ '}
+                                            🏛️ [TYT] {ex.sinavAdi} · {ex.uygulamaTarihi ? new Date(ex.uygulamaTarihi).toLocaleDateString('tr-TR') : ''} ({ex.participantCount || 0} Öğr.)
+                                          </Text>
+                                        </TouchableOpacity>
+                                      );
+                                    })
+                                  )}
+                                </ScrollView>
+                              </View>
+                            )}
+                          </View>
+                        );
+                      })()}
 
                       <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                         <Text style={{ fontSize: 11, fontWeight: '800', color: '#312E81' }}>
@@ -5104,7 +6889,10 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
               </View>
 
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, flexWrap: 'wrap', gap: 8 }}>
-                <Text style={styles.sectionHeading}>🔑 Dersler, Katsayılar ve Kitapçık Cevap Anahtarları</Text>
+                <Text style={styles.sectionHeading}>
+                  🔑 Dersler, Katsayılar ve Kitapçık Cevap Anahtarları ({(editingExam.dersler || []).length} Ders ·{' '}
+                  {(editingExam.dersler || []).reduce((acc: number, d: any) => acc + (Number(d.soruSayisi) || 0), 0)} Soru)
+                </Text>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                   <TouchableOpacity
                     style={[styles.smallActionBtn, { backgroundColor: '#ECFDF5', borderColor: '#6EE7B7' }]}
@@ -5903,19 +7691,22 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                         {evalFirstLine ? (
                           <View style={{ marginBottom: 10, backgroundColor: '#FFFFFF', padding: 7, borderRadius: 6, borderWidth: 1, borderColor: '#E2E8F0' }}>
                             <Text style={{ fontSize: 10, fontWeight: '700', color: '#64748B' }}>
-                              📄 TXT 1. Satırı Örneği (Canlı Kesit Referansı):
+                              📄 TXT 1. Satırı Örneği (Canlı Kesit Referansı - {evalFirstLine.length} karakter, sağa kaydırılabilir):
                             </Text>
-                            <Text
-                              style={{
-                                fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
-                                fontSize: 11,
-                                color: '#0F172A',
-                                marginTop: 2,
-                              }}
-                              numberOfLines={1}
-                            >
-                              {evalFirstLine.substring(0, 100)}
-                            </Text>
+                            <ScrollView horizontal showsHorizontalScrollIndicator={true} style={{ marginTop: 2 }}>
+                              <Text
+                                style={[
+                                  {
+                                    fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
+                                    fontSize: 11,
+                                    color: '#0F172A',
+                                  },
+                                  { whiteSpace: 'pre' } as any,
+                                ]}
+                              >
+                                {evalFirstLine}
+                              </Text>
+                            </ScrollView>
                           </View>
                         ) : null}
 
@@ -6306,125 +8097,625 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                 </TouchableOpacity>
               </View>
 
-              {/* SADECE SEÇİLEN ŞUBELERİ DEĞERLENDİR FİLTRESİ */}
-              <View style={styles.evalClassFilterBox}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <Switch
-                      value={evalFilterClassesEnabled}
-                      onValueChange={(val) => {
-                        setEvalFilterClassesEnabled(val);
-                        if (val && evalAvailableClasses.length === 0 && evalTxtContent.trim()) {
-                          handleRunEvaluation(false, evalExcludedLines, []);
-                        }
-                      }}
-                    />
-                    <View>
-                      <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
-                        🏫 Sadece Seçilen Şubeleri Değerlendir
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#64748B' }}>
-                        Yoğun bir TXT dosyasında yalnızca seçtiğiniz sınıf/şubelerdeki öğrencileri filtreleyip değerlendirmeye alır.
-                      </Text>
-                    </View>
-                  </View>
-
-                  {evalFilterClassesEnabled && evalAvailableClasses.length > 0 && (
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
-                      <TouchableOpacity
-                        style={[styles.smallActionBtn, { backgroundColor: '#E0E7FF', paddingVertical: 4 }]}
-                        onPress={() => setEvalSelectedClasses(evalAvailableClasses.map((c) => c.sinif))}
-                      >
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#3730A3' }}>Tümünü Seç</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.smallActionBtn, { backgroundColor: '#F1F5F9', paddingVertical: 4 }]}
-                        onPress={() => setEvalSelectedClasses([])}
-                      >
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>Temizle</Text>
-                      </TouchableOpacity>
-                    </View>
-                  )}
-                </View>
-
-                {evalFilterClassesEnabled && (
-                  <View style={{ marginTop: 8 }}>
-                    {evalAvailableClasses.length === 0 ? (
-                      <TouchableOpacity
-                        style={[styles.smallActionBtn, { backgroundColor: '#EEF2FF', borderColor: '#C7D2FE', alignSelf: 'flex-start' }]}
-                        onPress={() => handleRunEvaluation(false, evalExcludedLines, [])}
-                      >
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#4338CA' }}>
-                          🔍 TXT Dosyasındaki Şubeleri Algılamak İçin Tıklayın
-                        </Text>
-                      </TouchableOpacity>
-                    ) : (
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                        {evalAvailableClasses.map((item) => {
-                          const isSel = evalSelectedClasses.includes(item.sinif);
-                          return (
-                            <TouchableOpacity
-                              key={item.sinif}
-                              style={[
-                                styles.classFilterChip,
-                                { borderWidth: 1, borderColor: isSel ? '#1D4ED8' : '#CBD5E1' },
-                                isSel && styles.classFilterChipActive,
-                              ]}
-                              onPress={() => {
-                                const next = isSel
-                                  ? evalSelectedClasses.filter((x) => x !== item.sinif)
-                                  : [...evalSelectedClasses, item.sinif];
-                                setEvalSelectedClasses(next);
-                              }}
-                            >
-                              <Text style={[styles.classFilterText, isSel && { color: '#FFF' }]}>
-                                {isSel ? '☑️ ' : '⬜ '}
-                                {item.sinif} ({item.count} Öğr.)
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
-                    )}
-                  </View>
-                )}
-              </View>
-
-              <Text style={styles.inputLabel}>
-                Optik Veri Satırları ({evalTxtContent ? evalTxtContent.split(/\r?\n/).filter((x) => x.trim()).length : 0} Öğrenci Satırı - Sağa Kaydırılabilir):
-              </Text>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={true}
+              {/* DEĞERLENDİRME MODU SEÇİMİ (TÜMÜNÜ TEKRAR DEĞERLENDİR vs SADECE YENİ VERİLERİ DEĞERLENDİR) */}
+              <View
                 style={{
+                  backgroundColor: '#F8FAFC',
                   borderWidth: 1,
                   borderColor: '#CBD5E1',
-                  borderRadius: 8,
-                  backgroundColor: '#FFFFFF',
+                  borderRadius: 10,
+                  padding: 10,
                   marginBottom: 8,
                 }}
               >
-                <TextInput
-                  style={[
-                    styles.textInput,
-                    {
-                      minWidth: 1400,
-                      height: evalPreviewResults ? 95 : 140,
-                      textAlignVertical: 'top',
-                      fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
-                      fontSize: 11,
-                      borderWidth: 0,
-                    },
-                    { whiteSpace: 'pre' } as any,
-                  ]}
-                  multiline
-                  // @ts-ignore
-                  wrap="off"
-                  value={evalTxtContent}
-                  onChangeText={setEvalTxtContent}
-                  placeholder="Optik okuyucudan alınan TXT/DAT satırlarını buraya yapıştırın veya yukarıdan dosya seçin..."
-                />
-              </ScrollView>
+                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
+                  ⚙️ Değerlendirme Modu Seçimi:
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  <TouchableOpacity
+                    style={{
+                      flex: 1,
+                      minWidth: 240,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: 8,
+                      borderRadius: 8,
+                      borderWidth: 1.5,
+                      borderColor: evalMode === 'ALL' ? '#2563EB' : '#CBD5E1',
+                      backgroundColor: evalMode === 'ALL' ? '#EFF6FF' : '#FFFFFF',
+                    }}
+                    onPress={() => {
+                      setEvalMode('ALL');
+                      if (evalPreviewResults !== null && evalTxtContent.trim()) {
+                        handleRunEvaluation(false, undefined, undefined, undefined, 'ALL');
+                      }
+                    }}
+                  >
+                    <Text style={{ fontSize: 16 }}>{evalMode === 'ALL' ? '🔘' : '⚪'}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: evalMode === 'ALL' ? '#1D4ED8' : '#0F172A' }}>
+                        🔄 Tüm Verileri Tekrar Değerlendir
+                      </Text>
+                      <Text style={{ fontSize: 10.5, color: '#64748B', marginTop: 1 }}>
+                        Sınavın mevcut sonuçlarını yenileyerek listedeki tüm öğrencileri baştan değerlendirir.
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={{
+                      flex: 1,
+                      minWidth: 240,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: 8,
+                      borderRadius: 8,
+                      borderWidth: 1.5,
+                      borderColor: evalMode === 'ONLY_NEW' ? '#16A34A' : '#CBD5E1',
+                      backgroundColor: evalMode === 'ONLY_NEW' ? '#F0FDF4' : '#FFFFFF',
+                    }}
+                    onPress={() => {
+                      setEvalMode('ONLY_NEW');
+                      if (evalPreviewResults !== null && evalTxtContent.trim()) {
+                        handleRunEvaluation(false, undefined, undefined, undefined, 'ONLY_NEW');
+                      }
+                    }}
+                  >
+                    <Text style={{ fontSize: 16 }}>{evalMode === 'ONLY_NEW' ? '🔘' : '⚪'}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: evalMode === 'ONLY_NEW' ? '#15803D' : '#0F172A' }}>
+                        ➕ Sadece Yeni Verileri Değerlendir
+                      </Text>
+                      <Text style={{ fontSize: 10.5, color: '#64748B', marginTop: 1 }}>
+                        Daha önce değerlendirilmiş öğrencileri korur; sadece sonradan eklenen yeni öğrencileri değerlendirir.
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* SADECE SEÇİLEN ŞUBELERİ DEĞERLENDİR FİLTRESİ (OKULDAKİ TÜM ŞUBELER - KADEMEYE GÖRE GRUPLU & AÇILIR/GİZLENİR) */}
+              {(() => {
+                // Okuldaki tüm öğrencileri (schoolStudents) ve varsa sunucudan dönen şube listesini birleştirerek
+                // okulun tüm şubelerini sınıf seviyesine (kademeye) göre grupla
+                const classCountMap = new Map<string, number>();
+
+                const normalizeClassDisplay = (rawGrade?: any, rawSec?: any, fallback?: any): string => {
+                  const g = String(rawGrade ?? '').trim();
+                  const s = String(rawSec ?? '').trim().toUpperCase();
+                  if (g && s) return `${g}-${s}`;
+                  const fb = String(fallback ?? '').trim().toUpperCase();
+                  if (!fb || fb === '-' || fb === 'ŞUBESİZ') return '';
+                  const m = fb.match(/^(\d{1,2})\s*[-/\s]?\s*([A-ZÇĞİÖŞÜ0-9]+)$/i);
+                  if (m) return `${m[1]}-${m[2].toUpperCase()}`;
+                  return fb;
+                };
+
+                schoolStudents.forEach((st: any) => {
+                  const cls = normalizeClassDisplay(
+                    st.grade || st.sinif,
+                    st.section || st.sube,
+                    st.className
+                  );
+                  if (cls) {
+                    classCountMap.set(cls, (classCountMap.get(cls) || 0) + 1);
+                  }
+                });
+
+                evalAvailableClasses.forEach((item: any) => {
+                  const rawName = typeof item === 'string' ? item : item?.sinif || '';
+                  const cls = normalizeClassDisplay('', '', rawName);
+                  const cnt = typeof item === 'object' && item !== null ? Number(item.count || 0) : 0;
+                  if (cls && !classCountMap.has(cls)) {
+                    classCountMap.set(cls, cnt);
+                  }
+                });
+
+                const allSchoolClasses = Array.from(classCountMap.entries())
+                  .map(([sinif, count]) => {
+                    const gradeMatch = sinif.match(/^(\d{1,2})/);
+                    const gradeKey = gradeMatch ? gradeMatch[1] : 'Diğer';
+                    return { sinif, count, gradeKey };
+                  })
+                  .sort((a, b) => {
+                    const gA = parseInt(a.gradeKey, 10);
+                    const gB = parseInt(b.gradeKey, 10);
+                    if (!isNaN(gA) && !isNaN(gB) && gA !== gB) return gA - gB;
+                    return a.sinif.localeCompare(b.sinif, 'tr', { numeric: true });
+                  });
+
+                const gradeGroups = new Map<string, Array<{ sinif: string; count: number }>>();
+                allSchoolClasses.forEach((item) => {
+                  const list = gradeGroups.get(item.gradeKey) || [];
+                  list.push({ sinif: item.sinif, count: item.count });
+                  gradeGroups.set(item.gradeKey, list);
+                });
+
+                return (
+                  <View style={styles.evalClassFilterBox}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 240 }}>
+                        <Switch
+                          value={evalFilterClassesEnabled}
+                          onValueChange={(val) => {
+                            setEvalFilterClassesEnabled(val);
+                            if (val) {
+                              setIsEvalClassPickerOpen(true);
+                              if (schoolStudents.length === 0) {
+                                fetchStudentsForSchool();
+                              }
+                            } else if (evalPreviewResults !== null && evalTxtContent.trim()) {
+                              handleRunEvaluation(false, evalExcludedLines, []);
+                            }
+                          }}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
+                            🏫 Sadece Seçilen Şubeleri Değerlendir (Öğrenci Aramasını Seçili Şubelerle Sınırla)
+                          </Text>
+                          <Text style={{ fontSize: 11, color: '#64748B' }}>
+                            Seçtiğiniz şubeler dışındaki öğrenciler (örn. sınava girmeyen alt sınıflar) eşleştirmeye alınmaz; bulamadıklarını listeden elle eşleştirebilirsiniz.
+                          </Text>
+                        </View>
+                      </View>
+
+                      {evalFilterClassesEnabled && (
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                          <TouchableOpacity
+                            style={[
+                              styles.smallActionBtn,
+                              {
+                                backgroundColor: '#EEF2FF',
+                                borderColor: '#C7D2FE',
+                                paddingVertical: 5,
+                              },
+                            ]}
+                            onPress={() => setIsEvalClassPickerOpen((prev) => !prev)}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: '800', color: '#3730A3' }}>
+                              {isEvalClassPickerOpen ? '🔼 Şube Listesini Gizle' : '🔽 Şube Listesini Aç'} ({evalSelectedClasses.length} Şube Seçili)
+                            </Text>
+                          </TouchableOpacity>
+
+                          {allSchoolClasses.length > 0 && (
+                            <>
+                              <TouchableOpacity
+                                style={[styles.smallActionBtn, { backgroundColor: '#E0E7FF', paddingVertical: 5 }]}
+                                onPress={() => setEvalSelectedClasses(allSchoolClasses.map((c) => c.sinif))}
+                              >
+                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#3730A3' }}>Tüm Okulu Seç</Text>
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                style={[styles.smallActionBtn, { backgroundColor: '#F1F5F9', paddingVertical: 5 }]}
+                                onPress={() => setEvalSelectedClasses([])}
+                              >
+                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>Temizle</Text>
+                              </TouchableOpacity>
+                            </>
+                          )}
+
+                          {evalSelectedClasses.length > 0 && evalTxtContent.trim().length > 0 && (
+                            <TouchableOpacity
+                              style={[styles.smallActionBtn, { backgroundColor: '#2563EB', borderColor: '#1D4ED8', paddingVertical: 5 }]}
+                              onPress={() => handleRunEvaluation(false, evalExcludedLines, evalSelectedClasses)}
+                            >
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>
+                                🔄 Seçili Şubelere Göre Yeniden Eşleştir
+                              </Text>
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      )}
+                    </View>
+
+                    {/* Kapalıyken Seçili Şubelerin Özeti */}
+                    {evalFilterClassesEnabled && !isEvalClassPickerOpen && evalSelectedClasses.length > 0 && (
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6, alignItems: 'center' }}>
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#1E40AF' }}>Aktif Şubeler:</Text>
+                        {evalSelectedClasses.map((cls) => (
+                          <View
+                            key={cls}
+                            style={{
+                              backgroundColor: '#DBEAFE',
+                              borderWidth: 1,
+                              borderColor: '#93C5FD',
+                              borderRadius: 6,
+                              paddingHorizontal: 7,
+                              paddingVertical: 2,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#1E3A8A' }}>{cls}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    )}
+
+                    {/* Açılır Sınıf Seviyesi (Kademe) Bazlı Gruplu Şube Seçim Paneli */}
+                    {evalFilterClassesEnabled && isEvalClassPickerOpen && (
+                      <View style={{ marginTop: 8 }}>
+                        {allSchoolClasses.length === 0 ? (
+                          <TouchableOpacity
+                            style={[styles.smallActionBtn, { backgroundColor: '#EEF2FF', borderColor: '#C7D2FE', alignSelf: 'flex-start' }]}
+                            onPress={() => fetchStudentsForSchool()}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: '700', color: '#4338CA' }}>
+                              🔍 Okuldaki Şubeleri Yüklemek İçin Tıklayın
+                            </Text>
+                          </TouchableOpacity>
+                        ) : (
+                          <View style={{ gap: 6 }}>
+                            {Array.from(gradeGroups.entries()).map(([gradeKey, clsList]) => {
+                              const groupClassNames = clsList.map((c) => c.sinif);
+                              const selectedInGroupCount = groupClassNames.filter((s) =>
+                                evalSelectedClasses.includes(s)
+                              ).length;
+                              const isAllGroupSelected =
+                                groupClassNames.length > 0 && selectedInGroupCount === groupClassNames.length;
+                              const isPartialGroupSelected =
+                                selectedInGroupCount > 0 && selectedInGroupCount < groupClassNames.length;
+                              const totalStudentsInGrade = clsList.reduce((acc, c) => acc + (c.count || 0), 0);
+
+                              return (
+                                <View
+                                  key={gradeKey}
+                                  style={{
+                                    backgroundColor: '#FFFFFF',
+                                    borderWidth: 1,
+                                    borderColor: isAllGroupSelected
+                                      ? '#60A5FA'
+                                      : isPartialGroupSelected
+                                      ? '#93C5FD'
+                                      : '#E2E8F0',
+                                    borderRadius: 8,
+                                    padding: 7,
+                                    flexDirection: 'row',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                  }}
+                                >
+                                  {/* Sınıf Seviyesi (Kademe) Grup Checkbox Butonu */}
+                                  <TouchableOpacity
+                                    style={{
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      backgroundColor: isAllGroupSelected
+                                        ? '#1D4ED8'
+                                        : isPartialGroupSelected
+                                        ? '#DBEAFE'
+                                        : '#F1F5F9',
+                                      borderWidth: 1,
+                                      borderColor: isAllGroupSelected
+                                        ? '#1E40AF'
+                                        : isPartialGroupSelected
+                                        ? '#60A5FA'
+                                        : '#CBD5E1',
+                                      borderRadius: 6,
+                                      paddingHorizontal: 9,
+                                      paddingVertical: 5,
+                                      minWidth: 165,
+                                    }}
+                                    onPress={() => {
+                                      const next = isAllGroupSelected
+                                        ? evalSelectedClasses.filter((x) => !groupClassNames.includes(x))
+                                        : Array.from(new Set([...evalSelectedClasses, ...groupClassNames]));
+                                      setEvalSelectedClasses(next);
+                                      if (evalPreviewResults !== null && evalTxtContent.trim() && next.length > 0) {
+                                        handleRunEvaluation(false, evalExcludedLines, next);
+                                      }
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 11.5,
+                                        fontWeight: '800',
+                                        color: isAllGroupSelected
+                                          ? '#FFFFFF'
+                                          : isPartialGroupSelected
+                                          ? '#1E40AF'
+                                          : '#1E293B',
+                                      }}
+                                    >
+                                      {isAllGroupSelected ? '☑️ ' : isPartialGroupSelected ? '▣ ' : '⬜ '}
+                                      {gradeKey === 'Diğer' ? 'Diğer Şubeler' : `${gradeKey}. Sınıflar`} ({ totalStudentsInGrade } Öğr.)
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  {/* Kademedeki Tekil Şubeler */}
+                                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5, flex: 1 }}>
+                                    {clsList.map((item) => {
+                                      const isSel = evalSelectedClasses.includes(item.sinif);
+                                      return (
+                                        <TouchableOpacity
+                                          key={item.sinif}
+                                          style={[
+                                            styles.classFilterChip,
+                                            {
+                                              borderWidth: 1,
+                                              borderColor: isSel ? '#2563EB' : '#CBD5E1',
+                                              paddingVertical: 4,
+                                              paddingHorizontal: 8,
+                                            },
+                                            isSel && styles.classFilterChipActive,
+                                          ]}
+                                          onPress={() => {
+                                            const next = isSel
+                                              ? evalSelectedClasses.filter((x) => x !== item.sinif)
+                                              : [...evalSelectedClasses, item.sinif];
+                                            setEvalSelectedClasses(next);
+                                            if (evalPreviewResults !== null && evalTxtContent.trim() && next.length > 0) {
+                                              handleRunEvaluation(false, evalExcludedLines, next);
+                                            }
+                                          }}
+                                        >
+                                          <Text style={[styles.classFilterText, isSel && { color: '#FFF' }]}>
+                                            {isSel ? '☑️ ' : '⬜ '}
+                                            {item.sinif} ({item.count} Öğr.)
+                                          </Text>
+                                        </TouchableOpacity>
+                                      );
+                                    })}
+                                  </View>
+                                </View>
+                              );
+                            })}
+                          </View>
+                        )}
+                      </View>
+                    )}
+                  </View>
+                );
+              })()}
+
+              {(() => {
+                const rawTxtLines = evalTxtContent ? evalTxtContent.split(/\r?\n/) : [''];
+                const nonEmptyCount = rawTxtLines.filter((x) => x.trim()).length;
+                const maxLineLen = rawTxtLines.reduce((acc, ln) => Math.max(acc, ln.length), 0);
+                const totalCols = Math.max(160, maxLineLen + 10);
+                const startCol = txtRulerOneBased ? 1 : 0;
+
+                let hundredsRow = '';
+                let tensRow = '';
+                let onesRow = '';
+                for (let i = 0; i < totalCols; i++) {
+                  const colNum = i + startCol;
+                  hundredsRow += colNum >= 100 ? String(Math.floor(colNum / 100) % 10) : ' ';
+                  tensRow += colNum >= 10 ? String(Math.floor(colNum / 10) % 10) : ' ';
+                  onesRow += String(colNum % 10);
+                }
+
+                const monoFont =
+                  Platform.OS === 'web'
+                    ? 'Consolas, "Courier New", Courier, monospace'
+                    : Platform.OS === 'ios'
+                    ? 'Courier'
+                    : 'monospace';
+                const rowLineHeight = 18;
+                const contentHeight = Math.max(evalPreviewResults ? 105 : 155, rawTxtLines.length * rowLineHeight + 12);
+
+                return (
+                  <View style={{ marginBottom: 8 }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
+                      <Text style={[styles.inputLabel, { marginBottom: 0 }]}>
+                        Optik Veri Satırları ({nonEmptyCount} Öğrenci Satırı · Maks. {maxLineLen} Sütun - Sağa & Aşağı Kaydırılabilir):
+                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                        <Text style={{ fontSize: 10.5, color: '#64748B', fontWeight: '700' }}>📏 Sütun Cetveli:</Text>
+                        <TouchableOpacity
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 5,
+                            backgroundColor: txtRulerOneBased ? '#1D4ED8' : '#F1F5F9',
+                            borderWidth: 1,
+                            borderColor: txtRulerOneBased ? '#1D4ED8' : '#CBD5E1',
+                          }}
+                          onPress={() => setTxtRulerOneBased(true)}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: txtRulerOneBased ? '#FFFFFF' : '#475569' }}>
+                            1'den Başlat (1,2,3..)
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 5,
+                            backgroundColor: !txtRulerOneBased ? '#1D4ED8' : '#F1F5F9',
+                            borderWidth: 1,
+                            borderColor: !txtRulerOneBased ? '#1D4ED8' : '#CBD5E1',
+                          }}
+                          onPress={() => setTxtRulerOneBased(false)}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: !txtRulerOneBased ? '#FFFFFF' : '#475569' }}>
+                            0'dan Başlat (0,1,2..)
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+
+                    <View
+                      style={{
+                        borderWidth: 1,
+                        borderColor: '#CBD5E1',
+                        borderRadius: 8,
+                        backgroundColor: '#FFFFFF',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {/* EN ÜST SÜTUN NUMARALARI CETVELİ */}
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          backgroundColor: '#0F172A',
+                          borderBottomWidth: 1,
+                          borderBottomColor: '#334155',
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 52,
+                            justifyContent: 'center',
+                            alignItems: 'center',
+                            borderRightWidth: 1,
+                            borderRightColor: '#334155',
+                            backgroundColor: '#1E293B',
+                            paddingVertical: 3,
+                          }}
+                        >
+                          <Text style={{ fontSize: 9, fontWeight: '800', color: '#38BDF8' }}>SÜTUN →</Text>
+                          <Text style={{ fontSize: 9, fontWeight: '800', color: '#94A3B8', marginTop: 1 }}>↓ SATIR</Text>
+                        </View>
+
+                        <ScrollView
+                          ref={txtRulerScrollRef}
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          scrollEnabled={false}
+                          style={{ flex: 1 }}
+                        >
+                          <View style={{ paddingHorizontal: 8, paddingVertical: 3, minWidth: 1400 }}>
+                            {totalCols >= 100 && (
+                              <Text
+                                style={[
+                                  {
+                                    fontFamily: monoFont,
+                                    fontSize: 11.5,
+                                    lineHeight: 12,
+                                    color: '#FBBF24',
+                                    letterSpacing: 0,
+                                  },
+                                  { whiteSpace: 'pre' } as any,
+                                ]}
+                              >
+                                {hundredsRow}
+                              </Text>
+                            )}
+                            <Text
+                              style={[
+                                {
+                                  fontFamily: monoFont,
+                                  fontSize: 11.5,
+                                  lineHeight: 12,
+                                  color: '#38BDF8',
+                                  letterSpacing: 0,
+                                },
+                                { whiteSpace: 'pre' } as any,
+                              ]}
+                            >
+                              {tensRow}
+                            </Text>
+                            <Text
+                              style={[
+                                {
+                                  fontFamily: monoFont,
+                                  fontSize: 11.5,
+                                  lineHeight: 13,
+                                  color: '#F8FAFC',
+                                  fontWeight: '700',
+                                  letterSpacing: 0,
+                                },
+                                { whiteSpace: 'pre' } as any,
+                              ]}
+                            >
+                              {onesRow}
+                            </Text>
+                          </View>
+                        </ScrollView>
+                      </View>
+
+                      {/* SOL SATIR NUMARALARI + SAĞ OPTİK VERİ SATIRLARI */}
+                      <ScrollView
+                        nestedScrollEnabled={true}
+                        style={{ maxHeight: evalPreviewResults ? 135 : 195 }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+                          {/* Sol Satır Numarası Sütunu */}
+                          <View
+                            style={{
+                              width: 52,
+                              paddingVertical: 6,
+                              backgroundColor: '#F1F5F9',
+                              borderRightWidth: 1,
+                              borderRightColor: '#CBD5E1',
+                              minHeight: contentHeight,
+                            }}
+                          >
+                            {rawTxtLines.map((_, lIdx) => {
+                              const isExcluded = evalExcludedLines.includes(lIdx);
+                              return (
+                                <View
+                                  key={lIdx}
+                                  style={{
+                                    height: rowLineHeight,
+                                    justifyContent: 'center',
+                                    alignItems: 'flex-end',
+                                    paddingRight: 8,
+                                    backgroundColor: isExcluded ? '#FEE2E2' : lIdx % 2 === 1 ? '#E2E8F0' : 'transparent',
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontFamily: monoFont,
+                                      fontSize: 10.5,
+                                      lineHeight: rowLineHeight,
+                                      fontWeight: '700',
+                                      color: isExcluded ? '#DC2626' : '#475569',
+                                    }}
+                                  >
+                                    {lIdx + 1}
+                                  </Text>
+                                </View>
+                              );
+                            })}
+                          </View>
+
+                          {/* Sağ Yatay Kaydırılabilir Veri Satırları */}
+                          <ScrollView
+                            horizontal
+                            showsHorizontalScrollIndicator={true}
+                            scrollEventThrottle={16}
+                            onScroll={(e) => {
+                              const x = e.nativeEvent.contentOffset.x;
+                              txtRulerScrollRef.current?.scrollTo({ x, animated: false });
+                            }}
+                            style={{ flex: 1 }}
+                          >
+                            <TextInput
+                              style={[
+                                styles.textInput,
+                                {
+                                  minWidth: 1400,
+                                  width: Math.max(1400, totalCols * 8),
+                                  height: contentHeight,
+                                  textAlignVertical: 'top',
+                                  fontFamily: monoFont,
+                                  fontSize: 11.5,
+                                  lineHeight: rowLineHeight,
+                                  paddingTop: 6,
+                                  paddingBottom: 6,
+                                  paddingHorizontal: 8,
+                                  borderWidth: 0,
+                                  letterSpacing: 0,
+                                },
+                                { whiteSpace: 'pre', outlineStyle: 'none' } as any,
+                              ]}
+                              multiline
+                              // @ts-ignore
+                              wrap="off"
+                              value={evalTxtContent}
+                              onChangeText={setEvalTxtContent}
+                              placeholder="Optik okuyucudan alınan TXT/DAT satırlarını buraya yapıştırın veya yukarıdan dosya seçin..."
+                            />
+                          </ScrollView>
+                        </View>
+                      </ScrollView>
+                    </View>
+                  </View>
+                );
+              })()}
 
               {/* ÖN DEĞERLENDİRME, SORUNLU ÖĞRENCİ TESPİTİ, SATIR ÜZERİNDE DÜZELTME VE SİLME TABLOSU */}
               {evalPreviewResults && (
@@ -6434,16 +8725,39 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                       🔎 Ön Değerlendirme & Doğrulama ({evalPreviewResults.length} Öğrenci)
                     </Text>
 
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                       {evalPreviewResults.some((r) => r.hasMissingBooklet) && (
-                        <TouchableOpacity
-                          style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5' }]}
-                          onPress={() => handleBulkExcludePreviewRows('MISSING_BOOKLET')}
-                        >
-                          <Text style={[styles.smallActionBtnText, { color: '#DC2626' }]}>
-                            🗑️ Kitapçıksızları Çıkar ({evalPreviewResults.filter((r) => r.hasMissingBooklet).length})
-                          </Text>
-                        </TouchableOpacity>
+                        <>
+                          <TouchableOpacity
+                            style={[styles.smallActionBtn, { backgroundColor: '#DCFCE7', borderColor: '#86EFAC' }]}
+                            onPress={() => handleBulkSetMissingBooklets('A')}
+                          >
+                            <Text style={[styles.smallActionBtnText, { color: '#15803D', fontWeight: '800' }]}>
+                              📖 Kitapçıksızların Tümünü A Yap ({evalPreviewResults.filter((r) => r.hasMissingBooklet).length})
+                            </Text>
+                          </TouchableOpacity>
+
+                          {(['B', 'C', 'D'] as const).map((bType) => (
+                            <TouchableOpacity
+                              key={bType}
+                              style={[styles.smallActionBtn, { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0', paddingHorizontal: 8 }]}
+                              onPress={() => handleBulkSetMissingBooklets(bType)}
+                            >
+                              <Text style={[styles.smallActionBtnText, { color: '#166534', fontWeight: '700' }]}>
+                                Tümünü {bType} Yap
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+
+                          <TouchableOpacity
+                            style={[styles.smallActionBtn, { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5' }]}
+                            onPress={() => handleBulkExcludePreviewRows('MISSING_BOOKLET')}
+                          >
+                            <Text style={[styles.smallActionBtnText, { color: '#DC2626' }]}>
+                              🗑️ Kitapçıksızları Çıkar ({evalPreviewResults.filter((r) => r.hasMissingBooklet).length})
+                            </Text>
+                          </TouchableOpacity>
+                        </>
                       )}
 
                       {evalPreviewResults.some((r) => !r.isMatchedInDb) && (
@@ -6501,7 +8815,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                         if (!matchNo && !matchName && !matchClass && !matchBooklet) return false;
                       }
                       if (evalPreviewFilter === 'MISSING_BOOKLET') return r.hasMissingBooklet;
-                      if (evalPreviewFilter === 'UNMATCHED') return !r.isMatchedInDb;
+                      if (evalPreviewFilter === 'UNMATCHED') return !r.isMatchedInDb || recentlyMatchedLines.includes(r.lineIndex);
                       if (evalPreviewFilter === 'NAME_MISMATCH') return r.isNameMismatch;
                       return true;
                     });
@@ -6655,7 +8969,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                           <View style={{ maxHeight: 310 }}>
                             <ScrollView nestedScrollEnabled={true}>
                               {displayedPreviewRows.map((r) => {
-                                const hasIssue = r.hasMissingBooklet || !r.isMatchedInDb || r.isNameMismatch;
+                                const dupRowForCard = findDuplicatePreviewRow(r.lineIndex, r.ogrenciNo, r.studentId);
+                                const hasIssue = r.hasMissingBooklet || !r.isMatchedInDb || r.isNameMismatch || Boolean(dupRowForCard);
                                 const isSearchingThis = searchingStudentForLine === r.lineIndex;
                                 return (
                                   <View
@@ -6663,8 +8978,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                     style={[
                                       styles.previewRowCard,
                                       hasIssue && {
-                                        backgroundColor: r.hasMissingBooklet ? '#FEF2F2' : '#FFFBEB',
-                                        borderColor: r.hasMissingBooklet ? '#FCA5A5' : '#FCD34D',
+                                        backgroundColor: r.hasMissingBooklet || dupRowForCard ? '#FEF2F2' : '#FFFBEB',
+                                        borderColor: r.hasMissingBooklet || dupRowForCard ? '#FCA5A5' : '#FCD34D',
                                       },
                                     ]}
                                   >
@@ -6682,7 +8997,24 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                         ) : (
                                           <View style={[styles.badge, { backgroundColor: '#FEF3C7' }]}>
                                             <Text style={[styles.badgeText, { color: '#B45309' }]}>
-                                              ⚠️ Numara Sistemde Yok (TXT: "{r.rawOgrenciNo || 'Boş'}")
+                                              ⚠️ Numara Sistemde Yok (TXT: "{r.rawOgrenciNo || 'Boş'}"
+                                              {(() => {
+                                                const txtCls = String(
+                                                  r.rawSinif ||
+                                                    (r.sinif && r.sinif !== '-' ? r.sinif : '') ||
+                                                    sliceEvalLineRaw(evalCustomParams?.sinifBaslangic, evalCustomParams?.sinifUzunluk, r.orijinalSatir).trim()
+                                                ).trim();
+                                                return txtCls ? ` · Sınıf: "${txtCls}"` : '';
+                                              })()}
+                                              )
+                                            </Text>
+                                          </View>
+                                        )}
+
+                                        {dupRowForCard && (
+                                          <View style={[styles.badge, { backgroundColor: '#FEE2E2' }]}>
+                                            <Text style={[styles.badgeText, { color: '#DC2626' }]}>
+                                              🔴 Mükerrer Öğrenci (#{Number(dupRowForCard.lineIndex ?? 0) + 1}. satır ile aynı!)
                                             </Text>
                                           </View>
                                         )}
@@ -6730,7 +9062,7 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                           <TouchableOpacity
                                             style={[styles.smallActionBtn, { backgroundColor: '#DBEAFE', paddingVertical: 3 }]}
                                             onPress={() => {
-                                              handleUpdatePreviewRowOverride(r.lineIndex, {
+                                              handleAssignStudentToPreviewRow(r.lineIndex, {
                                                 ogrenciNo: r.suggestedStudentNo,
                                                 adSoyad: r.suggestedStudentName,
                                                 sinif: r.suggestedStudentClass,
@@ -6809,8 +9141,20 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                           const termNorm = normToken(term);
                                           const termDigits = term.replace(/^0+/, '').replace(/\D/g, '');
 
+                                          const activeSelClassNorms =
+                                            evalFilterClassesEnabled && evalSelectedClasses.length > 0
+                                              ? new Set(evalSelectedClasses.map((c) => normToken(c)))
+                                              : null;
+
                                           const filteredStudents = schoolStudents
                                             .filter((st: any) => {
+                                              if (activeSelClassNorms) {
+                                                const stCls1 = normToken(`${st.grade || st.sinif || ''}-${st.section || st.sube || ''}`);
+                                                const stCls2 = normToken(st.className || '');
+                                                if (!activeSelClassNorms.has(stCls1) && !activeSelClassNorms.has(stCls2)) {
+                                                  return false;
+                                                }
+                                              }
                                               if (!term) return true;
                                               const sName = String(st.fullName || st.name || st.name_surname || st.adSoyad || '');
                                               const sNo = String(st.studentNumber || st.student_number || st.ogrenciNo || '');
@@ -6844,12 +9188,8 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                                 {filteredStudents.map((st: any) => {
                                                   const stNo = String(st.studentNumber || st.student_number || st.ogrenciNo || '').trim();
                                                   const stName = String(st.fullName || st.name || st.name_surname || st.adSoyad || '').trim();
-                                                  const stClass = String(
-                                                    (st.grade && st.section ? `${st.grade}-${st.section}` : '') ||
-                                                    st.className ||
-                                                    `${st.grade || ''}${st.section || ''}` ||
-                                                    'Şubesiz'
-                                                  ).trim();
+                                                  const stClass = formatStudentClassForOptik(st) || 'Şubesiz';
+                                                  const dupMatch = findDuplicatePreviewRow(r.lineIndex, stNo, st.id);
 
                                                   return (
                                                     <TouchableOpacity
@@ -6862,22 +9202,31 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                                         flexDirection: 'row',
                                                         justifyContent: 'space-between',
                                                         alignItems: 'center',
-                                                        backgroundColor: '#FFFFFF',
+                                                        backgroundColor: dupMatch ? '#FFFBEB' : '#FFFFFF',
                                                       }}
                                                       onPress={() => {
-                                                        handleUpdatePreviewRowOverride(r.lineIndex, {
+                                                        handleAssignStudentToPreviewRow(r.lineIndex, {
                                                           ogrenciNo: stNo,
                                                           adSoyad: stName,
                                                           sinif: stClass !== 'Şubesiz' ? stClass : '',
+                                                          studentId: st.id ? String(st.id) : undefined,
                                                         });
-                                                        setSearchingStudentForLine(null);
                                                       }}
                                                     >
-                                                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#0F172A' }}>
-                                                        {stNo ? `${stNo} - ` : ''}{stName} ({stClass})
-                                                      </Text>
-                                                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#15803D' }}>
-                                                        Bu Öğrenciyi Ata ↵
+                                                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, flex: 1 }}>
+                                                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#0F172A' }}>
+                                                          {stNo ? `${stNo} - ` : ''}{stName} ({stClass})
+                                                        </Text>
+                                                        {dupMatch && (
+                                                          <View style={{ backgroundColor: '#FEF3C7', borderWidth: 1, borderColor: '#F59E0B', borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 }}>
+                                                            <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#B45309' }}>
+                                                              ⚠️ #{Number(dupMatch.lineIndex ?? 0) + 1}. satırda eşleşmiş
+                                                            </Text>
+                                                          </View>
+                                                        )}
+                                                      </View>
+                                                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: dupMatch ? '#D97706' : '#15803D' }}>
+                                                        {dupMatch ? 'Yine de Ata ⚠️' : 'Bu Öğrenciyi Ata ↵'}
                                                       </Text>
                                                     </TouchableOpacity>
                                                   );
@@ -6917,7 +9266,21 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
                                         <Text style={{ fontSize: 10, color: '#64748B', fontWeight: '700' }}>Sınıf/Şube</Text>
                                         <TextInput
                                           style={[styles.textInput, { paddingVertical: 4, fontSize: 12 }]}
-                                          value={String(r.sinif || '')}
+                                          value={(() => {
+                                            const cur = String(r.sinif || '').trim();
+                                            if (!r.isMatchedInDb && (!cur || cur === '-')) {
+                                              const txtFallback = String(
+                                                r.rawSinif ||
+                                                  sliceEvalLineRaw(
+                                                    evalCustomParams?.sinifBaslangic,
+                                                    evalCustomParams?.sinifUzunluk,
+                                                    r.orijinalSatir
+                                                  ).trim()
+                                              ).trim();
+                                              return txtFallback || cur;
+                                            }
+                                            return cur;
+                                          })()}
                                           onChangeText={(val) =>
                                             handleUpdatePreviewRowOverride(r.lineIndex, { sinif: val })
                                           }
@@ -7027,6 +9390,15 @@ export const OptikModuleView: React.FC<OptikModuleViewProps> = ({
 
       {renderStudentReportModal()}
       {renderStudentDetailModal()}
+      <MgtestBridgeModal
+        visible={bridgeModalVisible}
+        exam={bridgeExam}
+        onClose={() => setBridgeModalVisible(false)}
+        onBridgeUpdated={() => {
+          loadInitialData();
+          if (selectedExamId) loadExamAnalyticsAndResults(selectedExamId);
+        }}
+      />
     </View>
   );
 };

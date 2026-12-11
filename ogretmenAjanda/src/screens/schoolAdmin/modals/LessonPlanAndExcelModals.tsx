@@ -18,6 +18,10 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../../theme/colors';
 import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
+import {
+  getClassicExamTypeLabel,
+  parseClassicExamQuestionBreakdown,
+} from '../../../utils/classicExamHelpers';
 
 export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -45,6 +49,12 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
     classStudentsModalVisible,
     setClassStudentsModalVisible,
     selectedClassForStudents,
+    classClassicExams = [],
+    loadingClassClassicExams,
+    classModalViewMode = 'students',
+    setClassModalViewMode,
+    handleLoadClassClassicExams,
+    effectivePermissions,
     students,
     setNewStudentGrade,
     setNewStudentSection,
@@ -158,6 +168,9 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
     handleSaveSingleTeacherSchedule,
     savingSingleTeacher
   } = ctx;
+
+  const [expandedClassExamId, setExpandedClassExamId] = useState<string | null>(null);
+  const canViewExams = effectivePermissions?.['sinav.sonuc.view'] !== false;
 
   return (
     <>
@@ -497,7 +510,266 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
               </TouchableOpacity>
             </View>
 
-            {/* Sınıftaki Öğrenci Listesi */}
+            {/* Sekme Değiştirici: Öğrenciler / Yazılı Notları */}
+            {canViewExams && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  backgroundColor: '#F1F5F9',
+                  borderRadius: 10,
+                  padding: 3,
+                  marginBottom: 10,
+                  gap: 4,
+                }}
+              >
+                <TouchableOpacity
+                  style={{
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    backgroundColor: classModalViewMode === 'students' ? '#FFFFFF' : 'transparent',
+                  }}
+                  onPress={() => setClassModalViewMode('students')}
+                >
+                  <Ionicons name="people" size={14} color={classModalViewMode === 'students' ? '#4F46E5' : '#64748B'} />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: '700',
+                      color: classModalViewMode === 'students' ? '#4F46E5' : '#64748B',
+                    }}
+                  >
+                    Öğrenciler
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={{
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    backgroundColor: classModalViewMode === 'exams' ? '#FFFFFF' : 'transparent',
+                  }}
+                  onPress={() => {
+                    setClassModalViewMode('exams');
+                    if (selectedClassForStudents) {
+                      handleLoadClassClassicExams?.(selectedClassForStudents);
+                    }
+                  }}
+                >
+                  <Ionicons name="document-text" size={14} color={classModalViewMode === 'exams' ? '#B45309' : '#64748B'} />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: '700',
+                      color: classModalViewMode === 'exams' ? '#B45309' : '#64748B',
+                    }}
+                  >
+                    📝 Yazılı Notları ({classClassicExams.length})
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {classModalViewMode === 'exams' && canViewExams ? (
+              <ScrollView style={styles.classStudentsListScroll} showsVerticalScrollIndicator={false}>
+                {loadingClassClassicExams ? (
+                  <View style={{ paddingVertical: 36, alignItems: 'center', justifyContent: 'center' }}>
+                    <ActivityIndicator size="large" color="#B45309" />
+                    <Text style={{ marginTop: 10, fontSize: 12, color: '#64748B', fontWeight: '600' }}>
+                      Sınıfın yazılı notları yükleniyor...
+                    </Text>
+                  </View>
+                ) : classClassicExams.length === 0 ? (
+                  <View style={styles.classEmptyStudentsBox}>
+                    <Ionicons name="document-text-outline" size={44} color="#94A3B8" />
+                    <Text style={styles.classEmptyStudentsTitle}>Bu sınıfa ait yazılı notu bulunamadı</Text>
+                    <Text style={styles.classEmptyStudentsSub}>
+                      Öğretmenler bu sınıf için klasik yazılı puanlaması girdiğinde tüm derslerin yazılı notları burada listelenir.
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={{ gap: 10, paddingBottom: 16 }}>
+                    {classClassicExams.map((exam: any, idx: number) => {
+                      const examId = String(exam.id || idx);
+                      const isExpanded = expandedClassExamId ? expandedClassExamId === examId : idx === 0;
+                      const scoresList: any[] = Array.isArray(exam.scores) ? exam.scores : [];
+                      const enteredScores = scoresList.filter((s) => !s.isAbsent);
+                      const avgScore =
+                        enteredScores.length > 0
+                          ? Math.round(
+                              (enteredScores.reduce((acc, s) => acc + (Number(s.totalScore) || 0), 0) /
+                                enteredScores.length) *
+                                10
+                            ) / 10
+                          : null;
+                      const typeLabel = getClassicExamTypeLabel(exam.examType, exam.examTitle);
+                      const { maxTotal } = parseClassicExamQuestionBreakdown(
+                        null,
+                        exam.questionMaxScoresJson,
+                        exam.questionCount
+                      );
+
+                      return (
+                        <View
+                          key={examId}
+                          style={{
+                            backgroundColor: '#FFFFFF',
+                            borderRadius: 12,
+                            borderWidth: 1,
+                            borderColor: '#E2E8F0',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <TouchableOpacity
+                            style={{
+                              padding: 12,
+                              backgroundColor: '#FFFBEB',
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                            }}
+                            activeOpacity={0.8}
+                            onPress={() => setExpandedClassExamId(isExpanded ? '__none__' : examId)}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
+                                📝 {exam.courseName} • {exam.term || 1}. Dönem {typeLabel}
+                              </Text>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 3, flexWrap: 'wrap' }}>
+                                {!!exam.teacherName && (
+                                  <Text style={{ fontSize: 11, color: '#475569', fontWeight: '600' }}>
+                                    👤 {exam.teacherName}
+                                  </Text>
+                                )}
+                                <Text style={{ fontSize: 11, color: '#64748B' }}>
+                                  👥 {scoresList.length} Öğrenci
+                                </Text>
+                                {avgScore !== null && (
+                                  <Text style={{ fontSize: 11, color: '#059669', fontWeight: '700' }}>
+                                    Ort: {avgScore} / {maxTotal}
+                                  </Text>
+                                )}
+                              </View>
+                            </View>
+                            <Ionicons
+                              name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                              size={18}
+                              color="#B45309"
+                            />
+                          </TouchableOpacity>
+
+                          {isExpanded && (
+                            <View style={{ padding: 10, gap: 8 }}>
+                              {scoresList.length === 0 ? (
+                                <Text style={{ fontSize: 12, color: '#64748B', textAlign: 'center', paddingVertical: 8 }}>
+                                  Bu sınava henüz öğrenci puanı girilmemiş.
+                                </Text>
+                              ) : (
+                                scoresList.map((sc: any, sIdx: number) => {
+                                  const { breakdown } = parseClassicExamQuestionBreakdown(
+                                    sc.scoresJson,
+                                    exam.questionMaxScoresJson,
+                                    exam.questionCount
+                                  );
+                                  const totalVal = Number(sc.totalScore) || 0;
+                                  const scoreColor = sc.isAbsent
+                                    ? '#DC2626'
+                                    : totalVal >= 85
+                                      ? '#059669'
+                                      : totalVal >= 70
+                                        ? '#2563EB'
+                                        : totalVal >= 50
+                                          ? '#D97706'
+                                          : '#DC2626';
+                                  const matchedStudent = students.find(
+                                    (st: any) => String(st.studentNumber || '').trim() === String(sc.studentNumber || '').trim()
+                                  );
+
+                                  return (
+                                    <View
+                                      key={`${sc.studentNumber}_${sIdx}`}
+                                      style={{
+                                        backgroundColor: '#F8FAFC',
+                                        borderRadius: 9,
+                                        padding: 9,
+                                        borderWidth: 1,
+                                        borderColor: '#E2E8F0',
+                                      }}
+                                    >
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                        <TouchableOpacity
+                                          style={{ flex: 1 }}
+                                          disabled={!matchedStudent}
+                                          onPress={() => {
+                                            if (matchedStudent) {
+                                              handleOpenStudentDetail(matchedStudent);
+                                            }
+                                          }}
+                                        >
+                                          <Text style={{ fontSize: 12.5, fontWeight: '700', color: matchedStudent ? '#4F46E5' : '#1E293B' }}>
+                                            {sc.studentNumber} • {sc.studentName || matchedStudent?.fullName || 'Öğrenci'}
+                                          </Text>
+                                        </TouchableOpacity>
+                                        <View
+                                          style={{
+                                            paddingHorizontal: 8,
+                                            paddingVertical: 3,
+                                            borderRadius: 6,
+                                            borderWidth: 1,
+                                            borderColor: scoreColor,
+                                            backgroundColor: `${scoreColor}15`,
+                                          }}
+                                        >
+                                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: scoreColor }}>
+                                            {sc.isAbsent ? 'Girmedi' : `${totalVal} / ${maxTotal}`}
+                                          </Text>
+                                        </View>
+                                      </View>
+
+                                      {!sc.isAbsent && breakdown.length > 0 && (
+                                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                                          {breakdown.map((q) => (
+                                            <View
+                                              key={q.qNo}
+                                              style={{
+                                                backgroundColor: '#FFFFFF',
+                                                borderWidth: 1,
+                                                borderColor: '#CBD5E1',
+                                                borderRadius: 5,
+                                                paddingHorizontal: 6,
+                                                paddingVertical: 2,
+                                              }}
+                                            >
+                                              <Text style={{ fontSize: 10.5, fontWeight: '600', color: '#334155' }}>
+                                                S{q.qNo}: <Text style={{ color: '#4F46E5', fontWeight: '700' }}>{q.score}</Text>/{q.maxScore}
+                                              </Text>
+                                            </View>
+                                          ))}
+                                        </View>
+                                      )}
+                                    </View>
+                                  );
+                                })
+                              )}
+                            </View>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
+              </ScrollView>
+            ) : (
             <ScrollView style={styles.classStudentsListScroll} showsVerticalScrollIndicator={false}>
               {(() => {
                 const classStudents = students.filter(
@@ -531,6 +803,7 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
                         <TouchableOpacity
                           style={styles.studentPhotoContainer}
                           onPress={() => handlePickAndUploadPhoto(student)}
+                          disabled={Platform.OS !== 'web'}
                           activeOpacity={0.8}
                         >
                           {isUploading ? (
@@ -544,9 +817,11 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
                               </Text>
                             </View>
                           )}
-                          <View style={styles.cameraBadge}>
-                            <Ionicons name="camera" size={11} color="#fff" />
-                          </View>
+                          {Platform.OS === 'web' && (
+                            <View style={styles.cameraBadge}>
+                              <Ionicons name="camera" size={11} color="#fff" />
+                            </View>
+                          )}
                         </TouchableOpacity>
 
                         {/* Bilgiler */}
@@ -610,13 +885,15 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
                           </TouchableOpacity>
                         )}
 
-                        <TouchableOpacity
-                          style={styles.cardActionBtn}
-                          onPress={() => handlePickAndUploadPhoto(student)}
-                        >
-                          <Ionicons name="camera-outline" size={13} color="#4F46E5" />
-                          <Text style={styles.cardActionBtnText}>Fotoğraf</Text>
-                        </TouchableOpacity>
+                        {Platform.OS === 'web' && (
+                          <TouchableOpacity
+                            style={styles.cardActionBtn}
+                            onPress={() => handlePickAndUploadPhoto(student)}
+                          >
+                            <Ionicons name="camera-outline" size={13} color="#4F46E5" />
+                            <Text style={styles.cardActionBtnText}>Fotoğraf</Text>
+                          </TouchableOpacity>
+                        )}
 
                         <TouchableOpacity
                           style={styles.cardActionBtn}
@@ -642,6 +919,7 @@ export function LessonPlanAndExcelModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 });
               })()}
             </ScrollView>
+            )}
           </View>
         </View>
       </Modal>

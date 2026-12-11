@@ -1,0 +1,90 @@
+gite hangi repodayım
+git remote -v
+git remote show origin
+# Tüm bilgileri tek seferde göster
+git status
+
+repo değişmek istersem
+git remote set-url origin https://github.com/yeni-kullanici/yeni-repo.git
+
+gitten pc ye çekmek için
+# İstediğiniz klasöre gidin
+cd C:/projelerim
+
+# Projeyi klonlayın
+git clone https://github.com/YOUR-USERNAME/YOUR-REPO.git
+----------------------------
+gite aktarmak için
+# Git'i başlat
+git init
+
+# Dosyaları hazırla
+git add .
+
+# İlk commit
+git commit -m "İlk commit"
+
+# GitHub repository'nizi bağlayın (YOUR-USERNAME ve YOUR-REPO yerine kendi bilgilerinizi yazın)
+git remote add origin https://github.com/YOUR-USERNAME/YOUR-REPO.git
+
+# Ana branch'i ayarla
+git branch -M main
+
+# Push et
+git push -u origin main
+---------------------------------
+Günlük Kullanım
+Değişiklikleri Push Etme (Gönderme):
+VS Code'da sol tarafta kaynak kontrolü (Source Control) ikonuna tıklayın veya terminal'de:
+bash# Değişiklikleri görüntüle
+git status
+
+# Tüm değişiklikleri ekle
+git add .
+
+# Commit oluştur
+git commit -m "Yapılan değişikliklerin açıklaması"
+
+# GitHub'a gönder
+git push
+Değişiklikleri Pull Etme (Çekme):
+Başka PC'de çalıştıktan sonra, diğer PC'de çalışmaya başlamadan önce:
+bash# En son değişiklikleri çek
+git pull
+-----------------------------------------------
+
+code --list-extensions >listem.txt
+
+code --uninstall-extension <eklenti-adı>
+``
+
+------------------------------
+git checkout -b backup
+
+Yaptığı şey:
+
+backup adında yeni bir branch oluşturur.
+Aynı anda o branch'e geçer.
+git checkout -b backup
+
+Yaptığı şey:
+
+backup adında yeni bir branch oluşturur.
+Aynı anda o branch'e geçer.
+
+git push origin main:backup
+Yerel bilgisayardaki main branch'ini al ve GitHub'daki backup branch'inin üzerine yaz.
+
+özet: 
+ilk kurulum şu şekilde olur:
+
+git checkout -b backup
+git push -u origin backup
+git checkout main
+
+Bundan sonra her yedek almak istediğinizde sadece:
+
+git push origin main:backup
+
+çalıştırmanız yeterlidir. Böylece GitHub'daki backup branch'iniz her zaman main'in çalışan son sürümünü saklar.
+------------------------------------------------------

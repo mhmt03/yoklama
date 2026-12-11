@@ -56,6 +56,10 @@ temp_dist/
 backups/
 server/OgretmenAjanda.Api/Backups/
 *.apk
+dist_ftp/
+dist_new/
+dist_web/
+upload_ftp.ps1
 server/OgretmenAjanda.Api/publish/
 server/OgretmenAjanda.Api/wwwroot/*
 !server/OgretmenAjanda.Api/wwwroot/.gitkeep

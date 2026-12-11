@@ -124,7 +124,7 @@ import { printDutyAssignments, DutyPrintSlot } from '../../utils/dutyPrintServic
 import { OptikModuleView } from '../../components/OptikModuleView';
 import { BackupModuleView } from '../../components/BackupModuleView';
 
-export type AdminTab = 'teachers' | 'classes' | 'lessons' | 'students' | 'schedule' | 'duty_assignment' | 'logs' | 'messages' | 'reports' | 'ai_settings' | 'radar' | 'optik' | 'backup';
+export type AdminTab = 'teachers' | 'classes' | 'lessons' | 'students' | 'schedule' | 'duty_assignment' | 'logs' | 'messages' | 'reports' | 'ai_settings' | 'radar' | 'who_teaches' | 'optik' | 'backup' | 'year_transition' | 'alumni';
 
 export interface StateSetter {
   (updater: (prev: any) => any): void;
@@ -195,6 +195,10 @@ export interface SchoolAdminCtx {
   setStudentLocalNotes: StateSetter;
   setStudentLocalGrades: StateSetter;
   setStudentLocalQuizzes: StateSetter;
+  setStudentClassicExams: StateSetter;
+  setClassClassicExams: StateSetter;
+  setLoadingClassClassicExams: StateSetter;
+  setClassModalViewMode: StateSetter;
   setLogs: StateSetter;
   setLoadingLogs: StateSetter;
   setLogUsers: StateSetter;
@@ -204,6 +208,11 @@ export interface SchoolAdminCtx {
   setSelectedLogRole: StateSetter;
   setSelectedLogAction: StateSetter;
   setSelectedLogTime: StateSetter;
+  logCustomStartDate?: string;
+  setLogCustomStartDate?: StateSetter;
+  logCustomEndDate?: string;
+  setLogCustomEndDate?: StateSetter;
+  handleDeleteFilteredLogs?: () => Promise<void>;
   setSelectedLogDevice: StateSetter;
   setLogSearch: StateSetter;
   setExportingLogs: StateSetter;
@@ -436,9 +445,18 @@ export interface SchoolAdminCtx {
   setPhotoPickerTargetId: StateSetter;
   setPhotoPickerSearch: StateSetter;
   setSingleStudentPdfModalVisible: StateSetter;
+  setSingleStudentSourceModalVisible: StateSetter;
   setSingleStudentPdfTarget: StateSetter;
   setSingleStudentPdfSearch: StateSetter;
   setSingleStudentPdfUploading: StateSetter;
+  setPdfRegionModalVisible: StateSetter;
+  setPdfRegionSession: StateSetter;
+  setPdfRegionPage: StateSetter;
+  setPdfRegionPreviewUrl: StateSetter;
+  setPdfRegionBox: StateSetter;
+  setPdfRegionUseAi: StateSetter;
+  setPdfRegionExtracting: StateSetter;
+  setPdfRegionStatusText: StateSetter;
   setExportingReportType: StateSetter;
   setReportTeacherBranch: StateSetter;
   setReportTeacherRole: StateSetter;
@@ -521,6 +539,11 @@ export interface SchoolAdminCtx {
   studentLocalNotes: any[];
   studentLocalGrades: any;
   studentLocalQuizzes: any[];
+  studentClassicExams: any[];
+  classClassicExams: any[];
+  loadingClassClassicExams: boolean;
+  classModalViewMode: 'students' | 'exams';
+  handleLoadClassClassicExams?: (cls: any) => Promise<void>;
   logs: any[];
   loadingLogs: boolean;
   logUsers: any[];
@@ -529,7 +552,7 @@ export interface SchoolAdminCtx {
   selectedLogUser: string;
   selectedLogRole: string;
   selectedLogAction: string;
-  selectedLogTime: 'all' | 'today' | 'last7' | 'month';
+  selectedLogTime: 'all' | 'today' | 'last7' | 'month' | 'custom';
   selectedLogDevice: 'all' | 'pc' | 'mobil';
   logSearch: string;
   exportingLogs: boolean;
@@ -747,6 +770,15 @@ export interface SchoolAdminCtx {
   newDutyNotes: string;
   savingDuty: boolean;
   importingDutyExcel: boolean;
+  dutyExcelMappingModalVisible?: boolean;
+  setDutyExcelMappingModalVisible?: StateSetter;
+  pendingDutyExcelBatch?: any[];
+  setPendingDutyExcelBatch?: StateSetter;
+  dutyExcelUnknownNames?: string[];
+  setDutyExcelUnknownNames?: StateSetter;
+  dutyExcelMapping?: Record<string, string>;
+  setDutyExcelMapping?: StateSetter;
+  handleConfirmDutyExcelMapping?: () => Promise<void>;
   downloadingDutyTemplate: boolean;
   freeTeachersList: any[];
   slotModalVisible: boolean;
@@ -792,9 +824,22 @@ export interface SchoolAdminCtx {
   photoPickerTargetId: string | null;
   photoPickerSearch: string;
   singleStudentPdfModalVisible: boolean;
+  singleStudentSourceModalVisible: boolean;
+  handlePickSingleImageFile?: (student: any) => Promise<void>;
+  handlePickDocumentAlbumForStudent?: (student: any, kind: 'pdf' | 'word' | 'excel' | 'any') => Promise<void>;
   singleStudentPdfTarget: any;
   singleStudentPdfSearch: string;
   singleStudentPdfUploading: boolean;
+  pdfRegionModalVisible: boolean;
+  pdfRegionSession: any;
+  pdfRegionPage: number;
+  pdfRegionPreviewUrl: string | null;
+  pdfRegionBox: { x1: number; y1: number; x2: number; y2: number } | null;
+  pdfRegionUseAi: boolean;
+  pdfRegionExtracting: boolean;
+  pdfRegionStatusText: string;
+  handleChangePdfRegionPage?: (pageNum: number) => Promise<void>;
+  handleRunHybridPdfExtraction?: () => Promise<void>;
   exportingReportType: string | null;
   reportTeacherBranch: string;
   reportTeacherRole: string;
@@ -921,7 +966,8 @@ export const styles: Record<string, any> = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#CBD5E1',
     borderRadius: 10,
-    outline: 'none',
+    outlineStyle: 'none',
+    outlineWidth: 0,
     cursor: 'pointer',
   } as any,
   mobileSelectPickerBtn: {

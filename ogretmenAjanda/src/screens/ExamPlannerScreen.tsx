@@ -18,7 +18,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Colors } from '../theme/colors';
-import { getBaseApiUrl, getAuthToken, getActiveSchoolId } from '../services/apiClient';
+import { getBaseApiUrl, getAuthToken, getActiveSchoolId, getActiveUserSession } from '../services/apiClient';
+import { hasPermissionKey } from '../utils/permissionCatalog';
 import {
   fetchExamRooms,
   saveExamRoom,
@@ -31,6 +32,7 @@ import {
   toggleExamPublish,
   fetchExamDetails,
   placeStudentsInExam,
+  DistributionMode,
   updateProctorTeacher,
   swapOrMoveStudentSeat,
   fetchAvailableProctors,
@@ -45,6 +47,15 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
   const insets = useSafeAreaInsets();
   const [activeTab, setActiveTab] = useState<ActiveTab>('exams');
   const [loading, setLoading] = useState(false);
+  const [canPlanButterfly, setCanPlanButterfly] = useState(true);
+
+  useEffect(() => {
+    getActiveUserSession().then((sess) => {
+      if (sess) {
+        setCanPlanButterfly(hasPermissionKey(sess, 'kelebek.planlama'));
+      }
+    });
+  }, []);
 
   // Veriler
   const [exams, setExams] = useState<WrittenExamItem[]>([]);
@@ -96,7 +107,8 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
   const [selectedGradeQuick, setSelectedGradeQuick] = useState<string | null>(null);
   const [quickLessonInput, setQuickLessonInput] = useState('');
   const [selectedRoomIdsForDistribute, setSelectedRoomIdsForDistribute] = useState<string[]>([]);
-  const [isButterfly, setIsButterfly] = useState(true);
+  const [distributionMode, setDistributionMode] = useState<DistributionMode>('butterfly');
+  const isButterfly = distributionMode === 'butterfly';
   const [distributing, setDistributing] = useState(false);
 
   // Raporlama & Excel Export State
@@ -633,26 +645,38 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
       Alert.alert('Uyarı', 'Lütfen en az bir şube seçin.');
       return;
     }
-    if (selectedRoomIdsForDistribute.length === 0) {
-      Alert.alert('Uyarı', 'Lütfen en az bir salon seçin.');
-      return;
+
+    const isBranchInClass = distributionMode === 'branch_inclass';
+
+    if (!isBranchInClass) {
+      if (selectedRoomIdsForDistribute.length === 0) {
+        Alert.alert('Uyarı', 'Lütfen en az bir salon seçin.');
+        return;
+      }
+      if (totalCandidateStudents > totalSelectedRoomsCapacity) {
+        Alert.alert(
+          'Kapasite Yetersiz',
+          `Seçilen şubelerdeki toplam öğrenci sayısı (${totalCandidateStudents}), seçilen salonların toplam kapasitesini (${totalSelectedRoomsCapacity}) aşıyor. Lütfen daha fazla salon seçin.`
+        );
+        return;
+      }
     }
-    if (totalCandidateStudents > totalSelectedRoomsCapacity) {
-      Alert.alert(
-        'Kapasite Yetersiz',
-        `Seçilen şubelerdeki toplam öğrenci sayısı (${totalCandidateStudents}), seçilen salonların toplam kapasitesini (${totalSelectedRoomsCapacity}) aşıyor. Lütfen daha fazla salon seçin.`
-      );
-      return;
-    }
+
+    // Kendi şubesinde dağıtımda salon seçimi zorunlu değildir; ancak sunucudaki olası salon listesi validasyonlarına
+    // takılmamak için salon seçilmemişse bile sistemdeki kayıtlı salon ID'leri otomatik taşınır.
+    const effectiveRoomIds = isBranchInClass
+      ? (selectedRoomIdsForDistribute.length > 0 ? selectedRoomIdsForDistribute : rooms.map((r) => r.id))
+      : selectedRoomIdsForDistribute;
 
     setDistributing(true);
     try {
       const res = await placeStudentsInExam({
         examId: selectedExamId,
-        selectedRoomIds: selectedRoomIdsForDistribute,
+        selectedRoomIds: effectiveRoomIds,
         selectedBranches: selectedBranches,
         branchLessons: branchLessons,
-        isButterfly: isButterfly,
+        isButterfly: distributionMode === 'butterfly',
+        distributionMode: distributionMode,
       });
 
       if (res.success) {
@@ -980,21 +1004,25 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
           <Text style={[styles.tabText, activeTab === 'exams' && styles.tabTextActive]}>Sınavlar</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'rooms' && styles.tabItemActive]}
-          onPress={() => setActiveTab('rooms')}
-        >
-          <Ionicons name="business-outline" size={17} color={activeTab === 'rooms' ? '#4F46E5' : '#64748B'} />
-          <Text style={[styles.tabText, activeTab === 'rooms' && styles.tabTextActive]}>Salonlar</Text>
-        </TouchableOpacity>
+        {canPlanButterfly && (
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'rooms' && styles.tabItemActive]}
+            onPress={() => setActiveTab('rooms')}
+          >
+            <Ionicons name="business-outline" size={17} color={activeTab === 'rooms' ? '#4F46E5' : '#64748B'} />
+            <Text style={[styles.tabText, activeTab === 'rooms' && styles.tabTextActive]}>Salonlar</Text>
+          </TouchableOpacity>
+        )}
 
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'distribute' && styles.tabItemActive]}
-          onPress={() => setActiveTab('distribute')}
-        >
-          <Ionicons name="git-network-outline" size={17} color={activeTab === 'distribute' ? '#4F46E5' : '#64748B'} />
-          <Text style={[styles.tabText, activeTab === 'distribute' && styles.tabTextActive]}>Dağıtım</Text>
-        </TouchableOpacity>
+        {canPlanButterfly && (
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'distribute' && styles.tabItemActive]}
+            onPress={() => setActiveTab('distribute')}
+          >
+            <Ionicons name="git-network-outline" size={17} color={activeTab === 'distribute' ? '#4F46E5' : '#64748B'} />
+            <Text style={[styles.tabText, activeTab === 'distribute' && styles.tabTextActive]}>Dağıtım</Text>
+          </TouchableOpacity>
+        )}
 
         <TouchableOpacity
           style={[styles.tabItem, activeTab === 'results' && styles.tabItemActive]}
@@ -1004,6 +1032,15 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
           <Text style={[styles.tabText, activeTab === 'results' && styles.tabTextActive]}>Yerleşim & Excel</Text>
         </TouchableOpacity>
       </View>
+
+      {!canPlanButterfly && (
+        <View style={{ backgroundColor: '#EFF6FF', borderBottomWidth: 1, borderBottomColor: '#BFDBFE', paddingHorizontal: 14, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name="eye-outline" size={16} color="#1D4ED8" />
+          <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#1E40AF', flex: 1 }}>
+            Salt Görüntüleme Modu: Kelebek sınav oturma planlarını ve salon listelerini inceleyebilirsiniz (Sınav oluşturma ve yerleşim yapma yetkiniz kapalıdır).
+          </Text>
+        </View>
+      )}
 
       {loading && (
         <View style={styles.loadingBar}>
@@ -1022,10 +1059,12 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
               <Text style={styles.sectionTitle}>Kayıtlı Yazılı Sınavları</Text>
               <Text style={styles.sectionSub}>Sınav tarihi, ders saati ve yerleşim durumları</Text>
             </View>
-            <TouchableOpacity style={styles.primaryBtn} onPress={handleOpenExamModal}>
-              <Ionicons name="add" size={18} color="#FFFFFF" />
-              <Text style={styles.primaryBtnText}>Yeni Sınav Tanımla</Text>
-            </TouchableOpacity>
+            {canPlanButterfly && (
+              <TouchableOpacity style={styles.primaryBtn} onPress={handleOpenExamModal}>
+                <Ionicons name="add" size={18} color="#FFFFFF" />
+                <Text style={styles.primaryBtnText}>Yeni Sınav Tanımla</Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           {exams.length === 0 ? (
@@ -1081,32 +1120,46 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
                     </View>
                   </View>
 
-                  <View style={styles.examActionCol}>
-                    <TouchableOpacity
-                      style={[styles.actionBtnSmall, { backgroundColor: '#EEF2FF' }]}
-                      onPress={() => handleOpenEditExamModal(ex)}
-                      accessibilityLabel="Sınavı Düzenle"
-                    >
-                      <Ionicons name="pencil" size={17} color="#4F46E5" />
-                    </TouchableOpacity>
+                  {canPlanButterfly ? (
+                    <View style={styles.examActionCol}>
+                      <TouchableOpacity
+                        style={[styles.actionBtnSmall, { backgroundColor: '#EEF2FF' }]}
+                        onPress={() => handleOpenEditExamModal(ex)}
+                        accessibilityLabel="Sınavı Düzenle"
+                      >
+                        <Ionicons name="pencil" size={17} color="#4F46E5" />
+                      </TouchableOpacity>
 
-                    <TouchableOpacity
-                      style={styles.actionBtnSmall}
-                      onPress={() => {
-                        setSelectedExamId(ex.id);
-                        setActiveTab('distribute');
-                      }}
-                    >
-                      <Ionicons name="git-network" size={18} color="#4F46E5" />
-                    </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.actionBtnSmall}
+                        onPress={() => {
+                          setSelectedExamId(ex.id);
+                          setActiveTab('distribute');
+                        }}
+                      >
+                        <Ionicons name="git-network" size={18} color="#4F46E5" />
+                      </TouchableOpacity>
 
-                    <TouchableOpacity
-                      style={[styles.actionBtnSmall, { backgroundColor: '#FEE2E2' }]}
-                      onPress={() => handleDeleteExam(ex.id, ex.name)}
-                    >
-                      <Ionicons name="trash-outline" size={18} color="#DC2626" />
-                    </TouchableOpacity>
-                  </View>
+                      <TouchableOpacity
+                        style={[styles.actionBtnSmall, { backgroundColor: '#FEE2E2' }]}
+                        onPress={() => handleDeleteExam(ex.id, ex.name)}
+                      >
+                        <Ionicons name="trash-outline" size={18} color="#DC2626" />
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <View style={styles.examActionCol}>
+                      <TouchableOpacity
+                        style={[styles.actionBtnSmall, { backgroundColor: '#EEF2FF', paddingHorizontal: 10, width: 'auto' }]}
+                        onPress={() => {
+                          setSelectedExamId(ex.id);
+                          setActiveTab('results');
+                        }}
+                      >
+                        <Ionicons name="eye-outline" size={17} color="#4F46E5" />
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </TouchableOpacity>
               );
             })
@@ -1359,112 +1412,179 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
           </View>
 
           {/* ADIM B: SALON SEÇİMİ VE CANLI KAPASİTE */}
-          <View style={styles.wizardCard}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={styles.cardHeaderLabel}>3. KULLANILACAK SALONLAR</Text>
-              <TouchableOpacity
-                onPress={() => {
-                  if (selectedRoomIdsForDistribute.length === rooms.length) {
-                    setSelectedRoomIdsForDistribute([]);
-                  } else {
-                    setSelectedRoomIdsForDistribute(rooms.map((r) => r.id));
-                  }
-                }}
-              >
-                <Text style={{ fontSize: 12, fontWeight: '700', color: '#4F46E5' }}>
-                  {selectedRoomIdsForDistribute.length === rooms.length ? 'Tümünü Kaldır' : 'Tümünü Seç'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            {/* Canlı Kapasite Sayacı */}
-            <View
-              style={[
-                styles.capacityMeterCard,
-                totalCandidateStudents > totalSelectedRoomsCapacity
-                  ? styles.capacityMeterCardDanger
-                  : styles.capacityMeterCardSuccess,
-              ]}
-            >
-              <View style={{ flex: 1 }}>
-                <Text style={styles.capacityMeterTitle}>
-                  {totalCandidateStudents <= totalSelectedRoomsCapacity ? '✅ Kapasite Yeterli' : '⚠️ Kapasite Yetersiz!'}
-                </Text>
-                <Text style={styles.capacityMeterSub}>
-                  Gereken: <Text style={{ fontWeight: '800' }}>{totalCandidateStudents}</Text> Öğrenci  |  Seçilen Salon Kapasitesi: <Text style={{ fontWeight: '800' }}>{totalSelectedRoomsCapacity}</Text>
-                </Text>
-              </View>
-              <View style={styles.capacityBadge}>
-                <Text style={styles.capacityBadgeText}>
-                  {totalSelectedRoomsCapacity - totalCandidateStudents >= 0
-                    ? `+${totalSelectedRoomsCapacity - totalCandidateStudents} Boş Sıra`
-                    : `${totalCandidateStudents - totalSelectedRoomsCapacity} Eksik`}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.roomSelectGrid}>
-              {rooms.map((rm) => {
-                const isRoomSel = selectedRoomIdsForDistribute.includes(rm.id);
-                return (
-                  <TouchableOpacity
-                    key={rm.id}
-                    style={[styles.roomSelectCard, isRoomSel && styles.roomSelectCardActive]}
-                    onPress={() => {
-                      if (isRoomSel) {
-                        setSelectedRoomIdsForDistribute(selectedRoomIdsForDistribute.filter((id) => id !== rm.id));
-                      } else {
-                        setSelectedRoomIdsForDistribute([...selectedRoomIdsForDistribute, rm.id]);
-                      }
-                    }}
-                  >
-                    <Ionicons
-                      name={isRoomSel ? 'checkmark-circle' : 'ellipse-outline'}
-                      size={18}
-                      color={isRoomSel ? '#4F46E5' : '#94A3B8'}
-                    />
-                    <View style={{ flex: 1, marginLeft: 6 }}>
-                      <Text style={[styles.roomSelectName, isRoomSel && { color: '#4F46E5', fontWeight: '700' }]}>
-                        {rm.roomName}
+          {(() => {
+            const isBranchInClass = distributionMode === 'branch_inclass';
+            return (
+              <View style={[styles.wizardCard, isBranchInClass && { opacity: 0.7 }]}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Text style={styles.cardHeaderLabel}>3. KULLANILACAK SALONLAR</Text>
+                    {isBranchInClass && (
+                      <View style={styles.disabledBadge}>
+                        <Ionicons name="lock-closed" size={11} color="#B45309" />
+                        <Text style={styles.disabledBadgeText}>Pasif (Kendi Şubesinde)</Text>
+                      </View>
+                    )}
+                  </View>
+                  {!isBranchInClass && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        if (selectedRoomIdsForDistribute.length === rooms.length) {
+                          setSelectedRoomIdsForDistribute([]);
+                        } else {
+                          setSelectedRoomIdsForDistribute(rooms.map((r) => r.id));
+                        }
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: '#4F46E5' }}>
+                        {selectedRoomIdsForDistribute.length === rooms.length ? 'Tümünü Kaldır' : 'Tümünü Seç'}
                       </Text>
-                      <Text style={styles.roomSelectSub}>
-                        {rm.capacity} Kişi • {rm.tag}
+                    </TouchableOpacity>
+                  )}
+                </View>
+
+                {isBranchInClass ? (
+                  <View style={styles.branchInClassNotice}>
+                    <Ionicons name="information-circle" size={22} color="#B45309" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.branchInClassNoticeTitle}>Salon Seçimi Otomatik Olarak Pasiftir</Text>
+                      <Text style={styles.branchInClassNoticeSub}>
+                        "Kendi Şubesinde Kar & Oturt" seçeneğinde öğrenciler harici salonlara dağıtılmaz. Seçtiğiniz {selectedBranches.length} şubenin toplam {totalCandidateStudents} öğrencisi doğrudan kendi sınıf şubelerine (1'den sınıf mevcuduna kadar) rastgele sırayla oturtulacaktır.
                       </Text>
                     </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
+                  </View>
+                ) : (
+                  <>
+                    {/* Canlı Kapasite Sayacı */}
+                    <View
+                      style={[
+                        styles.capacityMeterCard,
+                        totalCandidateStudents > totalSelectedRoomsCapacity
+                          ? styles.capacityMeterCardDanger
+                          : styles.capacityMeterCardSuccess,
+                      ]}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.capacityMeterTitle}>
+                          {totalCandidateStudents <= totalSelectedRoomsCapacity ? '✅ Kapasite Yeterli' : '⚠️ Kapasite Yetersiz!'}
+                        </Text>
+                        <Text style={styles.capacityMeterSub}>
+                          Gereken: <Text style={{ fontWeight: '800' }}>{totalCandidateStudents}</Text> Öğrenci  |  Seçilen Salon Kapasitesi: <Text style={{ fontWeight: '800' }}>{totalSelectedRoomsCapacity}</Text>
+                        </Text>
+                      </View>
+                      <View style={styles.capacityBadge}>
+                        <Text style={styles.capacityBadgeText}>
+                          {totalSelectedRoomsCapacity - totalCandidateStudents >= 0
+                            ? `+${totalSelectedRoomsCapacity - totalCandidateStudents} Boş Sıra`
+                            : `${totalCandidateStudents - totalSelectedRoomsCapacity} Eksik`}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.roomSelectGrid}>
+                      {rooms.map((rm) => {
+                        const isRoomSel = selectedRoomIdsForDistribute.includes(rm.id);
+                        return (
+                          <TouchableOpacity
+                            key={rm.id}
+                            style={[styles.roomSelectCard, isRoomSel && styles.roomSelectCardActive]}
+                            onPress={() => {
+                              if (isRoomSel) {
+                                setSelectedRoomIdsForDistribute(selectedRoomIdsForDistribute.filter((id) => id !== rm.id));
+                              } else {
+                                setSelectedRoomIdsForDistribute([...selectedRoomIdsForDistribute, rm.id]);
+                              }
+                            }}
+                          >
+                            <Ionicons
+                              name={isRoomSel ? 'checkmark-circle' : 'ellipse-outline'}
+                              size={18}
+                              color={isRoomSel ? '#4F46E5' : '#94A3B8'}
+                            />
+                            <View style={{ flex: 1, marginLeft: 6 }}>
+                              <Text style={[styles.roomSelectName, isRoomSel && { color: '#4F46E5', fontWeight: '700' }]}>
+                                {rm.roomName}
+                              </Text>
+                              <Text style={styles.roomSelectSub}>
+                                {rm.capacity} Kişi • {rm.tag}
+                              </Text>
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </>
+                )}
+              </View>
+            );
+          })()}
 
           {/* ADIM C: DAĞITIM YÖNTEMİ & ÇALIŞTIRMA */}
           <View style={styles.wizardCard}>
             <Text style={styles.cardHeaderLabel}>4. DAĞITIM STRATEJİSİ</Text>
 
-            <View style={styles.strategyRow}>
+            <View style={styles.strategyGrid}>
+              {/* Strateji 1: Kelebek Dağıtım */}
               <TouchableOpacity
-                style={[styles.strategyCard, isButterfly && styles.strategyCardActive]}
-                onPress={() => setIsButterfly(true)}
+                style={[styles.strategyCard, distributionMode === 'butterfly' && styles.strategyCardActive]}
+                onPress={() => setDistributionMode('butterfly')}
               >
                 <View style={styles.strategyIconWrap}>
-                  <Ionicons name="sparkles" size={20} color={isButterfly ? '#4F46E5' : '#64748B'} />
+                  <Ionicons name="sparkles" size={20} color={distributionMode === 'butterfly' ? '#4F46E5' : '#64748B'} />
                 </View>
-                <Text style={[styles.strategyTitle, isButterfly && { color: '#4F46E5' }]}>Kelebek Dağıtım (Önerilen)</Text>
+                <Text style={[styles.strategyTitle, distributionMode === 'butterfly' && { color: '#4F46E5' }]}>
+                  Kelebek Dağıtım (Önerilen)
+                </Text>
                 <Text style={styles.strategySub}>
                   Farklı ders ve kademeler yan yana / ardışık gelecek şekilde çapraz yerleştirilir.
                 </Text>
               </TouchableOpacity>
 
+              {/* Strateji 2: Homojen Dağıtım */}
               <TouchableOpacity
-                style={[styles.strategyCard, !isButterfly && styles.strategyCardActive]}
-                onPress={() => setIsButterfly(false)}
+                style={[styles.strategyCard, distributionMode === 'homogeneous' && styles.strategyCardActive]}
+                onPress={() => setDistributionMode('homogeneous')}
               >
                 <View style={styles.strategyIconWrap}>
-                  <Ionicons name="shuffle" size={20} color={!isButterfly ? '#4F46E5' : '#64748B'} />
+                  <Ionicons name="shuffle" size={20} color={distributionMode === 'homogeneous' ? '#4F46E5' : '#64748B'} />
                 </View>
-                <Text style={[styles.strategyTitle, !isButterfly && { color: '#4F46E5' }]}>Homojen Dağıtım</Text>
+                <Text style={[styles.strategyTitle, distributionMode === 'homogeneous' && { color: '#4F46E5' }]}>
+                  Homojen Dağıtım
+                </Text>
                 <Text style={styles.strategySub}>
-                  Öğrenciler rastgele karıştırılarak salonlara eşit oranda dağıtılır.
+                  Tüm öğrenciler tek havuzda karıştırılarak salonlara eşit oranda dağıtılır.
+                </Text>
+              </TouchableOpacity>
+
+              {/* Strateji 3: Sınıf Düzeyi İçinde Kar (1. İstenen) */}
+              <TouchableOpacity
+                style={[styles.strategyCard, distributionMode === 'grade_level' && styles.strategyCardActive]}
+                onPress={() => setDistributionMode('grade_level')}
+              >
+                <View style={styles.strategyIconWrap}>
+                  <Ionicons name="layers" size={20} color={distributionMode === 'grade_level' ? '#4F46E5' : '#64748B'} />
+                </View>
+                <Text style={[styles.strategyTitle, distributionMode === 'grade_level' && { color: '#4F46E5' }]}>
+                  Sınıf Düzeyi İçinde Kar
+                </Text>
+                <Text style={styles.strategySub}>
+                  Öğrenciler kendi sınıf düzeyi (kademe) içinde karıştırılır ve seçilen salonlara rastgele oturtulur.
+                </Text>
+              </TouchableOpacity>
+
+              {/* Strateji 4: Kendi Şubesinde Kar & Oturt (2. İstenen) */}
+              <TouchableOpacity
+                style={[styles.strategyCard, distributionMode === 'branch_inclass' && styles.strategyCardActive]}
+                onPress={() => setDistributionMode('branch_inclass')}
+              >
+                <View style={styles.strategyIconWrap}>
+                  <Ionicons name="home" size={20} color={distributionMode === 'branch_inclass' ? '#4F46E5' : '#64748B'} />
+                </View>
+                <Text style={[styles.strategyTitle, distributionMode === 'branch_inclass' && { color: '#4F46E5' }]}>
+                  Kendi Şubesinde Kar & Oturt
+                </Text>
+                <Text style={styles.strategySub}>
+                  Öğrenciler kendi şubesi içinde karıştırılır ve kendi şubesine oturtulur. Salon seçimi otomatik pasiftir.
                 </Text>
               </TouchableOpacity>
             </View>
@@ -1480,7 +1600,11 @@ export const ExamPlannerScreen: React.FC<{ navigation: any }> = ({ navigation })
                 <Ionicons name="flash" size={20} color="#FFFFFF" />
               )}
               <Text style={styles.runDistributeBtnText}>
-                {distributing ? 'Öğrenciler Yerleştiriliyor...' : 'Öğrencileri Oturt ve Planı Hazırla'}
+                {distributing
+                  ? 'Öğrenciler Yerleştiriliyor...'
+                  : distributionMode === 'branch_inclass'
+                  ? 'Öğrencileri Kendi Şubelerine Oturt ve Planı Hazırla'
+                  : 'Öğrencileri Oturt ve Planı Hazırla'}
               </Text>
             </TouchableOpacity>
           </View>
@@ -3606,8 +3730,15 @@ const styles = StyleSheet.create({
     gap: 10,
     marginVertical: 12,
   },
+  strategyGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginVertical: 12,
+  },
   strategyCard: {
-    flex: 1,
+    flexBasis: '48%',
+    flexGrow: 1,
     padding: 12,
     borderRadius: 10,
     backgroundColor: '#F8FAFC',
@@ -3631,6 +3762,44 @@ const styles = StyleSheet.create({
     color: '#64748B',
     marginTop: 4,
     lineHeight: 15,
+  },
+  disabledBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+  },
+  disabledBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#B45309',
+  },
+  branchInClassNotice: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 8,
+    padding: 12,
+    marginTop: 10,
+  },
+  branchInClassNoticeTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#92400E',
+    marginBottom: 2,
+  },
+  branchInClassNoticeSub: {
+    fontSize: 12,
+    color: '#B45309',
+    lineHeight: 17,
   },
   runDistributeBtn: {
     flexDirection: 'row',

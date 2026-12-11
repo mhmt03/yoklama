@@ -5,7 +5,6 @@ import {
   StyleSheet,
   TouchableOpacity,
   ScrollView,
-  StatusBar,
   TextInput,
   Alert,
   ActivityIndicator,
@@ -15,15 +14,18 @@ import {
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets, SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '../theme/colors';
 
-import { apiRequest, saveAuthToken, getActiveUserSession, clearAuthSession } from '../services/apiClient';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { apiRequest, DEFAULT_API_URL, saveAuthToken, getActiveUserSession, clearAuthSession } from '../services/apiClient';
 import { logoutUserRole } from '../utils/roleService';
 import { fetchStudentPortalFeed } from '../services/syncService';
 import { markMessageAsRead, markAllMessagesAsRead, setCachedUnreadCount } from '../services/messageNotificationService';
 import { FloatingMessageBubble } from '../components/FloatingMessageBubble';
 import { fetchStudentExamSeatings } from '../database/operations/examPlannerOperations';
+import { getSharedClassicExamsForStudent } from '../database/operations/classicExamOperations';
 import { OptikModuleView } from '../components/OptikModuleView';
 
 interface StudentDashboardScreenProps {
@@ -50,17 +52,28 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
   // Giriş Modu: 'student' veya 'parent'
   const [loginMode, setLoginMode] = useState<'student' | 'parent'>(initialMode);
   const [schoolCode, setSchoolCode] = useState('');
+  const [rememberSchoolCode, setRememberSchoolCode] = useState(true);
   const [studentNumber, setStudentNumber] = useState('');
   const [password, setPassword] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
+  // Öğrenci / Veli Tekil Mesaj Gönderme State'leri
+  const [studentMessages, setStudentMessages] = useState<any[]>([]);
+  const [sendMsgModalVisible, setSendMsgModalVisible] = useState(false);
+  const [selectedRecipient, setSelectedRecipient] = useState<any | null>(null);
+  const [newMsgText, setNewMsgText] = useState('');
+  const [sendingMsg, setSendingMsg] = useState(false);
+  const [replyingToMsg, setReplyingToMsg] = useState<any | null>(null);
+
   // Portal Verileri
   const [feed, setFeed] = useState<{
+    school?: { id: string; name: string; code: string; logoPath?: string | null };
     student: any;
     assignments: any[];
     evaluations: any[];
     schedules?: any[];
     teachers?: any[];
+    messageRecipients?: any[];
     announcements?: any[];
     unreadCount?: number;
   } | null>(null);
@@ -81,8 +94,16 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
 
   // Yazılı Sınav Oturma Yerleri State
   const [examSeatings, setExamSeatings] = useState<any[]>([]);
+  // Yerel SQLite'tan Paylaşılan Klasik Sınav Sonuçları
+  const [localClassicExams, setLocalClassicExams] = useState<any[]>([]);
 
   useEffect(() => {
+    AsyncStorage.getItem('@remembered_student_school_code').then((savedCode) => {
+      if (savedCode) {
+        setSchoolCode(savedCode);
+        setRememberSchoolCode(true);
+      }
+    }).catch(() => { });
     checkActiveSession();
   }, []);
 
@@ -92,7 +113,7 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
       const active = await getActiveUserSession();
       if (active && (active.role === 'STUDENT' || active.role === 'PARENT')) {
         setSession(active);
-        await loadPortalData(active.userId, active.role);
+        await loadPortalData(active.userId, active.role, active.username);
         if (active.schoolId && active.username) {
           fetchStudentExamSeatings(active.schoolId, active.username).then(setExamSeatings);
         }
@@ -104,15 +125,40 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
     }
   };
 
-  const loadPortalData = async (studentId: string, role?: string) => {
+  const loadPortalData = async (studentId: string, role?: string, fallbackStudentNo?: string) => {
     try {
       const activeRole = role || session?.role || (loginMode === 'parent' ? 'PARENT' : 'STUDENT');
-      const data = await fetchStudentPortalFeed(studentId, activeRole);
-      setFeed(data);
-      if (data?.student?.studentNumber && (session?.schoolId || data?.student?.schoolId)) {
-        const sId = session?.schoolId || data.student.schoolId;
-        const seatings = await fetchStudentExamSeatings(sId, data.student.studentNumber);
-        setExamSeatings(seatings);
+      const viewerRole = activeRole === 'PARENT' ? 'parent' : 'student';
+
+      let resolvedStudentNo = fallbackStudentNo || session?.username || studentNumber;
+      try {
+        const data = await fetchStudentPortalFeed(studentId, activeRole);
+        setFeed(data);
+        const targetSchoolId = data?.school?.id || session?.schoolId;
+        if (targetSchoolId) {
+          apiRequest<any[]>(`messages?schoolId=${encodeURIComponent(targetSchoolId)}`, 'GET')
+            .then((mRes) => {
+              if (mRes.success && Array.isArray(mRes.data)) {
+                setStudentMessages(mRes.data);
+              }
+            })
+            .catch(() => { });
+        }
+        if (data?.student?.studentNumber) {
+          resolvedStudentNo = data.student.studentNumber;
+        }
+        if (data?.student?.studentNumber && (session?.schoolId || data?.student?.schoolId)) {
+          const sId = session?.schoolId || data.student.schoolId;
+          const seatings = await fetchStudentExamSeatings(sId, data.student.studentNumber);
+          setExamSeatings(seatings);
+        }
+      } catch {
+        // Sunucu erişilemezse bile yerel sınavlar gösterilsin
+      }
+
+      if (resolvedStudentNo) {
+        const localExams = await getSharedClassicExamsForStudent(String(resolvedStudentNo), viewerRole);
+        setLocalClassicExams(localExams);
       }
     } catch (e: any) {
       // console.warn('Portal verisi çekilemedi:', e?.message || e);
@@ -152,6 +198,11 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
       });
 
       if (res.success && res.data) {
+        if (rememberSchoolCode) {
+          await AsyncStorage.setItem('@remembered_student_school_code', schoolCode.trim().toUpperCase()).catch(() => { });
+        } else {
+          await AsyncStorage.removeItem('@remembered_student_school_code').catch(() => { });
+        }
         await saveAuthToken(res.data.token, res.data);
         setSession(res.data);
         await loadPortalData(res.data.userId, res.data.role);
@@ -241,10 +292,10 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
       setFeed((prev: any) =>
         prev
           ? {
-              ...prev,
-              announcements: prev.announcements?.map((a: any) => ({ ...a, isRead: true })) || [],
-              unreadCount: 0,
-            }
+            ...prev,
+            announcements: prev.announcements?.map((a: any) => ({ ...a, isRead: true })) || [],
+            unreadCount: 0,
+          }
           : prev
       );
     }
@@ -253,10 +304,16 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
     }
   };
 
-  // Mesajlar sekmesine geçildiğinde tüm mesajları otomatik okundu yap
+  // Mesajlar sekmesine geçildiğinde tüm mesajları otomatik okundu yap, Sınavlar sekmesine geçildiğinde yerel klasik sınavları yenile
   useEffect(() => {
     if (activeTab === 'messages') {
       handleMarkAllMessagesRead(true);
+    } else if (activeTab === 'quizzes') {
+      const sNo = feed?.student?.studentNumber || session?.username || studentNumber;
+      const vRole = (session?.role || (loginMode === 'parent' ? 'PARENT' : 'STUDENT')) === 'PARENT' ? 'parent' : 'student';
+      if (sNo) {
+        getSharedClassicExamsForStudent(String(sNo), vRole).then(setLocalClassicExams);
+      }
     }
   }, [activeTab]);
 
@@ -268,16 +325,63 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
   const teachers = feed?.teachers || [];
   const announcements = feed?.announcements || [];
 
-  // Quizler (Type == 'QUIZ' veya Score tanımlı olanlar)
+  // Quizler ve Klasik Sınav Sonuçları (Soru Dağılımlı Birleştirilmiş Liste)
   const quizzes = useMemo(() => {
-    return evaluations.filter(
-      (e) => String(e.type || '').toUpperCase() === 'QUIZ' || (e.score !== undefined && e.score !== null)
+    const parseExamDetails = (item: any) => {
+      if (item.questionBreakdown && Array.isArray(item.questionBreakdown)) {
+        return item;
+      }
+      const rawContent = String(item.content || '');
+      const breakdownList: Array<{ qNo: number; score: number; maxScore: number }> = [];
+      let maxTotal = item.maxTotal || 0;
+
+      // "S1: 8/10 • S2: 10/10" formatını ayrıştır
+      const regex = /S(\d+)\s*:\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/gi;
+      let match = regex.exec(rawContent);
+      while (match) {
+        const qNo = parseInt(match[1], 10);
+        const sc = parseFloat(match[2]);
+        const mx = parseFloat(match[3]);
+        breakdownList.push({ qNo, score: sc, maxScore: mx });
+        maxTotal += mx;
+        match = regex.exec(rawContent);
+      }
+
+      return {
+        ...item,
+        maxTotal: maxTotal > 0 ? maxTotal : undefined,
+        questionBreakdown: breakdownList.length > 0 ? breakdownList : undefined,
+      };
+    };
+
+    const serverQuizzes = evaluations
+      .filter((e) => {
+        const t = String(e.type || '').toUpperCase();
+        return t === 'QUIZ' || t === 'CLASSIC_EXAM' || t === 'EXAM' || (e.score !== undefined && e.score !== null);
+      })
+      .map(parseExamDetails);
+
+    const combined: any[] = [...localClassicExams];
+    const existingKeys = new Set(
+      localClassicExams.map((x) => `${String(x.title || '').trim().toLowerCase()}`)
     );
-  }, [evaluations]);
+
+    serverQuizzes.forEach((sq) => {
+      const key = `${String(sq.title || '').trim().toLowerCase()}`;
+      if (!existingKeys.has(key)) {
+        combined.push(sq);
+      }
+    });
+
+    return combined;
+  }, [evaluations, localClassicExams]);
 
   // Öğretmen Görüşleri (Pedagojik Notlar)
   const teacherNotes = useMemo(() => {
-    return evaluations.filter((e) => String(e.type || '').toUpperCase() !== 'QUIZ');
+    return evaluations.filter((e) => {
+      const t = String(e.type || '').toUpperCase();
+      return t !== 'QUIZ' && t !== 'CLASSIC_EXAM' && t !== 'EXAM' && (e.score === undefined || e.score === null);
+    });
   }, [evaluations]);
 
   // Seçili günün dersleri
@@ -310,7 +414,7 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
   if (!session) {
     return (
       <View style={[styles.container, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 }]}>
-        <StatusBar barStyle="dark-content" />
+        <StatusBar style="dark" />
         <View style={styles.loginHeader}>
           <View style={styles.brandBadge}>
             <Ionicons name="school" size={32} color="#fff" />
@@ -364,6 +468,21 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
             onChangeText={setSchoolCode}
             autoCapitalize="characters"
           />
+
+          <TouchableOpacity
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4, marginBottom: 10 }}
+            onPress={() => setRememberSchoolCode(!rememberSchoolCode)}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name={rememberSchoolCode ? 'checkbox' : 'square-outline'}
+              size={18}
+              color={rememberSchoolCode ? '#059669' : '#64748B'}
+            />
+            <Text style={{ fontSize: 12.5, fontWeight: '600', color: '#334155' }}>
+              Okul Kodunu Hatırla
+            </Text>
+          </TouchableOpacity>
 
           <Text style={styles.inputLabel}>
             {loginMode === 'parent' ? 'Veli Telefon No veya Öğrenci No' : 'Öğrenci Numarası'}
@@ -427,7 +546,7 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
   // ==========================================
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="dark-content" />
+      <StatusBar style="dark" />
 
       {/* Profil Başlığı */}
       <View style={styles.portalHeader}>
@@ -469,9 +588,42 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
                 ? `Öğrenci: ${student?.fullName || ''} (${student?.grade ? `${student.grade}-${student.section || ''} • ` : ''}No: ${student?.studentNumber || session.username})`
                 : `${student?.grade ? `${student.grade}-${student.section || ''} Şubesi • ` : ''}No: ${student?.studentNumber || session.username}`}
             </Text>
-            <Text style={styles.portalSchoolName} numberOfLines={1}>
-              🏫 {session.schoolName || 'Kurum Okulu'}
-            </Text>
+            <TouchableOpacity
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 }}
+              onPress={() => setActiveTab('schedule')}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Ana Sayfaya Dön"
+            >
+              {(feed?.school?.logoPath || session?.schoolLogoPath) ? (
+                <View
+                  style={{
+                    width: Platform.OS === 'web' ? 48 : 34,
+                    height: Platform.OS === 'web' ? 48 : 34,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: '#CBD5E1',
+                    backgroundColor: '#FFFFFF',
+                    padding: 2,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <Image
+                    source={{
+                      uri: `${DEFAULT_API_URL.replace(/\/api\/?$/, '')}${feed?.school?.logoPath || session?.schoolLogoPath}`,
+                    }}
+                    style={{ width: '100%', height: '100%', resizeMode: 'contain' }}
+                  />
+                </View>
+              ) : (
+                <Text style={{ fontSize: 13 }}>🏫</Text>
+              )}
+              <Text style={[styles.portalSchoolName, { fontSize: Platform.OS === 'web' ? 13 : 11.5 }]} numberOfLines={1}>
+                {feed?.school?.name || session.schoolName || 'Kurum Okulu'}
+              </Text>
+            </TouchableOpacity>
           </View>
 
           {/* Aksiyon İkonları (Mesaj Baloncuğu + Şifre + Çıkış) */}
@@ -988,10 +1140,10 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
                         isDone
                           ? styles.statusPillDone
                           : isNotDone
-                          ? styles.statusPillNotDone
-                          : isMissing
-                          ? styles.statusPillMissing
-                          : { backgroundColor: '#F1F5F9' },
+                            ? styles.statusPillNotDone
+                            : isMissing
+                              ? styles.statusPillMissing
+                              : { backgroundColor: '#F1F5F9' },
                       ]}
                     >
                       <Text
@@ -1040,35 +1192,109 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
               <Ionicons name="trophy-outline" size={56} color="#94A3B8" />
               <Text style={styles.emptyPortalTitle}>Henüz Quiz / Sınav Notu Yok</Text>
               <Text style={styles.emptyPortalSub}>
-                Öğretmeniniz quiz ve sınav sonuçlarını sizinle paylaştığında burada listelenecektir.
+                Öğretmeniniz quiz ve yazılı sınav sonuçlarını sizinle paylaştığında sonuçlar ve soru bazlı puan dağılımı burada listelenecektir.
               </Text>
             </View>
           ) : (
-            quizzes.map((quiz) => (
-              <View key={quiz.id} style={styles.quizCard}>
-                <View style={styles.quizHeader}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.quizTitle}>{quiz.title || 'Quiz / Sınav Değerlendirmesi'}</Text>
-                    <Text style={styles.quizTeacher}>👨‍🏫 {quiz.teacherName}</Text>
-                  </View>
-                  {quiz.score !== undefined && quiz.score !== null && (
-                    <View style={styles.quizScoreBadge}>
-                      <Text style={styles.quizScoreText}>{quiz.score} Puan</Text>
+            quizzes.map((quiz) => {
+              const hasBreakdown = Array.isArray(quiz.questionBreakdown) && quiz.questionBreakdown.length > 0;
+              return (
+                <View key={quiz.id} style={styles.quizCard}>
+                  <View style={styles.quizHeader}>
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                      {quiz.courseName || quiz.term ? (
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                          {quiz.courseName ? (
+                            <View style={{ backgroundColor: '#EEF2FF', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#C7D2FE' }}>
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: '#4338CA' }}>
+                                📚 {quiz.courseName}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {quiz.term ? (
+                            <View style={{ backgroundColor: '#ECFDF5', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: '#A7F3D0' }}>
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: '#047857' }}>
+                                📅 {quiz.term}. Dönem • {quiz.examTypeLabel || 'Sınav'}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+                      <Text style={styles.quizTitle}>{quiz.title || 'Quiz / Sınav Değerlendirmesi'}</Text>
+                      <Text style={styles.quizTeacher}>👨‍🏫 {quiz.teacherName || 'Ders Öğretmeni'}</Text>
                     </View>
-                  )}
-                </View>
+                    {quiz.score !== undefined && quiz.score !== null && (
+                      <View style={styles.quizScoreBadge}>
+                        <Text style={styles.quizScoreText}>
+                          {quiz.score}{quiz.maxTotal ? ` / ${quiz.maxTotal}` : ''} Puan
+                        </Text>
+                      </View>
+                    )}
+                  </View>
 
-                {quiz.content ? (
-                  <Text style={styles.quizContent}>{quiz.content}</Text>
-                ) : null}
+                  {/* Soru Bazlı Puan Dağılımı Karnesi */}
+                  {hasBreakdown ? (
+                    <View
+                      style={{
+                        marginTop: 12,
+                        backgroundColor: '#F8FAFC',
+                        borderRadius: 10,
+                        padding: 10,
+                        borderWidth: 1,
+                        borderColor: '#E2E8F0',
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 8 }}>
+                        <Ionicons name="analytics-outline" size={14} color="#4F46E5" />
+                        <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#1E293B' }}>
+                          Soru Bazlı Puan Dağılımı ({quiz.questionBreakdown.length} Soru)
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        {quiz.questionBreakdown.map((qb: { qNo: number; score: number; maxScore: number }) => {
+                          const isFull = qb.maxScore > 0 && qb.score >= qb.maxScore;
+                          const isZero = qb.score <= 0;
+                          const bg = isFull ? '#DCFCE7' : isZero ? '#FEE2E2' : '#EEF2FF';
+                          const border = isFull ? '#86EFAC' : isZero ? '#FCA5A5' : '#C7D2FE';
+                          const txtColor = isFull ? '#15803D' : isZero ? '#DC2626' : '#3730A3';
 
-                <View style={styles.quizFooter}>
-                  <Text style={styles.quizDate}>
-                    📅 {new Date(quiz.createdAt).toLocaleDateString('tr-TR')}
-                  </Text>
+                          return (
+                            <View
+                              key={qb.qNo}
+                              style={{
+                                backgroundColor: bg,
+                                borderWidth: 1,
+                                borderColor: border,
+                                borderRadius: 8,
+                                paddingHorizontal: 8,
+                                paddingVertical: 5,
+                                alignItems: 'center',
+                                minWidth: 64,
+                              }}
+                            >
+                              <Text style={{ fontSize: 10, fontWeight: '700', color: '#475569' }}>
+                                {qb.qNo}. Soru
+                              </Text>
+                              <Text style={{ fontSize: 12.5, fontWeight: '900', color: txtColor, marginTop: 1 }}>
+                                {qb.score} <Text style={{ fontSize: 10, fontWeight: '600' }}>/ {qb.maxScore}</Text>
+                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : quiz.content ? (
+                    <Text style={styles.quizContent}>{quiz.content}</Text>
+                  ) : null}
+
+                  <View style={styles.quizFooter}>
+                    <Text style={styles.quizDate}>
+                      📅 {new Date(quiz.createdAt).toLocaleDateString('tr-TR')}
+                    </Text>
+                  </View>
                 </View>
-              </View>
-            ))
+              );
+            })
           )
         )}
 
@@ -1102,93 +1328,338 @@ export function StudentDashboardScreen({ onLogout, initialMode = 'student' }: St
         {/* ===================================== */}
         {/* TAB 6: İDARE ANONSLARI & MESAJLAR     */}
         {/* ===================================== */}
-        {activeTab === 'messages' && (
-          <View>
-            {/* Üst İşlem Butonları */}
-            {announcements.length > 0 && unreadCount > 0 && (
-              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 10 }}>
+        {activeTab === 'messages' && (() => {
+          const mergedMap = new Map<string, any>();
+          [...studentMessages, ...announcements].forEach((m: any) => {
+            if (m && m.id && !mergedMap.has(String(m.id))) {
+              mergedMap.set(String(m.id), m);
+            }
+          });
+          const allPortalMessages = Array.from(mergedMap.values()).sort(
+            (a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          const recipients = feed?.messageRecipients || [];
+
+          const handleOpenReplyToSender = (msg: any) => {
+            const matchedRec = recipients.find(
+              (r: any) =>
+                (msg.senderId && String(r.id).toLowerCase() === String(msg.senderId).toLowerCase()) ||
+                (msg.senderName && r.fullName?.toLowerCase() === msg.senderName?.toLowerCase())
+            );
+            if (matchedRec) {
+              setSelectedRecipient(matchedRec);
+            } else if (msg.senderId) {
+              setSelectedRecipient({
+                id: msg.senderId,
+                fullName: msg.senderName || 'Okul Yetkilisi',
+                role: msg.senderRole || 'STAFF',
+                roleLabel: msg.senderRole === 'ADMIN' || msg.senderRole === 'STAFF' ? 'Okul İdaresi' : 'Öğretmen',
+              });
+            }
+            setReplyingToMsg(msg);
+            setNewMsgText('');
+            setSendMsgModalVisible(true);
+          };
+
+          return (
+            <View>
+              {/* Üst İşlem Butonları */}
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
                 <TouchableOpacity
-                  style={styles.markAllReadBtn}
-                  onPress={() => handleMarkAllMessagesRead()}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    backgroundColor: '#059669',
+                    paddingHorizontal: 14,
+                    paddingVertical: 9,
+                    borderRadius: 10,
+                  }}
+                  onPress={() => {
+                    setReplyingToMsg(null);
+                    setSelectedRecipient(null);
+                    setNewMsgText('');
+                    setSendMsgModalVisible(true);
+                  }}
                   activeOpacity={0.8}
                 >
-                  <Ionicons name="checkmark-done" size={15} color="#4F46E5" />
-                  <Text style={styles.markAllReadText}>Tümünü Okundu İşaretle</Text>
+                  <Ionicons name="paper-plane" size={15} color="#fff" />
+                  <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#fff' }}>
+                    ✉️ Yeni Mesaj Gönder (Tekil Kişi)
+                  </Text>
                 </TouchableOpacity>
-              </View>
-            )}
 
-            {announcements.length === 0 ? (
-              <View style={styles.emptyPortal}>
-                <Ionicons name="mail-outline" size={56} color="#94A3B8" />
-                <Text style={styles.emptyPortalTitle}>Henüz Mesaj veya Duyuru Yok</Text>
-                <Text style={styles.emptyPortalSub}>
-                  Okul idaresi veya öğretmenlerinizden gelen anonslar burada gösterilecektir.
-                </Text>
-              </View>
-            ) : (
-              announcements.map((msg) => {
-                const isUnread = !msg.isRead;
-                return (
+                {allPortalMessages.length > 0 && unreadCount > 0 && (
                   <TouchableOpacity
-                    key={msg.id}
-                    style={[styles.messageCard, isUnread && styles.messageCardUnread]}
-                    onPress={() => isUnread && handleMarkMessageRead(msg.id)}
-                    activeOpacity={0.85}
+                    style={styles.markAllReadBtn}
+                    onPress={() => handleMarkAllMessagesRead()}
+                    activeOpacity={0.8}
                   >
-                    <View style={styles.messageCardHeader}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                        <View
-                          style={[
-                            styles.senderIconCircle,
-                            msg.senderRole === 'ADMIN' ? { backgroundColor: '#FEE2E2' } : { backgroundColor: '#EEF2FF' },
-                          ]}
-                        >
-                          <Ionicons
-                            name={msg.senderRole === 'ADMIN' ? 'megaphone' : 'chatbubble-ellipses'}
-                            size={16}
-                            color={msg.senderRole === 'ADMIN' ? '#DC2626' : '#4F46E5'}
-                          />
+                    <Ionicons name="checkmark-done" size={15} color="#4F46E5" />
+                    <Text style={styles.markAllReadText}>Tümünü Okundu İşaretle</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {allPortalMessages.length === 0 ? (
+                <View style={styles.emptyPortal}>
+                  <Ionicons name="mail-outline" size={56} color="#94A3B8" />
+                  <Text style={styles.emptyPortalTitle}>Henüz Mesaj veya Duyuru Yok</Text>
+                  <Text style={styles.emptyPortalSub}>
+                    Okul idaresi veya öğretmenlerinizden gelen duyurular ve gönderdiğiniz mesajlar burada listelenecektir.
+                  </Text>
+                </View>
+              ) : (
+                allPortalMessages.map((msg: any) => {
+                  const isMine =
+                    (session?.userId && msg.senderId && String(msg.senderId).toLowerCase() === String(session.userId).toLowerCase()) ||
+                    msg.senderRole === 'STUDENT' ||
+                    msg.senderRole === 'PARENT';
+                  const isUnread = !isMine && !msg.isRead;
+                  return (
+                    <TouchableOpacity
+                      key={msg.id}
+                      style={[
+                        styles.messageCard,
+                        isUnread && styles.messageCardUnread,
+                        isMine && { borderLeftWidth: 4, borderLeftColor: '#059669', backgroundColor: '#F0FDF4' },
+                      ]}
+                      onPress={() => isUnread && handleMarkMessageRead(msg.id)}
+                      activeOpacity={0.85}
+                    >
+                      <View style={styles.messageCardHeader}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                          <View
+                            style={[
+                              styles.senderIconCircle,
+                              isMine
+                                ? { backgroundColor: '#DCFCE7' }
+                                : msg.senderRole === 'ADMIN' || msg.senderRole === 'STAFF' || msg.senderRole === 'SCHOOL_ADMIN'
+                                  ? { backgroundColor: '#FEE2E2' }
+                                  : { backgroundColor: '#EEF2FF' },
+                            ]}
+                          >
+                            <Ionicons
+                              name={isMine ? 'paper-plane' : msg.senderRole === 'ADMIN' ? 'megaphone' : 'chatbubble-ellipses'}
+                              size={16}
+                              color={isMine ? '#059669' : msg.senderRole === 'ADMIN' ? '#DC2626' : '#4F46E5'}
+                            />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.messageSenderName}>
+                              {isMine
+                                ? `Siz → ${msg.receiverName || msg.targetDescription || 'Alıcı'}`
+                                : msg.senderName || (msg.senderRole === 'ADMIN' ? 'Okul İdaresi' : 'Öğretmen')}
+                            </Text>
+                            <Text style={styles.messageSenderRole}>
+                              {isMine
+                                ? '📤 Gönderdiğiniz Tekil Mesaj'
+                                : msg.senderRole === 'ADMIN' || msg.senderRole === 'STAFF' || msg.senderRole === 'SCHOOL_ADMIN'
+                                  ? '📢 Okul İdaresi'
+                                  : '👨‍🏫 Öğretmen'}
+                            </Text>
+                          </View>
                         </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.messageSenderName}>
-                            {msg.senderName || (msg.senderRole === 'ADMIN' ? 'Okul İdaresi' : 'Öğretmen')}
+
+                        {isUnread && (
+                          <View style={styles.unreadTagPill}>
+                            <Text style={styles.unreadTagText}>YENİ</Text>
+                          </View>
+                        )}
+                      </View>
+
+                      {msg.replyToContent ? (
+                        <View style={{ backgroundColor: '#EEF2FF', borderLeftWidth: 3, borderLeftColor: '#4F46E5', padding: 6, borderRadius: 6, marginBottom: 6 }}>
+                          <Text style={{ fontSize: 11, color: '#334155', fontStyle: 'italic' }} numberOfLines={2}>
+                            "{msg.replyToContent}"
                           </Text>
-                          <Text style={styles.messageSenderRole}>
-                            {msg.senderRole === 'ADMIN' ? '📢 Okul İdaresi Duyurusu' : '👨‍🏫 Öğretmen Mesajı'}
+                        </View>
+                      ) : null}
+
+                      <Text style={styles.messageBody}>{msg.content}</Text>
+
+                      <View style={styles.messageFooter}>
+                        <Text style={styles.messageTargetText}>
+                          🎯 {isMine ? `Alıcı: ${msg.receiverName || msg.targetDescription || '-'}` : `Hedef: ${msg.targetDescription || msg.targetRole || 'Kurum'}`}
+                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                          {!isMine && msg.senderId && (
+                            <TouchableOpacity
+                              onPress={() => handleOpenReplyToSender(msg)}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                backgroundColor: '#EEF2FF',
+                                paddingHorizontal: 8,
+                                paddingVertical: 4,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: '#C7D2FE',
+                              }}
+                            >
+                              <Ionicons name="arrow-undo" size={12} color="#4F46E5" />
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: '#4F46E5' }}>Yanıtla</Text>
+                            </TouchableOpacity>
+                          )}
+                          <Text style={styles.messageDateText}>
+                            {new Date(msg.createdAt).toLocaleDateString('tr-TR', {
+                              day: 'numeric',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
                           </Text>
                         </View>
                       </View>
-
-                      {isUnread && (
-                        <View style={styles.unreadTagPill}>
-                          <Text style={styles.unreadTagText}>YENİ</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    <Text style={styles.messageBody}>{msg.content}</Text>
-
-                    <View style={styles.messageFooter}>
-                      <Text style={styles.messageTargetText}>
-                        🎯 Hedef: {msg.targetDescription || msg.targetRole || 'Kurum'}
-                      </Text>
-                      <Text style={styles.messageDateText}>
-                        {new Date(msg.createdAt).toLocaleDateString('tr-TR', {
-                          day: 'numeric',
-                          month: 'short',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })
-            )}
-          </View>
-        )}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </View>
+          );
+        })()}
       </ScrollView>
+
+      {/* ÖĞRENCİ / VELİ TEKİL MESAJ GÖNDERME MODALI */}
+      <Modal visible={sendMsgModalVisible} animationType="fade" transparent onRequestClose={() => setSendMsgModalVisible(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { maxHeight: '88%', width: '94%', maxWidth: 500 }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Ionicons name="paper-plane" size={20} color="#059669" />
+                <Text style={styles.modalTitle}>
+                  {replyingToMsg ? 'Mesajı Yanıtla (Tekil)' : 'Yeni Mesaj Gönder (Tekil Kişi)'}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setSendMsgModalVisible(false)}>
+                <Ionicons name="close" size={24} color={Colors.text} />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={{ fontSize: 11.5, color: '#64748B', marginBottom: 8 }}>
+              Yalnızca tek bir alıcı (Okul Yöneticisi, İdareci, Rehber Öğretmen veya Ders Öğretmeniniz) seçerek mesaj gönderebilirsiniz.
+            </Text>
+
+            {replyingToMsg && (
+              <View style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, padding: 8, marginBottom: 10 }}>
+                <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#64748B' }}>Yanıtlanan Mesaj ({replyingToMsg.senderName}):</Text>
+                <Text style={{ fontSize: 12, color: '#334155', fontStyle: 'italic', marginTop: 2 }} numberOfLines={3}>
+                  "{replyingToMsg.content}"
+                </Text>
+              </View>
+            )}
+
+            <Text style={[styles.inputLabel, { marginBottom: 6 }]}>Alıcı Seçiniz (Tekil):</Text>
+            <ScrollView style={{ maxHeight: 190, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, padding: 6, marginBottom: 10 }}>
+              {(feed?.messageRecipients || []).length === 0 ? (
+                <Text style={{ fontSize: 12, color: '#94A3B8', textAlign: 'center', padding: 12 }}>
+                  Mesaj gönderilebilecek yetkili/öğretmen bulunamadı.
+                </Text>
+              ) : (
+                (feed?.messageRecipients || []).map((rec: any) => {
+                  const isSel = selectedRecipient && String(selectedRecipient.id) === String(rec.id);
+                  const badgeColor =
+                    rec.category === 'ADMIN_STAFF'
+                      ? '#7C3AED'
+                      : rec.category === 'COUNSELOR'
+                        ? '#D97706'
+                        : '#2563EB';
+                  return (
+                    <TouchableOpacity
+                      key={rec.id}
+                      onPress={() => setSelectedRecipient(rec)}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        paddingVertical: 8,
+                        paddingHorizontal: 10,
+                        borderRadius: 8,
+                        marginBottom: 4,
+                        borderWidth: 1,
+                        borderColor: isSel ? '#059669' : '#E2E8F0',
+                        backgroundColor: isSel ? '#ECFDF5' : '#FFFFFF',
+                      }}
+                    >
+                      <View style={{ flex: 1, paddingRight: 6 }}>
+                        <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#0F172A' }}>{rec.fullName}</Text>
+                        <Text style={{ fontSize: 10.5, fontWeight: '700', color: badgeColor, marginTop: 1 }}>
+                          {rec.roleLabel}
+                          {rec.lessons ? ` · ${rec.lessons}` : ''}
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name={isSel ? 'radio-button-on' : 'radio-button-off'}
+                        size={18}
+                        color={isSel ? '#059669' : '#94A3B8'}
+                      />
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            <Text style={[styles.inputLabel, { marginBottom: 4 }]}>Mesajınız:</Text>
+            <TextInput
+              style={[styles.modalInput, { minHeight: 90, textAlignVertical: 'top' }]}
+              placeholder="Mesajınızı buraya yazınız..."
+              placeholderTextColor="#94A3B8"
+              value={newMsgText}
+              onChangeText={setNewMsgText}
+              multiline
+            />
+
+            <TouchableOpacity
+              style={[styles.modalSubmitBtn, { backgroundColor: selectedRecipient && newMsgText.trim() ? '#059669' : '#94A3B8' }]}
+              disabled={sendingMsg || !selectedRecipient || !newMsgText.trim()}
+              onPress={async () => {
+                if (!selectedRecipient || !newMsgText.trim()) return;
+                setSendingMsg(true);
+                try {
+                  const targetSchoolId = feed?.school?.id || session?.schoolId;
+                  const res = await apiRequest<any>('messages', 'POST', {
+                    schoolId: targetSchoolId,
+                    receiverId: selectedRecipient.id,
+                    receiverName: selectedRecipient.fullName,
+                    targetRole: selectedRecipient.category === 'ADMIN_STAFF' ? 'SPECIFIC_STAFF' : 'SPECIFIC_TEACHER',
+                    targetDescription: `${selectedRecipient.fullName} (${selectedRecipient.roleLabel || 'Yetkili'})`,
+                    content: newMsgText.trim(),
+                    replyToMessageId: replyingToMsg?.id,
+                    replyToContent: replyingToMsg?.content
+                      ? replyingToMsg.content.slice(0, 100)
+                      : undefined,
+                  });
+                  if (res.success && res.data) {
+                    setStudentMessages((prev) => [res.data, ...prev]);
+                    setSendMsgModalVisible(false);
+                    setNewMsgText('');
+                    setSelectedRecipient(null);
+                    setReplyingToMsg(null);
+                    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+                      window.alert('Mesajınız başarıyla gönderildi.');
+                    } else {
+                      Alert.alert('Başarılı ✅', 'Mesajınız başarıyla gönderildi.');
+                    }
+                  } else {
+                    Alert.alert('Hata', res.error || 'Mesaj gönderilemedi.');
+                  }
+                } catch (e: any) {
+                  Alert.alert('Hata', e?.message || 'Sunucu hatası.');
+                } finally {
+                  setSendingMsg(false);
+                }
+              }}
+            >
+              {sendingMsg ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <Text style={styles.modalSubmitText}>📤 Mesajı Gönder</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       {/* ŞİFRE DEĞİŞTİRME MODALI */}
       <Modal visible={changePasswordModal} animationType="fade" transparent onRequestClose={() => setChangePasswordModal(false)}>

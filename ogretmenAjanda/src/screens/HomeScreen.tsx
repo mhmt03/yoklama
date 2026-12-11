@@ -15,6 +15,7 @@ import {
   ActivityIndicator,
   Switch,
   BackHandler,
+  AppState,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
@@ -45,7 +46,10 @@ import {
 } from '../database/operations/examPlannerOperations';
 import {
   fetchMySubstitutions,
+  fetchMyDutyDays,
+  loadCachedMyDutyDays,
   DutySubstitutionItem,
+  MyDutyDayItem,
   getTodayDateStr,
 } from '../services/dutySubstitutionService';
 import {
@@ -76,7 +80,7 @@ import {
 } from '../database/operations/agendaOperations';
 import { School, getSchools, getActiveSchool, setActiveSchool, createSchool, SCHOOL_COLORS, syncAffiliatedSchools, refreshAffiliatedSchoolsFromServer, getDefaultSchoolId, setDefaultSchoolId, activateDefaultSchoolOnStartup } from '../database/operations/schoolOperations';
 import { useSchoolTheme, getOpaqueTint } from '../context/SchoolThemeContext';
-import { getActiveUserSession, pingSessionHeartbeat } from '../services/apiClient';
+import { getActiveUserSession, pingSessionHeartbeat, DEFAULT_API_URL } from '../services/apiClient';
 import { getActiveTeacherName } from '../utils/roleService';
 import { getTeacherTaughtLessons } from '../services/yearlyPlanSyncService';
 import { subscribeUnreadCount, fetchUnreadMessageCount } from '../services/messageNotificationService';
@@ -91,6 +95,7 @@ export const HomeScreen: React.FC = () => {
   const { reloadSchoolTheme, bgTint } = useSchoolTheme();
 
   const { openDrawer } = useDrawer();
+  const [schoolLogoPath, setSchoolLogoPath] = useState<string | null>(null);
 
   const [refreshing, setRefreshing] = useState(false);
 
@@ -99,6 +104,21 @@ export const HomeScreen: React.FC = () => {
   const [unreadMessageCount, setUnreadMessageCount] = useState<number>(0);
 
   const [activeSchool, setActiveSchoolState] = useState<School | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getActiveUserSession().then((sess: any) => {
+      if (!active || !sess) return;
+      const aff = Array.isArray(sess.affiliatedSchools) ? sess.affiliatedSchools : [];
+      const matched = aff.find(
+        (s: any) =>
+          (activeSchool?.code && s.code?.toUpperCase() === activeSchool.code.toUpperCase()) ||
+          (activeSchool?.name && s.name?.toLowerCase() === activeSchool.name.toLowerCase())
+      );
+      setSchoolLogoPath(matched?.logoPath || sess.schoolLogoPath || null);
+    }).catch(() => { });
+    return () => { active = false; };
+  }, [activeSchool?.code, activeSchool?.name]);
 
   const [defaultSchoolId, setDefaultSchoolIdState] = useState<number | null>(null);
 
@@ -124,6 +144,8 @@ export const HomeScreen: React.FC = () => {
 
   const [teacherProctorDuties, setTeacherProctorDuties] = useState<TeacherProctorDutyItem[]>([]);
   const [myDutySubstitutions, setMyDutySubstitutions] = useState<DutySubstitutionItem[]>([]);
+  const [selectedDaySubstitutions, setSelectedDaySubstitutions] = useState<DutySubstitutionItem[]>([]);
+  const [myDutyDays, setMyDutyDays] = useState<MyDutyDayItem[]>([]);
 
   const [serverSchoolId, setServerSchoolId] = useState<string | undefined>(undefined);
   const [optikModalVisible, setOptikModalVisible] = useState(false);
@@ -473,27 +495,51 @@ export const HomeScreen: React.FC = () => {
       });
       fetchUnreadMessageCount();
 
-      // Nöbetçi telafi görevlerini anlık sorgula (veri eşitleme gerektirmeden)
-      const querySubstitutions = async () => {
+      // Önbellekteki nöbet günlerini anında yükle (0ms)
+      loadCachedMyDutyDays().then((cached) => {
+        if (cached.length > 0) setMyDutyDays(cached);
+      });
+
+      // Nöbet günü ve nöbetçi telafi görevlerini otomatik sorgula (5 dakikada bir + odaklanmada)
+      const queryDutyAndSubstitutions = async () => {
         try {
           const tDate = getTodayDateStr();
-          const list = await fetchMySubstitutions(tDate, teacherDisplayName || undefined);
-          if (list !== null) {
-            setMyDutySubstitutions(list);
+          const [subsList, dutyDaysList] = await Promise.all([
+            fetchMySubstitutions(tDate, teacherDisplayName || undefined, serverSchoolId),
+            fetchMyDutyDays(teacherDisplayName || undefined, serverSchoolId),
+          ]);
+          if (subsList !== null) {
+            setMyDutySubstitutions(subsList);
+          }
+          if (dutyDaysList !== null) {
+            setMyDutyDays(dutyDaysList);
           }
         } catch { }
       };
-      querySubstitutions();
+      queryDutyAndSubstitutions();
+
+      const appStateSub = AppState.addEventListener('change', (nextState) => {
+        if (nextState === 'active') {
+          queryDutyAndSubstitutions();
+        }
+      });
+
+      const dutyPollingInterval = setInterval(() => {
+        queryDutyAndSubstitutions();
+      }, 5 * 60 * 1000); // 5 dakikada bir otomatik kontrol
 
       const interval = setInterval(() => {
         setCurrentTime(getCurrentTimeString());
         getActiveAndTodayLessons(showAllSchoolsSchedule ? 'all' : undefined).then(async (info: any) => {
           setLessonInfo(info);
         });
-        querySubstitutions();
-      }, 25000); // 25 sn anlık canlı kontrol
-      return () => clearInterval(interval);
-    }, [showAllSchoolsSchedule, teacherDisplayName])
+      }, 25000); // Yerel saat ve aktif ders göstergesi
+      return () => {
+        clearInterval(interval);
+        clearInterval(dutyPollingInterval);
+        appStateSub.remove();
+      };
+    }, [showAllSchoolsSchedule, teacherDisplayName, serverSchoolId])
   );
 
   useEffect(() => {
@@ -507,6 +553,23 @@ export const HomeScreen: React.FC = () => {
     const dateStr = getDateForDayOfWeek(selectedDay);
     loadAgendaData(dateStr);
   }, [selectedDay]);
+
+  useEffect(() => {
+    if (selectedDay === todayIndex) {
+      setSelectedDaySubstitutions(myDutySubstitutions);
+      return;
+    }
+    let active = true;
+    const dateStr = getDateForDayOfWeek(selectedDay);
+    fetchMySubstitutions(dateStr, teacherDisplayName || undefined, serverSchoolId).then((list) => {
+      if (active && list !== null) {
+        setSelectedDaySubstitutions(list);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedDay, todayIndex, myDutySubstitutions, teacherDisplayName, serverSchoolId]);
 
   useEffect(() => {
     let isMounted = true;
@@ -555,7 +618,7 @@ export const HomeScreen: React.FC = () => {
             setCurrentExamAlert(res?.hasExam ? res : null);
           }
         }
-      } catch {}
+      } catch { }
     })();
 
     return () => {
@@ -611,7 +674,32 @@ export const HomeScreen: React.FC = () => {
                   </View>
                 )}
               </View>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 1 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 2 }}>
+                {schoolLogoPath ? (
+                  <View
+                    style={{
+                      width: Platform.OS === 'web' ? 48 : 36,
+                      height: Platform.OS === 'web' ? 48 : 36,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: '#CBD5E1',
+                      backgroundColor: '#FFFFFF',
+                      padding: 2,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <Image
+                      source={{
+                        uri: schoolLogoPath.startsWith('http')
+                          ? schoolLogoPath
+                          : `${DEFAULT_API_URL.replace(/\/api\/?$/, '')}${schoolLogoPath}`,
+                      }}
+                      style={{ width: '100%', height: '100%', resizeMode: 'contain' }}
+                    />
+                  </View>
+                ) : null}
                 <Text
                   style={[styles.greetingTitle, { color: activeSchool?.color || Colors.textPrimary }]}
                   numberOfLines={1}
@@ -660,23 +748,6 @@ export const HomeScreen: React.FC = () => {
 
           <View style={{ alignItems: 'flex-end', gap: 6 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              {/* Mesajlar Kısayol Butonu + Okunmamış Mesaj Baloncuğu */}
-              <TouchableOpacity
-                style={styles.settingsHeaderBtn}
-                onPress={() => navigation.navigate('Messages')}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                activeOpacity={0.7}
-              >
-                <Ionicons name="chatbubbles-outline" size={17} color={activeSchool?.color || Colors.primary} />
-                {unreadMessageCount > 0 && (
-                  <View style={styles.headerMessageBadge}>
-                    <Text style={styles.headerMessageBadgeText}>
-                      {unreadMessageCount > 9 ? '9+' : unreadMessageCount}
-                    </Text>
-                  </View>
-                )}
-              </TouchableOpacity>
-
               {/* Ajanda Kısayol Butonu + Rozet */}
               <TouchableOpacity
                 style={styles.settingsHeaderBtn}
@@ -692,14 +763,6 @@ export const HomeScreen: React.FC = () => {
                     </Text>
                   </View>
                 )}
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.settingsHeaderBtn}
-                onPress={() => navigation.navigate('Operations')}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Ionicons name="options-outline" size={18} color={activeSchool?.color || Colors.primary} />
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1477,24 +1540,132 @@ export const HomeScreen: React.FC = () => {
           />
         </View>
 
-        {displayedLessons.length === 0 ? (
-          <Card style={styles.emptyTodayCard}>
-            <Ionicons name="calendar-outline" size={32} color={Colors.textMuted} />
-            <Text style={styles.emptyTodayText}>
-              {selectedDayObj?.name} günü için planlanmış ders bulunmuyor.
-            </Text>
-            <TouchableOpacity
-              style={styles.addScheduleLink}
-              onPress={() => navigation.navigate('ScheduleTab')}
-            >
-              <Text style={styles.addScheduleLinkText}>Programı Düzenle</Text>
-            </TouchableOpacity>
-          </Card>
-        ) : (
-          displayedLessons.map((item: any, index: any) => {
-            const isCurrent =
-              isViewingToday &&
-              lessonInfo.currentLesson &&
+        {(() => {
+          const activeDayDuties = myDutyDays.filter((d) => Number(d.dayOfWeek) === selectedDay);
+          const isSelectedDayDuty = activeDayDuties.length > 0;
+          const activeDutyPlaces = Array.from(
+            new Set(activeDayDuties.map((d) => (d.dutyPlace || '').trim()).filter(Boolean))
+          ).join(', ');
+
+          const occupiedHours = new Set(displayedLessons.map((l: any) => Number(l.slot_number)));
+          const freeHourDuties = selectedDaySubstitutions.filter(
+            (sub) => !occupiedHours.has(Number(sub.lessonHour))
+          );
+
+          const combinedDayItems: any[] = [
+            ...displayedLessons.map((l: any) => ({ ...l, isDutySubstitution: false })),
+            ...freeHourDuties.map((sub) => ({
+              ...sub,
+              isDutySubstitution: true,
+              slot_number: Number(sub.lessonHour) || 0,
+              slot_name: `${sub.lessonHour}. Ders`,
+            })),
+          ].sort((a, b) => Number(a.slot_number || 0) - Number(b.slot_number || 0));
+
+          return (
+            <View>
+              {isSelectedDayDuty && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 4, paddingHorizontal: 2 }}>
+                  <Ionicons name="shield-checkmark" size={12} color="#DC2626" />
+                  <Text style={{ fontSize: 11, fontWeight: '800', color: '#DC2626', letterSpacing: 0.2 }}>
+                    Nöbet Günü{activeDutyPlaces ? ` • ${activeDutyPlaces}` : ''}
+                  </Text>
+                </View>
+              )}
+
+              <View
+                style={
+                  isSelectedDayDuty
+                    ? {
+                        borderWidth: 1.5,
+                        borderColor: '#DC2626',
+                        borderRadius: 14,
+                        padding: 8,
+                        backgroundColor: '#FEF2F245',
+                      }
+                    : undefined
+                }
+              >
+                {combinedDayItems.length === 0 ? (
+                  <Card style={styles.emptyTodayCard}>
+                    <Ionicons name="calendar-outline" size={32} color={Colors.textMuted} />
+                    <Text style={styles.emptyTodayText}>
+                      {selectedDayObj?.name} günü için planlanmış ders bulunmuyor.
+                    </Text>
+                    <TouchableOpacity
+                      style={styles.addScheduleLink}
+                      onPress={() => navigation.navigate('ScheduleTab')}
+                    >
+                      <Text style={styles.addScheduleLinkText}>Programı Düzenle</Text>
+                    </TouchableOpacity>
+                  </Card>
+                ) : (
+                  combinedDayItems.map((item: any, index: any) => {
+                    if (item.isDutySubstitution) {
+                      return (
+                        <Card
+                          key={`duty-sub-${item.id || item.lessonHour}-${index}`}
+                          style={[
+                            styles.timelineCard,
+                            {
+                              backgroundColor: '#FFFBEB',
+                              borderLeftWidth: 4,
+                              borderLeftColor: '#DC2626',
+                            },
+                          ]}
+                          highlightBorder="#FCA5A5"
+                        >
+                          <View style={styles.timelineRow}>
+                            <View style={styles.timeColumnTouch}>
+                              <Text style={[styles.slotName, { color: '#B91C1C' }]}>
+                                {item.lessonHour}. Ders
+                              </Text>
+                              <View
+                                style={{
+                                  marginTop: 4,
+                                  backgroundColor: '#FEE2E2',
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 2,
+                                  borderRadius: 6,
+                                  alignSelf: 'flex-start',
+                                }}
+                              >
+                                <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#DC2626' }}>
+                                  NÖBET GÖREVİ
+                                </Text>
+                              </View>
+                            </View>
+
+                            <View style={styles.lessonDivider} />
+
+                            <View style={styles.lessonContent}>
+                              <View style={styles.lessonHeaderRow}>
+                                <Text style={[styles.lessonTitle, { color: '#92400E', fontWeight: '800' }]} numberOfLines={2}>
+                                  {item.className || 'Şube'} — {item.lessonName || 'Ders'}
+                                </Text>
+                              </View>
+                              <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#B91C1C', marginTop: 2 }}>
+                                Doldurulan Öğretmen: {item.absentTeacherName}
+                              </Text>
+                              {item.absenceReason ? (
+                                <Text style={{ fontSize: 11, color: '#78350F', marginTop: 1 }} numberOfLines={2}>
+                                  Sebep: {item.absenceReason}
+                                </Text>
+                              ) : null}
+                              {item.dutyPlace ? (
+                                <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#047857', marginTop: 2 }}>
+                                  📍 Nöbet Yeri: {item.dutyPlace}
+                                </Text>
+                              ) : null}
+                            </View>
+                          </View>
+                        </Card>
+                      );
+                    }
+
+                    const isCurrent =
+                      isViewingToday &&
+                      lessonInfo.currentLesson &&
               lessonInfo.currentLesson.slot_id === item.slot_id;
 
             const schoolColor = item.school_color || activeSchool?.color || Colors.primary;
@@ -1679,8 +1850,12 @@ export const HomeScreen: React.FC = () => {
                 </View>
               </Card>
             );
-          })
-        )}
+                  })
+                )}
+              </View>
+            </View>
+          );
+        })()}
 
         {/* 📅 AJANDA & YAPILACAKLAR BÖLÜMÜ (SEÇİLİ GÜNE ENTEGRE) */}
         <View style={styles.todayAgendaSection}>
@@ -1845,118 +2020,8 @@ export const HomeScreen: React.FC = () => {
           )}
         </View>
 
-        {/* QUICK ACTION BUTTONS */}
-        <Text style={styles.sectionHeader}>Hızlı İşlemler</Text>
-        <View style={styles.quickGrid}>
-          <View style={styles.quickRow}>
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('AssignmentCreate')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: Colors.primaryLight }]}>
-                <Ionicons name="document-text" size={22} color={Colors.primary} />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Yeni Ödev Ver</Text>
-                <Text style={styles.quickSub}>Şube & Muafiyet</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('StudentNotesTab')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: Colors.warningLight }]}>
-                <Ionicons name="chatbubbles" size={22} color={Colors.warningDark} />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Öğrenci Görüşü</Text>
-                <Text style={styles.quickSub}>Not & Değerlendirme</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
-
-          <View style={styles.quickRow}>
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('ScheduleTab')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: Colors.secondaryLight }]}>
-                <Ionicons name="calendar" size={22} color={Colors.secondary} />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Ders Programı</Text>
-                <Text style={styles.quickSub}>Saat & Şubeler</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('ReportsTab')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: Colors.successLight }]}>
-                <Ionicons name="stats-chart" size={22} color={Colors.successDark} />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Excel Raporları</Text>
-                <Text style={styles.quickSub}>Dışa Aktar & Paylaş</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
-
-          <View style={styles.quickRow}>
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('YearlyPlan')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: '#EDE9FE' }]}>
-                <Ionicons name="book" size={22} color="#7C3AED" />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Yıllık Plan</Text>
-                <Text style={styles.quickSub}>Müfredat & Konular</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('Operations')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: '#FEE2E2' }]}>
-                <Ionicons name="construct" size={22} color="#DC2626" />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>İşlemler</Text>
-                <Text style={styles.quickSub}>Yedekleme & Ayarlar</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
-
-          <View style={styles.quickRow}>
-            <TouchableOpacity
-              style={styles.quickBtn}
-              onPress={() => navigation.navigate('Agenda')}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.quickIconWrap, { backgroundColor: '#E0F2FE' }]}>
-                <Ionicons name="calendar" size={22} color="#0284C7" />
-              </View>
-              <View style={styles.quickTextWrap}>
-                <Text style={styles.quickTitle}>Ajanda & Hatırlatıcı</Text>
-                <Text style={styles.quickSub}>Görevler & Uyarılar</Text>
-              </View>
-            </TouchableOpacity>
-
-            <View style={{ flex: 1 }} />
-          </View>
-
-          {/* CANLI SAAT VE ZAMAN KARTI */}
+        {/* CANLI SAAT VE ZAMAN KARTI */}
+        <View style={[styles.quickGrid, { marginTop: 12 }]}>
           <View style={{
             flexDirection: 'row',
             alignItems: 'center',

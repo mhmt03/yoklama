@@ -5,6 +5,8 @@ import { getDB } from '../database/db';
 export interface InstitutionInfo {
   code: string;
   name: string;
+  schoolName?: string | null;
+  logoPath?: string | null;
   maxSchoolCount?: number;
   isActive?: boolean;
   isExpired?: boolean;
@@ -23,7 +25,9 @@ export async function getSavedInstitution(): Promise<InstitutionInfo | null> {
     const raw = await AsyncStorage.getItem(INSTITUTION_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && (parsed.name || parsed.code)) {
+      const pCode = String(parsed?.code || '').trim().toLowerCase();
+      const pName = String(parsed?.name || '').trim().toLowerCase();
+      if (parsed && (parsed.name || parsed.code) && !(pCode === 'kurum' || (pName === 'kurum' && !pCode))) {
         if (!parsed.name) parsed.name = parsed.code;
         return parsed;
       }
@@ -40,7 +44,9 @@ export async function getSavedInstitution(): Promise<InstitutionInfo | null> {
     );
     if (row?.value) {
       const parsed = JSON.parse(row.value);
-      if (parsed && (parsed.name || parsed.code)) {
+      const pCode = String(parsed?.code || '').trim().toLowerCase();
+      const pName = String(parsed?.name || '').trim().toLowerCase();
+      if (parsed && (parsed.name || parsed.code) && !(pCode === 'kurum' || (pName === 'kurum' && !pCode))) {
         if (!parsed.name) parsed.name = parsed.code;
         try {
           await AsyncStorage.setItem(INSTITUTION_KEY, JSON.stringify(parsed));
@@ -60,10 +66,15 @@ export async function getSavedInstitution(): Promise<InstitutionInfo | null> {
  */
 export async function saveInstitution(info: InstitutionInfo): Promise<void> {
   if (!info) return;
+  const rawName = String(info.name || '').trim();
+  const rawCode = String(info.code || '').trim();
+  if ((!rawName && !rawCode) || rawCode.toLowerCase() === 'kurum' || (rawName.toLowerCase() === 'kurum' && !rawCode)) {
+    return;
+  }
   const safeInfo: InstitutionInfo = {
     ...info,
-    name: info.name || info.code || 'Kurum',
-    code: info.code || info.name || 'kurum',
+    name: rawName || rawCode,
+    code: rawCode || rawName,
   };
 
   const jsonStr = JSON.stringify(safeInfo);
@@ -157,26 +168,29 @@ export async function verifyInstitutionOnline(
 
   try {
     const res = await apiRequest<any>(`auth/lookup-institution/${encodeURIComponent(cleanCode)}`);
-    if (res.success && res.data) {
-      if (res.data.isExpired) {
+    const payload = res.data?.data ?? res.data;
+    if (res.success && payload && (payload.code || payload.name)) {
+      if (payload.isExpired) {
         return {
           success: false,
-          message: `"${res.data.name}" kurumunun lisans süresi dolmuştur. Lütfen sistem yöneticiniz (SüperAdmin) ile görüşünüz.`,
+          message: `"${payload.name}" kurumunun lisans süresi dolmuştur. Lütfen sistem yöneticiniz (SüperAdmin) ile görüşünüz.`,
         };
       }
-      if (res.data.isActive === false) {
+      if (payload.isActive === false) {
         return {
           success: false,
-          message: `"${res.data.name}" kurumunun hesabı askıya alınmıştır.`,
+          message: `"${payload.name}" kurumunun hesabı askıya alınmıştır.`,
         };
       }
 
       const info: InstitutionInfo = {
-        code: res.data.code,
-        name: res.data.name,
-        maxSchoolCount: res.data.maxSchoolCount || 1,
-        isActive: res.data.isActive,
-        isExpired: res.data.isExpired,
+        code: payload.code,
+        name: payload.name,
+        schoolName: payload.schoolName || null,
+        logoPath: payload.logoPath || null,
+        maxSchoolCount: payload.maxSchoolCount || 1,
+        isActive: payload.isActive,
+        isExpired: payload.isExpired,
       };
 
       await saveInstitution(info);

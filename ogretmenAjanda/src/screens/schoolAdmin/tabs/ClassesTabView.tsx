@@ -37,13 +37,20 @@ export function ClassesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     allSchoolSchedules,
     setSelectedClassForStudents,
     setClassStudentsModalVisible,
-    handleDeleteClass
+    setClassModalViewMode,
+    handleLoadClassClassicExams,
+    handleDeleteClass,
+    effectivePermissions
   } = ctx;
+
+  const canManageClasses = effectivePermissions?.['sinif.manage'] !== false;
+  const canViewExams = effectivePermissions?.['sinav.sonuc.view'] !== false;
 
   return (
     <View>
                 <View style={[styles.sectionHeader, { flexWrap: 'wrap', gap: 8, alignItems: 'center' }]}>
                   <Text style={styles.sectionTitle}>Sınıflar & Şubeler ({classes.length})</Text>
+                  {canManageClasses && (
                   <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                     {classes.length > 0 && (
                       <TouchableOpacity
@@ -62,6 +69,7 @@ export function ClassesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                       <Text style={styles.primaryAddBtnText}>+ Sınıf Ekle</Text>
                     </TouchableOpacity>
                   </View>
+                  )}
                 </View>
 
                 {classes.length === 0 ? (
@@ -87,6 +95,7 @@ export function ClassesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                           style={styles.classCard}
                           activeOpacity={0.85}
                           onPress={() => {
+                            setClassModalViewMode('students');
                             setSelectedClassForStudents(cls);
                             setClassStudentsModalVisible(true);
                           }}
@@ -95,12 +104,14 @@ export function ClassesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                             <View style={styles.classBadge}>
                               <Text style={styles.classBadgeText}>{currentClassName}</Text>
                             </View>
-                            <TouchableOpacity
-                              style={styles.deleteMiniBtn}
-                              onPress={() => handleDeleteClass(cls.id, currentClassName)}
-                            >
-                              <Ionicons name="trash-outline" size={14} color="#DC2626" />
-                            </TouchableOpacity>
+                            {canManageClasses && (
+                              <TouchableOpacity
+                                style={styles.deleteMiniBtn}
+                                onPress={() => handleDeleteClass(cls.id, currentClassName)}
+                              >
+                                <Ionicons name="trash-outline" size={14} color="#DC2626" />
+                              </TouchableOpacity>
+                            )}
                           </View>
                           <Text style={styles.classStudentCount}>
                             👥 {studentCountDisplay} Öğrenci
@@ -121,6 +132,37 @@ export function ClassesTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                             <Text style={styles.classCardActionBtnText}>Öğrencileri Gör & Yönet</Text>
                             <Ionicons name="chevron-forward" size={13} color="#4F46E5" />
                           </View>
+
+                          {canViewExams && (
+                            <TouchableOpacity
+                              style={[
+                                styles.classCardActionBtn,
+                                {
+                                  marginTop: 6,
+                                  backgroundColor: '#FEF3C7',
+                                  borderColor: '#FDE68A',
+                                  borderWidth: 1,
+                                  borderRadius: 8,
+                                  paddingVertical: 6,
+                                  paddingHorizontal: 8,
+                                },
+                              ]}
+                              activeOpacity={0.8}
+                              onPress={(e) => {
+                                e?.stopPropagation?.();
+                                setClassModalViewMode('exams');
+                                setSelectedClassForStudents(cls);
+                                setClassStudentsModalVisible(true);
+                                handleLoadClassClassicExams?.(cls);
+                              }}
+                            >
+                              <Ionicons name="document-text-outline" size={13} color="#B45309" />
+                              <Text style={[styles.classCardActionBtnText, { color: '#B45309' }]}>
+                                📝 Yazılı Notları
+                              </Text>
+                              <Ionicons name="chevron-forward" size={13} color="#B45309" />
+                            </TouchableOpacity>
+                          )}
                         </TouchableOpacity>
                       );
                     })}

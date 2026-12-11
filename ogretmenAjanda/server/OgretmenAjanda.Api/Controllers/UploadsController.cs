@@ -175,13 +175,42 @@ namespace OgretmenAjanda.Api.Controllers
             int successCount = 0;
             int failedCount = 0;
 
+            var schoolStudents = await _context.Students
+                .Where(s => s.SchoolId == effectiveSchoolId)
+                .ToListAsync();
+
             foreach (var item in request.Photos)
             {
                 try
                 {
                     // Hem Base64Data hem PhotoBase64 kabul et
                     var rawBase64 = !string.IsNullOrWhiteSpace(item.Base64Data) ? item.Base64Data : item.PhotoBase64;
-                    if (string.IsNullOrWhiteSpace(item.StudentNumber) || string.IsNullOrWhiteSpace(rawBase64))
+                    var cleanNo = (item.StudentNumber ?? string.Empty).Trim();
+                    if ((string.IsNullOrWhiteSpace(cleanNo) && (!item.StudentId.HasValue || item.StudentId.Value == Guid.Empty)) || string.IsNullOrWhiteSpace(rawBase64))
+                    {
+                        failedCount++;
+                        continue;
+                    }
+
+                    Student? student = null;
+                    if (item.StudentId.HasValue && item.StudentId.Value != Guid.Empty)
+                    {
+                        student = schoolStudents.FirstOrDefault(s => s.Id == item.StudentId.Value);
+                    }
+                    if (student == null && !string.IsNullOrWhiteSpace(cleanNo))
+                    {
+                        student = schoolStudents.FirstOrDefault(s => string.Equals(s.StudentNumber?.Trim(), cleanNo, StringComparison.OrdinalIgnoreCase));
+                        if (student == null)
+                        {
+                            var noZeros = cleanNo.TrimStart('0');
+                            if (!string.IsNullOrEmpty(noZeros))
+                            {
+                                student = schoolStudents.FirstOrDefault(s => string.Equals(s.StudentNumber?.Trim().TrimStart('0'), noZeros, StringComparison.OrdinalIgnoreCase));
+                            }
+                        }
+                    }
+
+                    if (student == null)
                     {
                         failedCount++;
                         continue;
@@ -198,22 +227,16 @@ namespace OgretmenAjanda.Api.Controllers
                     }
 
                     var bytes = Convert.FromBase64String(cleanBase64);
-                    var fileName = $"{item.StudentNumber.Trim()}_{Guid.NewGuid().ToString("N").Substring(0, 6)}{ext}";
+                    var effectiveNo = !string.IsNullOrWhiteSpace(student.StudentNumber) ? student.StudentNumber.Trim() : cleanNo;
+                    var fileName = $"{effectiveNo}_{Guid.NewGuid().ToString("N").Substring(0, 6)}{ext}";
                     var fullPath = Path.Combine(targetDir, fileName);
 
                     await System.IO.File.WriteAllBytesAsync(fullPath, bytes);
 
                     var relativePath = $"/uploads/schools/{cleanSchoolCode}/students/{fileName}";
 
-                    // Öğrenci kaydını güncelle
-                    var student = await _context.Students
-                        .FirstOrDefaultAsync(s => s.SchoolId == effectiveSchoolId && s.StudentNumber == item.StudentNumber.Trim());
-
-                    if (student != null)
-                    {
-                        student.PhotoPath = relativePath;
-                        student.UpdatedAt = DateTime.UtcNow;
-                    }
+                    student.PhotoPath = relativePath;
+                    student.UpdatedAt = DateTime.UtcNow;
 
                     successCount++;
                 }
@@ -340,6 +363,143 @@ namespace OgretmenAjanda.Api.Controllers
                 clearedCount
             });
         }
+
+        [HttpPost("school-logo-base64")]
+        public async Task<IActionResult> UploadSchoolLogoBase64([FromBody] SchoolLogoUploadRequest request)
+        {
+            if (IsTeacher || string.Equals(CurrentUserRole, UserRoles.Student, StringComparison.OrdinalIgnoreCase) || string.Equals(CurrentUserRole, UserRoles.Parent, StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Okul logosu yükleme yetkiniz yok. Yalnızca okul idaresi yükleyebilir." });
+            }
+
+            if (request.SchoolId == Guid.Empty)
+            {
+                return BadRequest(new { message = "Geçerli bir SchoolId gereklidir." });
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Base64Data))
+            {
+                return BadRequest(new { message = "Logo görseli boş." });
+            }
+
+            var school = await _context.Schools.FirstOrDefaultAsync(s => s.Id == request.SchoolId);
+            if (school == null)
+            {
+                return NotFound(new { message = "Okul bulunamadı." });
+            }
+
+            try
+            {
+                var cleanBase64 = request.Base64Data;
+                var ext = ".png";
+                if (cleanBase64.Contains(","))
+                {
+                    var prefix = cleanBase64.Substring(0, cleanBase64.IndexOf(",")).ToLowerInvariant();
+                    if (prefix.Contains("jpeg") || prefix.Contains("jpg")) ext = ".jpg";
+                    else if (prefix.Contains("webp")) ext = ".webp";
+                    else if (prefix.Contains("png")) ext = ".png";
+                    cleanBase64 = cleanBase64.Substring(cleanBase64.IndexOf(",") + 1);
+                }
+
+                var bytes = Convert.FromBase64String(cleanBase64);
+                if (bytes.Length > 1024 * 1024)
+                {
+                    return BadRequest(new { message = "Logo dosya boyutu 1 MB'den büyük olamaz." });
+                }
+
+                var webRoot = _env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+                var cleanSchoolCode = string.Join("_", (school.Code ?? "OKL").Split(Path.GetInvalidFileNameChars())).ToUpperInvariant();
+                var targetDir = Path.Combine(webRoot, "uploads", "schools", cleanSchoolCode, "logo");
+
+                if (!Directory.Exists(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+
+                // Eski logoyu diskten temizle
+                if (!string.IsNullOrEmpty(school.LogoPath))
+                {
+                    try
+                    {
+                        var oldRel = school.LogoPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+                        var oldFull = Path.Combine(webRoot, oldRel);
+                        if (System.IO.File.Exists(oldFull))
+                        {
+                            System.IO.File.Delete(oldFull);
+                        }
+                    }
+                    catch { }
+                }
+
+                var fileName = $"logo_{Guid.NewGuid().ToString("N").Substring(0, 8)}{ext}";
+                var fullPath = Path.Combine(targetDir, fileName);
+                await System.IO.File.WriteAllBytesAsync(fullPath, bytes);
+
+                var relativePath = $"/uploads/schools/{cleanSchoolCode}/logo/{fileName}";
+                school.LogoPath = relativePath;
+
+                var user = await _context.Users.FindAsync(CurrentUserId);
+                await _auditLogService.LogAsync(
+                    _context,
+                    school.Id,
+                    CurrentUserId,
+                    user?.Username,
+                    user?.FullName,
+                    CurrentUserRole,
+                    "SCHOOL_LOGO_UPDATED",
+                    "School",
+                    school.Id.ToString(),
+                    $"{school.Name} okul logosu güncellendi.",
+                    $"{{\"logoPath\": \"{relativePath}\"}}",
+                    HttpContext?.Connection?.RemoteIpAddress?.ToString()
+                );
+
+                await _context.SaveChangesAsync();
+
+                return Ok(new { success = true, logoPath = relativePath, message = "Okul logosu başarıyla yüklendi." });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Logo yüklenemedi: " + ex.Message });
+            }
+        }
+
+        [HttpDelete("school-logo/{schoolId}")]
+        public async Task<IActionResult> DeleteSchoolLogo(Guid schoolId)
+        {
+            if (IsTeacher || string.Equals(CurrentUserRole, UserRoles.Student, StringComparison.OrdinalIgnoreCase) || string.Equals(CurrentUserRole, UserRoles.Parent, StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Yetkiniz yok." });
+            }
+
+            var school = await _context.Schools.FirstOrDefaultAsync(s => s.Id == schoolId);
+            if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            if (!string.IsNullOrEmpty(school.LogoPath))
+            {
+                try
+                {
+                    var webRoot = _env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+                    var oldRel = school.LogoPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+                    var oldFull = Path.Combine(webRoot, oldRel);
+                    if (System.IO.File.Exists(oldFull))
+                    {
+                        System.IO.File.Delete(oldFull);
+                    }
+                }
+                catch { }
+            }
+
+            school.LogoPath = null;
+            await _context.SaveChangesAsync();
+            return Ok(new { success = true, message = "Okul logosu kaldırıldı." });
+        }
+    }
+
+    public class SchoolLogoUploadRequest
+    {
+        public Guid SchoolId { get; set; }
+        public string Base64Data { get; set; } = string.Empty;
     }
 
     public class ClearStudentPhotosRequest
@@ -364,6 +524,7 @@ namespace OgretmenAjanda.Api.Controllers
 
     public class StudentPhotoItem
     {
+        public Guid? StudentId { get; set; }
         public string StudentNumber { get; set; } = string.Empty;
         public string Base64Data { get; set; } = string.Empty;
         public string? PhotoBase64 { get; set; }

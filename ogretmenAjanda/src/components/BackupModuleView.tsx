@@ -26,12 +26,15 @@ interface BackupFileInfo {
   schoolId?: string;
   schoolCode?: string;
   schoolName?: string;
+  institutionCode?: string;
+  institutionName?: string;
   integrityCheck: string;
   recordCounts?: Record<string, number>;
 }
 
 interface BackupSettings {
   autoBackupEnabled: boolean;
+  autoBackupIntervalHours?: number;
   autoBackupHourTr: number;
   retentionDays: number;
   maxQuotaMb: number;
@@ -42,6 +45,9 @@ interface SchoolBackupSummary {
   schoolId: string;
   schoolName: string;
   schoolCode: string;
+  institutionCode?: string;
+  institutionName?: string;
+  schoolBackupCount?: number;
   lastBackupAtUtc?: string;
   lastBackupFileName?: string;
   isStale: boolean;
@@ -66,9 +72,11 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
   const [hoursSinceLast, setHoursSinceLast] = useState<number | null>(null);
   const [isStaleWarning, setIsStaleWarning] = useState(false);
   const [schoolSummaries, setSchoolSummaries] = useState<SchoolBackupSummary[]>([]);
+  const [selectedFilterSchoolId, setSelectedFilterSchoolId] = useState<string>('ALL');
 
   const [settings, setSettings] = useState<BackupSettings>({
     autoBackupEnabled: true,
+    autoBackupIntervalHours: 24,
     autoBackupHourTr: 3,
     retentionDays: 30,
     maxQuotaMb: 500,
@@ -110,8 +118,10 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
     loadBackups();
   }, [loadBackups]);
 
-  const handleCreateBackup = async (scope: 'full' | 'school') => {
-    if (scope === 'school' && !schoolId) {
+  const handleCreateBackup = async (scope: 'full' | 'school', targetSchoolIdOverride?: string, targetSchoolNameOverride?: string) => {
+    const effectiveSchoolId = targetSchoolIdOverride || schoolId;
+    const effectiveSchoolName = targetSchoolNameOverride || schoolName;
+    if (scope === 'school' && !effectiveSchoolId) {
       showAlert('Uyarı', 'Okul bazlı yedek almak için lütfen aktif bir okul seçiniz.');
       return;
     }
@@ -120,8 +130,8 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
     try {
       const res = await apiRequest<any>('Backup/create', 'POST', {
         scope,
-        schoolId: scope === 'school' ? schoolId : undefined,
-        reason: scope === 'full' ? 'Süper Admin manuel tam sistem yedeği' : `${schoolName || 'Okul'} manuel veri yedeği`,
+        schoolId: scope === 'school' ? effectiveSchoolId : undefined,
+        reason: scope === 'full' ? 'Süper Admin manuel tam sistem yedeği' : `${effectiveSchoolName || 'Okul'} manuel veri yedeği`,
       });
 
       if (res.success) {
@@ -154,7 +164,7 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
         const blobUrl = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = blobUrl;
-        a.download = item.fileName;
+        a.download = item.fileName.replace(/\.zip$/i, '.ogjbak');
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -176,8 +186,9 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
 
       if (result.canceled || !result.assets || result.assets.length === 0) return;
       const asset = result.assets[0];
-      if (!asset.name.toLowerCase().endsWith('.zip')) {
-        showAlert('Geçersiz Dosya', 'Lütfen yalnızca .zip uzantılı bir yedek paketi seçin.');
+      const lowerName = asset.name.toLowerCase();
+      if (!lowerName.endsWith('.ogjbak') && !lowerName.endsWith('.zip')) {
+        showAlert('Geçersiz Dosya', 'Lütfen yalnızca uygulamamız tarafından oluşturulan .ogjbak şifreli yedek dosyasını seçin.');
         return;
       }
 
@@ -437,47 +448,125 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
         </View>
       </View>
 
-      {/* Süper Admin Okul Bazlı Yedek Özeti */}
+      {/* Süper Admin Tüm Kurumlar & Okulların Yedek Durumu (Tıklanabilir Filtre + Anlık Yedek Al) */}
       {isSuperAdmin && schoolSummaries.length > 0 && (
         <View style={styles.summarySection}>
-          <Text style={styles.sectionTitle}>🏢 Okulların Son Yedek Durumu</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 8 }}>
-            {schoolSummaries.map((s) => (
-              <View
-                key={s.schoolId}
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <Text style={styles.sectionTitle}>🏢 Tüm Kurumlar & Okulların Yedek Durumu ({schoolSummaries.length})</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <TouchableOpacity
+                onPress={() => setSelectedFilterSchoolId('ALL')}
                 style={[
-                  styles.schoolSumCard,
-                  { borderColor: s.isStale ? '#FCA5A5' : '#86EFAC', backgroundColor: s.isStale ? '#FEF2F2' : '#F0FDF4' },
+                  styles.badge,
+                  {
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    backgroundColor: selectedFilterSchoolId === 'ALL' ? '#1E293B' : '#F1F5F9',
+                  },
                 ]}
               >
-                <Text style={styles.schoolSumName}>{s.schoolName}</Text>
-                <Text style={styles.schoolSumCode}>{s.schoolCode}</Text>
-                <Text style={[styles.schoolSumTime, { color: s.isStale ? '#DC2626' : '#15803D' }]}>
-                  {s.lastBackupAtUtc ? `Son: ${formatTrDate(s.lastBackupAtUtc)}` : '⚠️ Yedek Yok'}
+                <Text style={[styles.badgeText, { color: selectedFilterSchoolId === 'ALL' ? '#FFF' : '#334155' }]}>
+                  🌐 Tümü ({backups.length})
                 </Text>
-              </View>
-            ))}
-          </ScrollView>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setSelectedFilterSchoolId('FULL')}
+                style={[
+                  styles.badge,
+                  {
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    backgroundColor: selectedFilterSchoolId === 'FULL' ? '#6D28D9' : '#EDE9FE',
+                  },
+                ]}
+              >
+                <Text style={[styles.badgeText, { color: selectedFilterSchoolId === 'FULL' ? '#FFF' : '#6D28D9' }]}>
+                  🛡️ Tam Sistem ({backups.filter((b) => b.scope === 'full').length})
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            {schoolSummaries.map((s) => {
+              const isSelected = selectedFilterSchoolId === s.schoolId;
+              return (
+                <TouchableOpacity
+                  key={s.schoolId}
+                  onPress={() => setSelectedFilterSchoolId(isSelected ? 'ALL' : s.schoolId)}
+                  style={[
+                    styles.schoolSumCard,
+                    {
+                      marginRight: 0,
+                      borderWidth: isSelected ? 2 : 1,
+                      borderColor: isSelected ? '#4F46E5' : (s.isStale ? '#FCA5A5' : '#86EFAC'),
+                      backgroundColor: isSelected ? '#EEF2FF' : (s.isStale ? '#FEF2F2' : '#F0FDF4'),
+                    },
+                  ]}
+                >
+                  {s.institutionName ? (
+                    <Text style={{ fontSize: 10, fontWeight: '800', color: '#4338CA', marginBottom: 2 }} numberOfLines={1}>
+                      🏛️ {s.institutionName}
+                    </Text>
+                  ) : null}
+                  <Text style={styles.schoolSumName} numberOfLines={1}>{s.schoolName}</Text>
+                  <Text style={styles.schoolSumCode}>
+                    {s.schoolCode}{s.institutionCode ? ` · ${s.institutionCode}` : ''} · 📦 {s.schoolBackupCount ?? 0} yedek
+                  </Text>
+                  <Text style={[styles.schoolSumTime, { color: s.isStale ? '#DC2626' : '#15803D' }]}>
+                    {s.lastBackupAtUtc ? `Son: ${formatTrDate(s.lastBackupAtUtc)}` : '⚠️ Yedek Yok'}
+                  </Text>
+                  <TouchableOpacity
+                    disabled={actionLoading}
+                    onPress={() => handleCreateBackup('school', s.schoolId, s.schoolName)}
+                    style={{
+                      marginTop: 6,
+                      backgroundColor: '#FFF',
+                      borderWidth: 1,
+                      borderColor: '#CBD5E1',
+                      borderRadius: 6,
+                      paddingVertical: 4,
+                      paddingHorizontal: 8,
+                      alignSelf: 'flex-start',
+                    }}
+                  >
+                    <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#0F172A' }}>💾 Bu Okulu Yedekle</Text>
+                  </TouchableOpacity>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         </View>
       )}
 
       {/* Yedek Listesi */}
+      {(() => {
+        const filteredBackups = !isSuperAdmin || selectedFilterSchoolId === 'ALL'
+          ? backups
+          : selectedFilterSchoolId === 'FULL'
+            ? backups.filter((b) => b.scope === 'full')
+            : backups.filter((b) => b.schoolId === selectedFilterSchoolId);
+        return (
       <View style={styles.listSection}>
-        <Text style={styles.sectionTitle}>📦 Mevcut Yedek Paketleri ({backups.length})</Text>
+        <Text style={styles.sectionTitle}>
+          📦 Mevcut Yedek Paketleri ({filteredBackups.length}{filteredBackups.length !== backups.length ? ` / ${backups.length}` : ''})
+        </Text>
         {loading ? (
           <View style={{ padding: 24, alignItems: 'center' }}>
             <ActivityIndicator size="large" color="#2563EB" />
             <Text style={{ marginTop: 8, color: '#64748B' }}>Yedekler kontrol ediliyor...</Text>
           </View>
-        ) : backups.length === 0 ? (
+        ) : filteredBackups.length === 0 ? (
           <View style={styles.emptyBox}>
-            <Text style={styles.emptyTitle}>Henüz yedek dosyası bulunmuyor</Text>
+            <Text style={styles.emptyTitle}>
+              {selectedFilterSchoolId !== 'ALL' ? 'Seçili kurum/okul için henüz yedek bulunmuyor' : 'Henüz yedek dosyası bulunmuyor'}
+            </Text>
             <Text style={styles.emptySub}>
-              "Şimdi Yedekle" butonuna tıklayarak saniyeler içinde SHA-256 doğrulamalı ilk yedeğinizi oluşturabilirsiniz.
+              "Şimdi Yedekle" veya okul kartındaki "Bu Okulu Yedekle" butonuna tıklayarak saniyeler içinde şifreli yedeğinizi oluşturabilirsiniz.
             </Text>
           </View>
         ) : (
-          backups.map((item) => {
+          filteredBackups.map((item) => {
             const counts = item.recordCounts || {};
             const countSummaryParts: string[] = [];
             if (counts.students !== undefined) countSummaryParts.push(`${counts.students} öğrenci`);
@@ -503,7 +592,9 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
                             { color: item.scope === 'full' ? '#6D28D9' : '#0369A1' },
                           ]}
                         >
-                          {item.scope === 'full' ? '🌐 Tam Sistem DB' : `🏫 ${item.schoolName || item.schoolCode || 'Okul Yedeği'}`}
+                          {item.scope === 'full'
+                            ? '🌐 Tam Sistem DB'
+                            : `🏫 ${item.institutionName ? `${item.institutionName} · ` : ''}${item.schoolName || item.schoolCode || 'Okul Yedeği'}`}
                         </Text>
                       </View>
                       {renderTriggerBadge(item.triggerType)}
@@ -548,6 +639,8 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
           })
         )}
       </View>
+        );
+      })()}
 
       {/* Çift Onaylı Geri Yükleme Sihirbazı Modalı */}
       <Modal visible={!!restoreTarget} transparent animationType="fade" onRequestClose={() => setRestoreTarget(null)}>
@@ -633,11 +726,42 @@ export const BackupModuleView: React.FC<BackupModuleViewProps> = ({
             <Text style={styles.modalTitle}>⚙️ Otomatik Yedekleme ve Saklama Politikası</Text>
 
             <View style={styles.switchRow}>
-              <Text style={styles.inputLabel}>Günlük Otomatik Yedekleme Aktif</Text>
+              <Text style={styles.inputLabel}>Otomatik Yedekleme Aktif</Text>
               <Switch
                 value={settings.autoBackupEnabled}
                 onValueChange={(v) => setSettings((p) => ({ ...p, autoBackupEnabled: v }))}
               />
+            </View>
+
+            <Text style={styles.inputLabel}>Yedekleme Sıklığı (Zaman Aralığı):</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+              {[
+                { h: 6, label: '6 Saat' },
+                { h: 12, label: '12 Saat' },
+                { h: 24, label: '24 Saat (Günlük)' },
+                { h: 48, label: '48 Saat' },
+                { h: 168, label: '7 Gün' },
+              ].map((opt) => {
+                const active = (settings.autoBackupIntervalHours ?? 24) === opt.h;
+                return (
+                  <TouchableOpacity
+                    key={opt.h}
+                    onPress={() => setSettings((p) => ({ ...p, autoBackupIntervalHours: opt.h }))}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: active ? '#4F46E5' : '#F1F5F9',
+                      borderWidth: 1,
+                      borderColor: active ? '#4338CA' : '#CBD5E1',
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: active ? '#FFFFFF' : '#334155' }}>
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
             </View>
 
             <Text style={styles.inputLabel}>Otomatik Yedek Saati (TR Saati, 0-23):</Text>

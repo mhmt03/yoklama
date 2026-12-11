@@ -1,0 +1,28 @@
+﻿[2026-12-11 20:29:09] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:29:13] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-scan | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:37:28] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:37:31] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:37:34] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:39:06] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:39:10] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:39:12] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:40:22] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:40:22] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:46:19] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:46:20] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:55:06] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:55:08] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 20:59:03] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:59:25] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 20:59:32] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 21:00:13] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:00:15] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 21:01:51] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:02:24] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:02:26] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 21:06:06] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:06:06] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 21:12:02] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:12:07] Kullanici: mehmetadmin | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (mgtest 20 soru AB)
+[2026-12-11 21:13:46] Kullanici: ahmet.karaagac | IP: 127.0.0.1 | Yontem: BRIDGE_LOGIN | Yol: /api/mgtest/bridge/login
+[2026-12-11 21:13:51] Kullanici: ahmet.karaagac | IP: 127.0.0.1 | Yontem: BRIDGE_SESSION:optik-design | Yol: /api/mgtest/bridge/exam-session (-)

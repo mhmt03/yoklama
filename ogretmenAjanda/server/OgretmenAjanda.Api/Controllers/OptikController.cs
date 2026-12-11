@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using OgretmenAjanda.Api.Data;
 using OgretmenAjanda.Api.Helpers;
 using OgretmenAjanda.Api.Models;
@@ -25,11 +26,13 @@ namespace OgretmenAjanda.Api.Controllers
     {
         private readonly AppDbContext _context;
         private readonly IAuditLogService _auditLog;
+        private readonly IConfiguration _config;
 
-        public OptikController(AppDbContext context, IAuditLogService auditLog)
+        public OptikController(AppDbContext context, IAuditLogService auditLog, IConfiguration config)
         {
             _context = context;
             _auditLog = auditLog;
+            _config = config;
         }
 
         private (Guid userId, string role, string? userName, string? fullName, Guid? claimSchoolId) GetCaller()
@@ -149,6 +152,57 @@ namespace OgretmenAjanda.Api.Controllers
                 .Replace("Ö", "O").Replace("ö", "o")
                 .Replace("Ç", "C").Replace("ç", "c")
                 .ToUpperInvariant();
+        }
+
+        private static string GetCanonicalLessonKey(string? raw)
+        {
+            var norm = System.Text.RegularExpressions.Regex.Replace(NormalizeLessonKey(raw), @"[^A-Z0-9]", "");
+            if (string.IsNullOrEmpty(norm)) return string.Empty;
+
+            if (norm == "TEMELMATEMATIK" || norm == "TYTMATEMATIK" || norm == "AYTMATEMATIK" || norm == "MATEMATIK" || norm == "MAT" || norm == "MAT1")
+                return "MATEMATIK";
+            if (norm == "TURKDILIVEEDEBIYATI" || norm == "TURKDILI" || norm == "EDEBIYAT" || norm == "TDE")
+                return "EDEBIYAT";
+            if (norm == "TURKCE" || norm == "TYTTURKCE" || norm == "TRK")
+                return "TURKCE";
+            if (norm.Contains("INKILAP"))
+                return "INKILAP";
+            if (norm.StartsWith("DIN") || norm == "DKAB")
+                return "DIN";
+            if (norm == "YABANCIDIL" || norm == "INGILIZCE" || norm == "ING")
+                return "INGILIZCE";
+            if (norm.StartsWith("FELSEFE") || norm == "FLSF" || norm == "FEL")
+                return "FELSEFE";
+            if (norm.StartsWith("SOSYAL") || norm == "SOS")
+                return "SOSYAL";
+            if (norm == "FENBILIMLERI" || norm == "FENBILGISI" || norm == "FEN")
+                return "FEN";
+            if (norm == "FIZIK" || norm == "FZK" || norm == "FIZ")
+                return "FIZIK";
+            if (norm == "KIMYA" || norm == "KMY" || norm == "KIM")
+                return "KIMYA";
+            if (norm == "BIYOLOJI" || norm == "BYL" || norm == "BIY")
+                return "BIYOLOJI";
+            if (norm == "COGRAFYA" || norm == "CGRFY" || norm == "COG" || norm == "COGRAFYA1")
+                return "COGRAFYA";
+            if (norm == "TARIH" || norm == "TRH" || norm == "TAR" || norm == "TARIH1")
+                return "TARIH";
+
+            return norm;
+        }
+
+        private static bool AreLessonNamesEquivalent(string? a, string? b)
+        {
+            var normA = NormalizeLessonKey(a);
+            var normB = NormalizeLessonKey(b);
+            if (string.IsNullOrEmpty(normA) || string.IsNullOrEmpty(normB)) return false;
+            if (normA == normB) return true;
+
+            var canA = GetCanonicalLessonKey(a);
+            var canB = GetCanonicalLessonKey(b);
+            if (!string.IsNullOrEmpty(canA) && canA == canB) return true;
+
+            return false;
         }
 
         private static bool DoesLessonMatchTeacher(string examLesson, HashSet<string> teacherLessons)
@@ -470,7 +524,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             if (caller.role == UserRoles.Teacher)
             {
-                query = query.Where(e => e.IsVisibleToTeachers);
+                query = query.Where(e => e.IsVisibleToTeachers || e.IsVisibleToTeachersClassOnly);
             }
             else if (caller.role == UserRoles.Student || caller.role == UserRoles.Parent)
             {
@@ -479,6 +533,88 @@ namespace OgretmenAjanda.Api.Controllers
 
             var exams = await query.OrderByDescending(e => e.UygulamaTarihi).ThenByDescending(e => e.CreatedAt).ToListAsync();
             var examIds = exams.Select(e => e.Id).ToList();
+
+            // Önceden kaydedilmiş ancak SinavTuru alanı SERBEST kalmış TYT/LGS/AYT sınavlarını ve şablon anahtarlarını otomatik onar
+            bool anyHealed = false;
+            foreach (var exItem in exams)
+            {
+                if (string.IsNullOrWhiteSpace(exItem.SinavTuru) || string.Equals(exItem.SinavTuru, "SERBEST", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Math.Abs(exItem.TabanPuan - 194.75) < 0.5 && Math.Abs(exItem.ToplamPuan - 500) < 0.5)
+                    {
+                        exItem.SinavTuru = "LGS";
+                        anyHealed = true;
+                    }
+                    else if (Math.Abs(exItem.TabanPuan - 100) < 0.5 && Math.Abs(exItem.ToplamPuan - 500) < 0.5 && exItem.Dersler.Count > 0)
+                    {
+                        bool hasTytLessons = exItem.Dersler.Any(d =>
+                            string.Equals(d.DersAdi, "Temel Matematik", StringComparison.OrdinalIgnoreCase) ||
+                            Math.Abs(d.Katsayi - 3.3) < 0.05 ||
+                            Math.Abs(d.Katsayi - 3.4) < 0.05);
+                        bool hasAytLessons = exItem.Dersler.Any(d =>
+                            d.DersAdi.Contains("Edebiyat", StringComparison.OrdinalIgnoreCase) ||
+                            d.DersAdi.Contains("Tarih-1", StringComparison.OrdinalIgnoreCase) ||
+                            Math.Abs(d.Katsayi - 2.85) < 0.05 ||
+                            Math.Abs(d.Katsayi - 3.07) < 0.05);
+                        if (hasAytLessons)
+                        {
+                            exItem.SinavTuru = "AYT";
+                            anyHealed = true;
+                        }
+                        else if (hasTytLessons)
+                        {
+                            exItem.SinavTuru = "TYT";
+                            anyHealed = true;
+                        }
+                    }
+                }
+
+                // Eğer şablon seçimi nedeniyle ders cevap anahtarları ABCDABCD... olmuşsa, değerlendirilmiş öğrenci sonuçlarından gerçek anahtarı geri yükle
+                bool hasDummyKeys = exItem.Dersler.Any(d =>
+                    !string.IsNullOrWhiteSpace(d.CevapAnahtariA) &&
+                    d.CevapAnahtariA.Length >= 5 &&
+                    "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD".StartsWith(d.CevapAnahtariA.Trim().ToUpperInvariant(), StringComparison.Ordinal));
+                if (hasDummyKeys)
+                {
+                    var evalRows = await _context.OptikSinavSonuclari
+                        .Include(r => r.DersSonuclari)
+                        .Where(r => r.OptikSinavId == exItem.Id)
+                        .ToListAsync();
+                    if (evalRows.Count > 0)
+                    {
+                        foreach (var d in exItem.Dersler)
+                        {
+                            if (!string.IsNullOrWhiteSpace(d.CevapAnahtariA) &&
+                                "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD".StartsWith(d.CevapAnahtariA.Trim().ToUpperInvariant(), StringComparison.Ordinal))
+                            {
+                                string? FindRealKey(string booklet)
+                                {
+                                    foreach (var er in evalRows.Where(x => string.Equals(x.KitapcikTuru, booklet, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        var ds = er.DersSonuclari.FirstOrDefault(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                                            ?? er.DersSonuclari.FirstOrDefault(x => AreLessonNamesEquivalent(x.DersAdi, d.DersAdi));
+                                        if (ds != null && !string.IsNullOrWhiteSpace(ds.CevapAnahtari) &&
+                                            !"ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD".StartsWith(ds.CevapAnahtari.Trim().ToUpperInvariant(), StringComparison.Ordinal) &&
+                                            !"BCDABCDABCDABCDABCDABCDABCDABCDABCDABCDA".StartsWith(ds.CevapAnahtari.Trim().ToUpperInvariant(), StringComparison.Ordinal))
+                                        {
+                                            return ds.CevapAnahtari.Trim().ToUpperInvariant();
+                                        }
+                                    }
+                                    return null;
+                                }
+                                var realA = FindRealKey("A") ?? FindRealKey("B");
+                                var realB = FindRealKey("B");
+                                if (!string.IsNullOrWhiteSpace(realA)) { d.CevapAnahtariA = realA; anyHealed = true; }
+                                if (!string.IsNullOrWhiteSpace(realB)) { d.CevapAnahtariB = realB; anyHealed = true; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (anyHealed)
+            {
+                await _context.SaveChangesAsync();
+            }
 
             // Katılımcı sayıları ve ortalama net özetleri
             var resultSummaries = await _context.OptikSinavSonuclari.AsNoTracking()
@@ -506,6 +642,9 @@ namespace OgretmenAjanda.Api.Controllers
                 var ogrNo = !string.IsNullOrWhiteSpace(studentNumber) ? studentNumber.Trim() : caller.userName;
                 if (!string.IsNullOrWhiteSpace(ogrNo))
                 {
+                    if (ogrNo.StartsWith("vo_", StringComparison.OrdinalIgnoreCase)) ogrNo = ogrNo.Substring(3);
+                    else if (ogrNo.StartsWith("v_", StringComparison.OrdinalIgnoreCase)) ogrNo = ogrNo.Substring(2);
+                    else if (ogrNo.StartsWith("o_", StringComparison.OrdinalIgnoreCase)) ogrNo = ogrNo.Substring(2);
                     var trimmed = ogrNo.TrimStart('0');
                     var ownList = await _context.OptikSinavSonuclari.AsNoTracking()
                         .Include(r => r.DersSonuclari)
@@ -514,6 +653,15 @@ namespace OgretmenAjanda.Api.Controllers
                         .ToListAsync();
 
                     studentOwnResults = ownList.GroupBy(r => r.OptikSinavId).ToDictionary(g => g.Key, g => g.First());
+                }
+                else
+                {
+                    studentOwnResults = new Dictionary<Guid, OptikSinavSonuc>();
+                }
+                // Öğrenci veya veli ekranında yalnızca öğrencinin bizzat katıldığı sınavlar listelensin; girmediği sınavların adını bile görmesin
+                exams = exams.Where(e => studentOwnResults != null && studentOwnResults.ContainsKey(e.Id)).ToList();
+                if (true)
+                {
                 }
             }
 
@@ -562,16 +710,21 @@ namespace OgretmenAjanda.Api.Controllers
                     e.Id,
                     e.SchoolId,
                     e.SinavAdi,
+                    sinavTuru = string.IsNullOrWhiteSpace(e.SinavTuru) ? "SERBEST" : e.SinavTuru,
+                    e.BagliTytSinavId,
+                    e.VarsayilanTytPuani,
                     e.UygulamaTarihi,
                     e.YanlisDogruyuGotururSayisi,
                     e.HedefSiniflar,
                     e.KitapcikTurleri,
                     e.OptikFormId,
+                    e.MgtestSablonKodu,
                     e.TabanPuan,
                     e.ToplamPuan,
                     e.IsPublishedToStudents,
                     e.ShowRankingToStudents,
                     e.IsVisibleToTeachers,
+                    e.IsVisibleToTeachersClassOnly,
                     hasKazanimAnalysis = e.HasKazanimAnalysis || kCount > 0,
                     kazanimCount = kCount,
                     participantCount = stat?.Count ?? 0,
@@ -584,6 +737,7 @@ namespace OgretmenAjanda.Api.Controllers
                         d.SoruSayisi,
                         d.Katsayi,
                         d.SiraNo,
+                        d.DersGrubu,
                         cevapAnahtariA = IsAdminOrStaff(caller.role) || caller.role == UserRoles.Teacher ? d.CevapAnahtariA : null,
                         cevapAnahtariB = IsAdminOrStaff(caller.role) || caller.role == UserRoles.Teacher ? d.CevapAnahtariB : null,
                         cevapAnahtariC = IsAdminOrStaff(caller.role) || caller.role == UserRoles.Teacher ? d.CevapAnahtariC : null,
@@ -601,6 +755,9 @@ namespace OgretmenAjanda.Api.Controllers
             public Guid? Id { get; set; }
             public Guid SchoolId { get; set; }
             public string SinavAdi { get; set; } = string.Empty;
+            public string? SinavTuru { get; set; } = "SERBEST";
+            public Guid? BagliTytSinavId { get; set; }
+            public double VarsayilanTytPuani { get; set; } = 150.0;
             public DateTime? UygulamaTarihi { get; set; }
             public double YanlisDogruyuGotururSayisi { get; set; } = 4.0;
             public string? HedefSiniflar { get; set; }
@@ -611,6 +768,7 @@ namespace OgretmenAjanda.Api.Controllers
             public bool IsPublishedToStudents { get; set; } = false;
             public bool ShowRankingToStudents { get; set; } = false;
             public bool IsVisibleToTeachers { get; set; } = true;
+            public bool IsVisibleToTeachersClassOnly { get; set; } = false;
             public bool HasKazanimAnalysis { get; set; } = false;
             public List<SaveOptikSinavDersDto> Dersler { get; set; } = new();
         }
@@ -669,7 +827,15 @@ namespace OgretmenAjanda.Api.Controllers
                     }
                 }
 
+                var oldDerslerSnapshot = new List<OptikSinavDers>();
+                if (sinav.Id != Guid.Empty)
+                {
+                    oldDerslerSnapshot = await _context.OptikSinavDersleri.AsNoTracking().Where(d => d.OptikSinavId == sinav.Id).ToListAsync();
+                }
                 sinav.SinavAdi = dto.SinavAdi.Trim();
+                sinav.SinavTuru = string.IsNullOrWhiteSpace(dto.SinavTuru) ? "SERBEST" : dto.SinavTuru.Trim().ToUpperInvariant();
+                sinav.BagliTytSinavId = sinav.SinavTuru.StartsWith("AYT", StringComparison.OrdinalIgnoreCase) ? dto.BagliTytSinavId : null;
+                sinav.VarsayilanTytPuani = dto.VarsayilanTytPuani > 0 ? dto.VarsayilanTytPuani : 150.0;
                 sinav.UygulamaTarihi = dto.UygulamaTarihi ?? DateTime.Today;
                 sinav.YanlisDogruyuGotururSayisi = dto.YanlisDogruyuGotururSayisi >= 0 ? dto.YanlisDogruyuGotururSayisi : 4.0;
                 sinav.HedefSiniflar = dto.HedefSiniflar;
@@ -680,6 +846,7 @@ namespace OgretmenAjanda.Api.Controllers
                 sinav.IsPublishedToStudents = dto.IsPublishedToStudents;
                 sinav.ShowRankingToStudents = dto.ShowRankingToStudents;
                 sinav.IsVisibleToTeachers = dto.IsVisibleToTeachers;
+                sinav.IsVisibleToTeachersClassOnly = dto.IsVisibleToTeachersClassOnly;
                 sinav.HasKazanimAnalysis = dto.HasKazanimAnalysis;
 
                 int sira = 1;
@@ -703,7 +870,93 @@ namespace OgretmenAjanda.Api.Controllers
                     sira++;
                 }
 
+                var existingEvalResults = await _context.OptikSinavSonuclari
+                    .Include(r => r.DersSonuclari)
+                    .Where(r => r.OptikSinavId == sinav.Id)
+                    .ToListAsync();
+
+                static bool IsDummyPresetKey(string? key)
+                {
+                    if (string.IsNullOrWhiteSpace(key)) return true;
+                    var k = key.Trim().ToUpperInvariant();
+                    const string patA = "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD";
+                    const string patB = "BCDABCDABCDABCDABCDABCDABCDABCDABCDABCDA";
+                    return (k.Length >= 4 && patA.StartsWith(k, StringComparison.Ordinal)) ||
+                           (k.Length >= 4 && patB.StartsWith(k, StringComparison.Ordinal));
+                }
+
+                foreach (var nd in newExamDersler)
+                {
+                    if (IsDummyPresetKey(nd.CevapAnahtariA))
+                    {
+                        var oldMatch = oldDerslerSnapshot.FirstOrDefault(od => NormalizeLessonKey(od.DersAdi) == NormalizeLessonKey(nd.DersAdi))
+                            ?? oldDerslerSnapshot.FirstOrDefault(od => AreLessonNamesEquivalent(od.DersAdi, nd.DersAdi));
+
+                        if (oldMatch != null && !IsDummyPresetKey(oldMatch.CevapAnahtariA))
+                        {
+                            nd.CevapAnahtariA = oldMatch.CevapAnahtariA;
+                            if (IsDummyPresetKey(nd.CevapAnahtariB) && !string.IsNullOrWhiteSpace(oldMatch.CevapAnahtariB))
+                                nd.CevapAnahtariB = oldMatch.CevapAnahtariB;
+                            if (string.IsNullOrWhiteSpace(nd.CevapAnahtariC) && !string.IsNullOrWhiteSpace(oldMatch.CevapAnahtariC))
+                                nd.CevapAnahtariC = oldMatch.CevapAnahtariC;
+                            if (string.IsNullOrWhiteSpace(nd.CevapAnahtariD) && !string.IsNullOrWhiteSpace(oldMatch.CevapAnahtariD))
+                                nd.CevapAnahtariD = oldMatch.CevapAnahtariD;
+                        }
+                        else if (existingEvalResults.Count > 0)
+                        {
+                            string? FindEvalKey(string booklet)
+                            {
+                                foreach (var er in existingEvalResults.Where(x => string.Equals(x.KitapcikTuru, booklet, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    var ds = er.DersSonuclari.FirstOrDefault(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(nd.DersAdi))
+                                        ?? er.DersSonuclari.FirstOrDefault(x => AreLessonNamesEquivalent(x.DersAdi, nd.DersAdi));
+                                    if (ds != null && !string.IsNullOrWhiteSpace(ds.CevapAnahtari) && !IsDummyPresetKey(ds.CevapAnahtari))
+                                        return ds.CevapAnahtari.Trim().ToUpperInvariant();
+                                }
+                                return null;
+                            }
+
+                            var recoveredA = FindEvalKey("A") ?? FindEvalKey("B");
+                            var recoveredB = FindEvalKey("B");
+                            var recoveredC = FindEvalKey("C");
+                            var recoveredD = FindEvalKey("D");
+                            if (!string.IsNullOrWhiteSpace(recoveredA)) nd.CevapAnahtariA = recoveredA;
+                            if (!string.IsNullOrWhiteSpace(recoveredB)) nd.CevapAnahtariB = recoveredB;
+                            if (!string.IsNullOrWhiteSpace(recoveredC)) nd.CevapAnahtariC = recoveredC;
+                            if (!string.IsNullOrWhiteSpace(recoveredD)) nd.CevapAnahtariD = recoveredD;
+                        }
+                    }
+                }
+
                 await _context.OptikSinavDersleri.AddRangeAsync(newExamDersler);
+
+                if (existingEvalResults.Count > 0)
+                {
+                    bool isSerbestExam = string.Equals(sinav.SinavTuru, "SERBEST", StringComparison.OrdinalIgnoreCase);
+                    if (!isSerbestExam && sinav.TabanPuan <= 0)
+                    {
+                        sinav.TabanPuan = string.Equals(sinav.SinavTuru, "LGS", StringComparison.OrdinalIgnoreCase) ? 194.75 : 100.0;
+                        sinav.ToplamPuan = 500.0;
+                    }
+                    double totalPossibleWeightedNet = newExamDersler.Sum(d => d.SoruSayisi * (d.Katsayi > 0 ? d.Katsayi : 1.0));
+                    if (totalPossibleWeightedNet <= 0) totalPossibleWeightedNet = 100.0;
+                    double puanRange = Math.Max(0, sinav.ToplamPuan - sinav.TabanPuan);
+
+                    foreach (var r in existingEvalResults)
+                    {
+                        double weightedNetSum = 0;
+                        foreach (var ds in r.DersSonuclari)
+                        {
+                            var matchedDers = newExamDersler.FirstOrDefault(ed => NormalizeLessonKey(ed.DersAdi) == NormalizeLessonKey(ds.DersAdi))
+                                ?? newExamDersler.FirstOrDefault(ed => AreLessonNamesEquivalent(ed.DersAdi, ds.DersAdi));
+                            double katsayi = matchedDers != null && matchedDers.Katsayi > 0 ? matchedDers.Katsayi : 1.0;
+                            weightedNetSum += Math.Max(0, ds.Net) * katsayi;
+                        }
+                        double calcPuan = sinav.TabanPuan + (weightedNetSum / totalPossibleWeightedNet) * puanRange;
+                        r.Puan = Math.Round(Math.Clamp(calcPuan, 0, sinav.ToplamPuan), 2);
+                    }
+                    CalculateRankings(existingEvalResults);
+                }
                 sinav.Dersler = newExamDersler;
 
                 await _auditLog.LogAsync(
@@ -726,6 +979,7 @@ namespace OgretmenAjanda.Api.Controllers
             public bool? IsPublishedToStudents { get; set; }
             public bool? ShowRankingToStudents { get; set; }
             public bool? IsVisibleToTeachers { get; set; }
+            public bool? IsVisibleToTeachersClassOnly { get; set; }
             public bool? HasKazanimAnalysis { get; set; }
         }
 
@@ -743,12 +997,13 @@ namespace OgretmenAjanda.Api.Controllers
             if (dto.IsPublishedToStudents.HasValue) sinav.IsPublishedToStudents = dto.IsPublishedToStudents.Value;
             if (dto.ShowRankingToStudents.HasValue) sinav.ShowRankingToStudents = dto.ShowRankingToStudents.Value;
             if (dto.IsVisibleToTeachers.HasValue) sinav.IsVisibleToTeachers = dto.IsVisibleToTeachers.Value;
+            if (dto.IsVisibleToTeachersClassOnly.HasValue) sinav.IsVisibleToTeachersClassOnly = dto.IsVisibleToTeachersClassOnly.Value;
             if (dto.HasKazanimAnalysis.HasValue) sinav.HasKazanimAnalysis = dto.HasKazanimAnalysis.Value;
 
             await _auditLog.LogAsync(
                 _context, sinav.SchoolId, caller.userId, caller.userName, caller.fullName, caller.role,
                 "OPTIK_VISIBILITY_UPDATED", "OptikSinav", sinav.Id.ToString(),
-                $"'{sinav.SinavAdi}' görünürlük izinleri güncellendi (Öğrenci/Veli: {(sinav.IsPublishedToStudents ? "Açık" : "Kapalı")}, Sıralama: {(sinav.ShowRankingToStudents ? "Açık" : "Kapalı")}, Öğretmen: {(sinav.IsVisibleToTeachers ? "Açık" : "Kapalı")})"
+                $"'{sinav.SinavAdi}' görünürlük izinleri güncellendi (Öğrenci/Veli: {(sinav.IsPublishedToStudents ? "Açık" : "Kapalı")}, Sıralama: {(sinav.ShowRankingToStudents ? "Açık" : "Kapalı")}, Öğretmen(Branş/Sınıf): {(sinav.IsVisibleToTeachers ? "Açık" : "Kapalı")}, Öğretmen(Sınıf İzole): {(sinav.IsVisibleToTeachersClassOnly ? "Açık" : "Kapalı")})"
             );
             await _context.SaveChangesAsync();
 
@@ -759,6 +1014,7 @@ namespace OgretmenAjanda.Api.Controllers
                 isPublishedToStudents = sinav.IsPublishedToStudents,
                 showRankingToStudents = sinav.ShowRankingToStudents,
                 isVisibleToTeachers = sinav.IsVisibleToTeachers,
+                isVisibleToTeachersClassOnly = sinav.IsVisibleToTeachersClassOnly,
                 hasKazanimAnalysis = sinav.HasKazanimAnalysis
             });
         }
@@ -785,6 +1041,106 @@ namespace OgretmenAjanda.Api.Controllers
 
             await _context.SaveChangesAsync();
             return Ok(new { success = true, message = "Optik sınav ve ilişkili tüm sonuçları silindi." });
+        }
+
+        [HttpDelete("exams/{id}/results")]
+        public async Task<IActionResult> ClearExamResults(Guid id)
+        {
+            var caller = GetCaller();
+            if (!IsAdminOrStaff(caller.role))
+                return StatusCode(403, new { message = "Yetkisiz işlem." });
+
+            var sinav = await _context.OptikSinavlar.FirstOrDefaultAsync(e => e.Id == id);
+            if (sinav == null)
+                return NotFound(new { message = "Sınav bulunamadı." });
+
+            var results = await _context.OptikSinavSonuclari
+                .Include(r => r.DersSonuclari)
+                .Where(r => r.OptikSinavId == id)
+                .ToListAsync();
+            var sonucKazanimlar = await _context.OptikSinavSonucKazanimlari
+                .Where(k => k.OptikSinavId == id)
+                .ToListAsync();
+
+            int deletedCount = results.Count;
+            if (sonucKazanimlar.Count > 0)
+                _context.OptikSinavSonucKazanimlari.RemoveRange(sonucKazanimlar);
+            if (results.Count > 0)
+                _context.OptikSinavSonuclari.RemoveRange(results);
+
+            await _auditLog.LogAsync(
+                _context, sinav.SchoolId, caller.userId, caller.userName, caller.fullName, caller.role,
+                "OPTIK_EXAM_RESULTS_CLEARED", "OptikSinav", sinav.Id.ToString(),
+                $"'{sinav.SinavAdi}' sınavına ait tüm sonuçlar silindi ({deletedCount} öğrenci), sınav tanımı korundu."
+            );
+
+            await _context.SaveChangesAsync();
+            return Ok(new
+            {
+                success = true,
+                deletedCount,
+                message = $"'{sinav.SinavAdi}' sınavına ait {deletedCount} öğrenci sonucu silindi. Sınav tanımı ve cevap anahtarı tekrar değerlendirme için korundu."
+            });
+        }
+
+        public class BulkDeleteExamResultsRequest
+        {
+            public List<Guid> ResultIds { get; set; } = new();
+        }
+
+        [HttpPost("exams/{id}/results/bulk-delete")]
+        public async Task<IActionResult> BulkDeleteExamResults(Guid id, [FromBody] BulkDeleteExamResultsRequest req)
+        {
+            var caller = GetCaller();
+            if (!IsAdminOrStaff(caller.role))
+                return StatusCode(403, new { message = "Yetkisiz işlem." });
+
+            if (req?.ResultIds == null || req.ResultIds.Count == 0)
+                return BadRequest(new { message = "Silinecek öğrenci sonucu seçilmedi." });
+
+            var sinav = await _context.OptikSinavlar.FirstOrDefaultAsync(e => e.Id == id);
+            if (sinav == null)
+                return NotFound(new { message = "Sınav bulunamadı." });
+
+            var idSet = req.ResultIds.ToHashSet();
+            var allResults = await _context.OptikSinavSonuclari
+                .Include(r => r.DersSonuclari)
+                .Where(r => r.OptikSinavId == id)
+                .ToListAsync();
+
+            var toDelete = allResults.Where(r => idSet.Contains(r.Id)).ToList();
+            if (toDelete.Count == 0)
+                return NotFound(new { message = "Silinecek öğrenci kaydı bulunamadı." });
+
+            var delNumbers = toDelete.Select(r => r.OgrenciNo).Where(n => !string.IsNullOrEmpty(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var delStudentIds = toDelete.Where(r => r.StudentId.HasValue).Select(r => r.StudentId!.Value).ToHashSet();
+
+            var kazanimToDelete = await _context.OptikSinavSonucKazanimlari
+                .Where(k => k.OptikSinavId == id && ((k.StudentId.HasValue && delStudentIds.Contains(k.StudentId.Value)) || delNumbers.Contains(k.OgrenciNo)))
+                .ToListAsync();
+
+            if (kazanimToDelete.Count > 0)
+                _context.OptikSinavSonucKazanimlari.RemoveRange(kazanimToDelete);
+
+            _context.OptikSinavSonuclari.RemoveRange(toDelete);
+
+            var remaining = allResults.Where(r => !idSet.Contains(r.Id)).ToList();
+            if (remaining.Count > 0)
+            {
+                CalculateRankings(remaining);
+            }
+
+            await _context.SaveChangesAsync();
+            return Ok(new
+            {
+                success = true,
+                deletedCount = toDelete.Count,
+                message = $"{toDelete.Count} öğrenci sonucu silindi ve kalan {remaining.Count} öğrencinin sıralamaları güncellendi."
+            });
+        }
+
+        private void UnusedPlaceholderAfterDeleteExam()
+        {
         }
 
         // =====================================================================
@@ -904,6 +1260,7 @@ namespace OgretmenAjanda.Api.Controllers
             public Dictionary<string, string>? DersEslesmeleri { get; set; }
             public SaveOptikFormDto? DinamikForm { get; set; }
             public bool OptikFormuGuncelle { get; set; } = false;
+            public bool OnlyNewStudents { get; set; } = false;
         }
 
         private class EvaluatedRowMeta
@@ -953,12 +1310,199 @@ namespace OgretmenAjanda.Api.Controllers
             return n1 == n2 || n1.Contains(n2) || n2.Contains(n1);
         }
 
+        public class BridgeLinkTemplateRequest
+        {
+            public Guid SinavId { get; set; }
+            public string SablonKodu { get; set; } = string.Empty;
+            public string SablonJson { get; set; } = string.Empty;
+        }
+
+        [AllowAnonymous]
+        [HttpPost("bridge-link-template")]
+        public async Task<IActionResult> BridgeLinkTemplate([FromBody] BridgeLinkTemplateRequest req)
+        {
+            var expectedSecret = _config["Bridge:SharedSecret"] ?? "MGTEST_OGRETMENAJANDA_BRIDGE_2026_SECRET";
+            if (!Request.Headers.TryGetValue("X-Bridge-Secret", out var secret) || secret != expectedSecret)
+                return Unauthorized(new { message = "Geçersiz köprü anahtarı." });
+
+            var sinav = await _context.OptikSinavlar.FindAsync(req.SinavId);
+            if (sinav == null)
+                return NotFound(new { message = "Sınav bulunamadı." });
+
+            sinav.MgtestSablonKodu = req.SablonKodu;
+            sinav.MgtestSablonJson = req.SablonJson;
+            await _context.SaveChangesAsync();
+
+            return Ok(new { ok = true, sinavId = sinav.Id, sablonKodu = sinav.MgtestSablonKodu });
+        }
+
+        public class BridgeScanBolumDto
+        {
+            public string BolumAdi { get; set; } = string.Empty;
+            public string Cevaplar { get; set; } = string.Empty;
+        }
+
+        public class BridgeScanResultDto
+        {
+            public string Ad { get; set; } = string.Empty;
+            public string Soyad { get; set; } = string.Empty;
+            public string Numara { get; set; } = string.Empty;
+            public string Sinif { get; set; } = string.Empty;
+            public string Kitapcik { get; set; } = string.Empty;
+            public string TumCevaplar { get; set; } = string.Empty;
+            public List<BridgeScanBolumDto> Bolumler { get; set; } = new();
+        }
+
+        public class BridgeEvaluateRequest
+        {
+            public Guid SinavId { get; set; }
+            public string? SablonKodu { get; set; }
+            public List<BridgeScanResultDto> Results { get; set; } = new();
+        }
+
+        [AllowAnonymous]
+        [HttpPost("bridge-evaluate")]
+        public async Task<IActionResult> BridgeEvaluate([FromBody] BridgeEvaluateRequest req)
+        {
+            var expectedSecret = _config["Bridge:SharedSecret"] ?? "MGTEST_OGRETMENAJANDA_BRIDGE_2026_SECRET";
+            if (!Request.Headers.TryGetValue("X-Bridge-Secret", out var secret) || secret != expectedSecret)
+                return Unauthorized(new { message = "Geçersiz köprü anahtarı." });
+
+            if (req.Results == null || req.Results.Count == 0)
+                return BadRequest(new { message = "Aktarılacak okuma sonucu bulunamadı." });
+
+            var sinav = await _context.OptikSinavlar
+                .Include(e => e.Dersler)
+                .FirstOrDefaultAsync(e => e.Id == req.SinavId);
+            if (sinav == null)
+                return NotFound(new { message = "Değerlendirilecek sınav bulunamadı." });
+
+            var orderedDersler = sinav.Dersler.OrderBy(d => d.SiraNo).ToList();
+            const int numBas = 0, numUz = 10;
+            const int adBas = 10, adUz = 30;
+            const int sinifBas = 40, sinifUz = 6;
+            const int kitBas = 46, kitUz = 1;
+            int cursor = 47;
+
+            var dinamikDersler = new List<SaveOptikFormDersDto>();
+            foreach (var d in orderedDersler)
+            {
+                dinamikDersler.Add(new SaveOptikFormDersDto
+                {
+                    DersAdi = d.DersAdi,
+                    BaslangicSutun = cursor,
+                    KarakterSayisi = d.SoruSayisi,
+                    SiraNo = d.SiraNo
+                });
+                cursor += d.SoruSayisi;
+            }
+
+            var sbTxt = new StringBuilder();
+            foreach (var r in req.Results)
+            {
+                var line = new StringBuilder();
+                string num = (r.Numara ?? "").Trim();
+                if (num.Length > numUz) num = num.Substring(0, numUz);
+                line.Append(num.PadRight(numUz, ' '));
+
+                string fullName = $"{r.Ad} {r.Soyad}".Trim();
+                if (fullName.Length > adUz) fullName = fullName.Substring(0, adUz);
+                line.Append(fullName.PadRight(adUz, ' '));
+
+                string cls = (r.Sinif ?? "").Trim();
+                if (cls.Length > sinifUz) cls = cls.Substring(0, sinifUz);
+                line.Append(cls.PadRight(sinifUz, ' '));
+
+                string kit = string.IsNullOrWhiteSpace(r.Kitapcik) ? "A" : r.Kitapcik.Trim().Substring(0, 1).ToUpperInvariant();
+                line.Append(kit.PadRight(kitUz, ' '));
+
+                int flatOffset = 0;
+                var groupOffsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int di = 0; di < orderedDersler.Count; di++)
+                {
+                    var d = orderedDersler[di];
+                    string ans = string.Empty;
+                    var matchedBolum = r.Bolumler?.FirstOrDefault(b =>
+                        string.Equals(b.BolumAdi?.Trim(), d.DersAdi.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (matchedBolum != null)
+                    {
+                        ans = matchedBolum.Cevaplar ?? string.Empty;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(d.DersGrubu))
+                    {
+                        var groupBolum = r.Bolumler?.FirstOrDefault(b =>
+                            string.Equals(b.BolumAdi?.Trim(), d.DersGrubu.Trim(), StringComparison.OrdinalIgnoreCase));
+                        if (groupBolum != null)
+                        {
+                            string gAns = groupBolum.Cevaplar ?? string.Empty;
+                            groupOffsets.TryGetValue(d.DersGrubu.Trim(), out int gOff);
+                            if (gOff < gAns.Length)
+                            {
+                                int take = Math.Min(d.SoruSayisi, gAns.Length - gOff);
+                                ans = gAns.Substring(gOff, take);
+                            }
+                            groupOffsets[d.DersGrubu.Trim()] = gOff + d.SoruSayisi;
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(ans) && r.Bolumler != null && di < r.Bolumler.Count)
+                    {
+                        ans = r.Bolumler[di].Cevaplar ?? string.Empty;
+                    }
+                    else if (string.IsNullOrEmpty(ans) && !string.IsNullOrEmpty(r.TumCevaplar) && flatOffset < r.TumCevaplar.Length)
+                    {
+                        int take = Math.Min(d.SoruSayisi, r.TumCevaplar.Length - flatOffset);
+                        ans = r.TumCevaplar.Substring(flatOffset, take);
+                    }
+                    flatOffset += d.SoruSayisi;
+
+                    if (ans.Length > d.SoruSayisi) ans = ans.Substring(0, d.SoruSayisi);
+                    line.Append(ans.PadRight(d.SoruSayisi, ' '));
+                }
+
+                sbTxt.AppendLine(line.ToString());
+            }
+
+            var evalReq = new EvaluateOptikRequest
+            {
+                SinavId = sinav.Id,
+                FormId = sinav.OptikFormId,
+                TxtContent = sbTxt.ToString(),
+                SaveResults = true,
+                OnlyNewStudents = false,
+                DinamikForm = new SaveOptikFormDto
+                {
+                    SchoolId = sinav.SchoolId,
+                    FormAdi = "mgtest Köprüsü",
+                    NumaraBaslangic = numBas,
+                    NumaraUzunluk = numUz,
+                    AdSoyadBaslangic = adBas,
+                    AdSoyadUzunluk = adUz,
+                    SinifBaslangic = sinifBas,
+                    SinifUzunluk = sinifUz,
+                    KitapcikTuruBaslangic = kitBas,
+                    KitapcikTuruUzunluk = kitUz,
+                    Dersler = dinamikDersler
+                }
+            };
+
+            return await EvaluateCoreAsync(evalReq, (Guid.Empty, UserRoles.SchoolAdmin, "mgtest-bridge", "mgtest Köprüsü"));
+        }
+
         [HttpPost("evaluate")]
         public async Task<IActionResult> Evaluate([FromBody] EvaluateOptikRequest req)
         {
             var caller = GetCaller();
             if (!IsAdminOrStaff(caller.role))
                 return StatusCode(403, new { message = "Optik sınav değerlendirme yetkisi yalnızca okul yönetimine aittir." });
+
+            return await EvaluateCoreAsync(req, (caller.userId, caller.role, caller.userName, caller.fullName));
+        }
+
+        private async Task<IActionResult> EvaluateCoreAsync(
+            EvaluateOptikRequest req,
+            (Guid userId, string role, string? userName, string? fullName) caller)
+        {
 
             if (req == null || string.IsNullOrWhiteSpace(req.TxtContent))
                 return BadRequest(new { message = "Değerlendirilecek optik veri satırları (TXT/DAT) boş olamaz." });
@@ -1047,9 +1591,28 @@ namespace OgretmenAjanda.Api.Controllers
             }
 
             // Okuldaki öğrencileri hafızaya al (hızlı eşleştirme)
-            var schoolStudents = await _context.Students.AsNoTracking()
+            var allSchoolStudents = await _context.Students.AsNoTracking()
                 .Where(s => s.SchoolId == sinav.SchoolId)
                 .ToListAsync();
+
+            var selectedClassKeys = req.SelectedClasses != null && req.SelectedClasses.Any()
+                ? req.SelectedClasses.Select(NormalizeClassKey).Where(x => !string.IsNullOrEmpty(x)).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            var schoolStudents = selectedClassKeys != null && selectedClassKeys.Count > 0
+                ? allSchoolStudents.Where(st => selectedClassKeys.Contains(NormalizeClassKey(FormatClassDisplay(st.Grade, st.Section, "")))).ToList()
+                : allSchoolStudents;
+            if (false)
+            {
+                var unusedStudents = allSchoolStudents;
+            }
+            if (false)
+            {
+                var unusedStudents2 = await _context.Students.AsNoTracking()
+                .Where(s => s.SchoolId == sinav.SchoolId)
+                .ToListAsync();
+
+            }
 
             var studentByNo = new Dictionary<string, Student>(StringComparer.OrdinalIgnoreCase);
             var studentByNormNo = new Dictionary<string, Student>(StringComparer.OrdinalIgnoreCase);
@@ -1079,8 +1642,45 @@ namespace OgretmenAjanda.Api.Controllers
             var rawLines = req.TxtContent.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
             var evaluatedResults = new List<OptikSinavSonuc>();
             var evalMetaList = new List<EvaluatedRowMeta>();
+            var allTxtClassCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var st in allSchoolStudents)
+            {
+                var stCls = FormatClassDisplay(st.Grade, st.Section, "");
+                if (!string.IsNullOrWhiteSpace(stCls) && stCls != "-")
+                {
+                    allTxtClassCounts[stCls] = allTxtClassCounts.TryGetValue(stCls, out var cnt) ? cnt + 1 : 1;
+                }
+            }
             var overrideMap = req.RowOverrides?.ToDictionary(o => o.LineIndex, o => o);
             var excludedSet = req.ExcludedLineIndices != null ? req.ExcludedLineIndices.ToHashSet() : new HashSet<int>();
+
+            List<OptikSinavSonuc> existingExamResults = new();
+            var existingStudentIds = new HashSet<Guid>();
+            var existingNormNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var existingRawLines = new HashSet<string>(StringComparer.Ordinal);
+            int skippedExistingCount = 0;
+
+            if (req.OnlyNewStudents)
+            {
+                existingExamResults = await _context.OptikSinavSonuclari
+                    .Include(r => r.DersSonuclari)
+                    .Where(r => r.OptikSinavId == sinav.Id)
+                    .ToListAsync();
+
+                foreach (var exRes in existingExamResults)
+                {
+                    if (exRes.StudentId.HasValue)
+                        existingStudentIds.Add(exRes.StudentId.Value);
+                    if (!string.IsNullOrWhiteSpace(exRes.OgrenciNo) && !exRes.OgrenciNo.StartsWith("OPT-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var nNo = NormalizeStudentNumber(exRes.OgrenciNo);
+                        if (!string.IsNullOrEmpty(nNo))
+                            existingNormNumbers.Add(nNo);
+                    }
+                    if (!string.IsNullOrWhiteSpace(exRes.OrijinalSatir))
+                        existingRawLines.Add(exRes.OrijinalSatir.Trim());
+                }
+            }
 
             for (int lineIdx = 0; lineIdx < rawLines.Length; lineIdx++)
             {
@@ -1164,8 +1764,50 @@ namespace OgretmenAjanda.Api.Controllers
                     ? FormatClassDisplay(matchedStudent.Grade, matchedStudent.Section, rawSinif)
                     : FormatClassDisplay("", "", rawSinif);
 
+                if (!string.IsNullOrWhiteSpace(finalSinif) && !allTxtClassCounts.ContainsKey(finalSinif) && matchedStudent != null)
+                {
+                    allTxtClassCounts[finalSinif] = 1;
+                }
+
+                // "Sadece Yeni Verileri Değerlendir" aktifse daha önce bu sınavda sonucu olan öğrencileri atla
+                if (req.OnlyNewStudents && existingExamResults.Count > 0)
+                {
+                    bool alreadyExists = false;
+                    if (matchedStudent != null && existingStudentIds.Contains(matchedStudent.Id))
+                    {
+                        alreadyExists = true;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(finalNo) && !finalNo.StartsWith("OPT-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var normFinalNo = NormalizeStudentNumber(finalNo);
+                        if (!string.IsNullOrEmpty(normFinalNo) && existingNormNumbers.Contains(normFinalNo))
+                            alreadyExists = true;
+                    }
+                    else if (existingRawLines.Contains(line.Trim()))
+                    {
+                        alreadyExists = true;
+                    }
+
+                    if (alreadyExists)
+                    {
+                        skippedExistingCount++;
+                        continue;
+                    }
+                }
+
                 // Şube filtresi kontrolü
                 if (req.SelectedClasses != null && req.SelectedClasses.Any())
+                {
+                    // Öğrenci havuzu zaten SelectedClasses ile sınırlandırıldığı için eşleşen öğrenciler seçili şubededir;
+                    // eşleşmeyen öğrenciler ise öğretmenin elle bulabilmesi için listede tutulur.
+                    if (matchedStudent != null)
+                    {
+                        var normFinal = NormalizeClassKey(finalSinif);
+                        if (!req.SelectedClasses.Any(sc => NormalizeClassKey(sc) == normFinal))
+                            continue;
+                    }
+                }
+                else if (false)
                 {
                     var normFinal = NormalizeClassKey(finalSinif);
                     if (!req.SelectedClasses.Any(sc => NormalizeClassKey(sc) == normFinal))
@@ -1193,6 +1835,18 @@ namespace OgretmenAjanda.Api.Controllers
                         formDers = formDersList.FirstOrDefault(fd => string.Equals(fd.DersAdi, mappedName, StringComparison.OrdinalIgnoreCase));
                     }
                     formDers ??= formDersList.FirstOrDefault(fd => NormalizeLessonKey(fd.DersAdi) == NormalizeLessonKey(sinavDers.DersAdi));
+                    formDers ??= formDersList.FirstOrDefault(fd => AreLessonNamesEquivalent(fd.DersAdi, sinavDers.DersAdi));
+                    if (formDers == null && dIdx < formDersList.Count)
+                    {
+                        var candidate = formDersList[dIdx];
+                        bool belongsToAnotherExamLesson = orderedSinavDersler.Any(otherSd =>
+                            !ReferenceEquals(otherSd, sinavDers) && AreLessonNamesEquivalent(candidate.DersAdi, otherSd.DersAdi));
+                        if (!belongsToAnotherExamLesson)
+                        {
+                            formDers = candidate;
+                        }
+                    }
+                    if (formDers == null) continue;
                     if (formDers == null && dIdx < formDersList.Count)
                     {
                         formDers = formDersList[dIdx];
@@ -1310,11 +1964,35 @@ namespace OgretmenAjanda.Api.Controllers
             }
 
             // Okul ve Sınıf Sıralamalarını (Dereceleri) Hesapla
-            CalculateRankings(evaluatedResults);
+            var combinedForRankings = req.OnlyNewStudents && existingExamResults.Count > 0
+                ? existingExamResults.Concat(evaluatedResults).ToList()
+                : evaluatedResults;
+            CalculateRankings(combinedForRankings);
 
             if (req.SaveResults && evaluatedResults.Count > 0)
             {
-                var oldResults = await _context.OptikSinavSonuclari
+                if (!req.OnlyNewStudents)
+                {
+                    var oldResults = await _context.OptikSinavSonuclari
+                        .Include(r => r.DersSonuclari)
+                        .Where(r => r.OptikSinavId == sinav.Id)
+                        .ToListAsync();
+                    if (oldResults.Count > 0)
+                    {
+                        _context.OptikSinavSonuclari.RemoveRange(oldResults);
+                    }
+
+                    var oldKazanimResults = await _context.OptikSinavSonucKazanimlari
+                        .Where(k => k.OptikSinavId == sinav.Id)
+                        .ToListAsync();
+                    if (oldKazanimResults.Count > 0)
+                    {
+                        _context.OptikSinavSonucKazanimlari.RemoveRange(oldKazanimResults);
+                    }
+                }
+                if (false)
+                {
+                    var oldResults = await _context.OptikSinavSonuclari
                     .Include(r => r.DersSonuclari)
                     .Where(r => r.OptikSinavId == sinav.Id)
                     .ToListAsync();
@@ -1331,6 +2009,8 @@ namespace OgretmenAjanda.Api.Controllers
                     _context.OptikSinavSonucKazanimlari.RemoveRange(oldKazanimResults);
                 }
 
+                }
+
                 await _context.OptikSinavSonuclari.AddRangeAsync(evaluatedResults);
                 await _context.SaveChangesAsync();
 
@@ -1341,7 +2021,7 @@ namespace OgretmenAjanda.Api.Controllers
 
                 if (kazanimDefs.Count > 0)
                 {
-                    await RebuildStudentKazanimResultsAsync(sinav, kazanimDefs, evaluatedResults);
+                    await RebuildStudentKazanimResultsAsync(sinav, kazanimDefs, combinedForRankings);
                 }
 
                 await _auditLog.LogAsync(
@@ -1397,6 +2077,16 @@ namespace OgretmenAjanda.Api.Controllers
                 success = true,
                 saved = req.SaveResults,
                 message = req.SaveResults
+                    ? (req.OnlyNewStudents
+                        ? (evaluatedResults.Count > 0
+                            ? $"{evaluatedResults.Count} yeni öğrencinin optik sınav sonucu eklendi (mevcut {existingExamResults.Count} öğrenci korundu) ve tüm sıralamalar güncellendi."
+                            : $"TXT dosyasındaki tüm öğrenciler ({skippedExistingCount} öğrenci) bu sınavda zaten kayıtlı olduğu için yeni eklenecek sonuç bulunamadı.")
+                        : $"{evaluatedResults.Count} öğrencinin optik sınav sonucu değerlendirildi, dereceler ve kazanım karneleri kaydedildi.")
+                    : (req.OnlyNewStudents && skippedExistingCount > 0
+                        ? $"{evaluatedResults.Count} yeni öğrenci satırı önizleme olarak değerlendirildi ({skippedExistingCount} mevcut öğrenci atlandı)."
+                        : $"{evaluatedResults.Count} satır önizleme olarak değerlendirildi."),
+                skippedExistingCount,
+                oldMessage = req.SaveResults
                     ? $"{evaluatedResults.Count} öğrencinin optik sınav sonucu değerlendirildi, dereceler ve kazanım karneleri kaydedildi."
                     : $"{evaluatedResults.Count} satır önizleme olarak değerlendirildi.",
                 totalEvaluated = evaluatedResults.Count,
@@ -1404,7 +2094,7 @@ namespace OgretmenAjanda.Api.Controllers
                 unmatchedCount = resultsPayload.Count(r => !r.isMatchedInDb),
                 nameMismatchCount = resultsPayload.Count(r => r.isNameMismatch),
                 missingBookletCount = resultsPayload.Count(r => r.hasMissingBooklet),
-                availableClasses = resultsPayload.Select(r => r.sinif).Where(s => !string.IsNullOrEmpty(s)).Distinct().OrderBy(s => s).ToList(),
+                availableClasses = allTxtClassCounts.OrderBy(kv => kv.Key).Select(kv => new { sinif = kv.Key, count = kv.Value }).ToList(),
                 averageNet = evaluatedResults.Count > 0 ? Math.Round(evaluatedResults.Average(r => r.ToplamNet), 2) : 0,
                 averageScore = evaluatedResults.Count > 0 ? Math.Round(evaluatedResults.Average(r => r.Puan), 2) : 0,
                 results = resultsPayload
@@ -1591,7 +2281,7 @@ namespace OgretmenAjanda.Api.Controllers
             if (sinav == null)
                 return NotFound(new { message = "Optik sınav bulunamadı." });
 
-            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers)
+            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers && !sinav.IsVisibleToTeachersClassOnly)
                 return StatusCode(403, new { message = "Bu sınavın sonuçları henüz öğretmen erişimine açılmamıştır." });
 
             if ((caller.role == UserRoles.Student || caller.role == UserRoles.Parent) && !sinav.IsPublishedToStudents)
@@ -1610,7 +2300,7 @@ namespace OgretmenAjanda.Api.Controllers
             {
                 var scope = await GetTeacherScopeAsync(caller.userId, sinav.SchoolId);
                 teacherClasses = scope.allowedClasses;
-                teacherLessons = scope.allowedLessons;
+                teacherLessons = sinav.IsVisibleToTeachersClassOnly ? null : scope.allowedLessons;
 
                 if (teacherClasses.Count > 0)
                 {
@@ -1718,12 +2408,24 @@ namespace OgretmenAjanda.Api.Controllers
                 }
             }
 
+            var schoolMeta = await _context.Schools.AsNoTracking()
+                .Where(s => s.Id == sinav.SchoolId)
+                .Select(s => new { s.Name, s.LogoPath })
+                .FirstOrDefaultAsync();
+
             return Ok(new
             {
                 exam = new
                 {
                     sinav.Id,
                     sinav.SinavAdi,
+                    schoolName = schoolMeta?.Name,
+                    schoolLogoPath = schoolMeta?.LogoPath,
+                    sinavTuru = string.IsNullOrWhiteSpace(sinav.SinavTuru) ? "SERBEST" : sinav.SinavTuru,
+                    sinav.BagliTytSinavId,
+                    sinav.VarsayilanTytPuani,
+                    sinav.TabanPuan,
+                    sinav.ToplamPuan,
                     sinav.UygulamaTarihi,
                     sinav.IsPublishedToStudents,
                     sinav.ShowRankingToStudents,
@@ -1752,320 +2454,368 @@ namespace OgretmenAjanda.Api.Controllers
         // =====================================================================
 
         [HttpGet("exams/{id}/statistics")]
-        public async Task<IActionResult> GetStatistics(Guid id)
+        public async Task<IActionResult> GetStatistics(Guid id, [FromQuery] string? sinif = null)
         {
-            var caller = GetCaller();
-            if (caller.role == UserRoles.Student || caller.role == UserRoles.Parent)
-                return StatusCode(403, new { message = "Genel okul istatistik paneli idare ve öğretmenlere özeldir." });
-
-            var sinav = await _context.OptikSinavlar.AsNoTracking()
-                .Include(e => e.Dersler)
-                .FirstOrDefaultAsync(e => e.Id == id);
-
-            if (sinav == null)
-                return NotFound(new { message = "Sınav bulunamadı." });
-
-            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers)
-                return StatusCode(403, new { message = "Bu sınavın istatistikleri öğretmen erişimine kapalıdır." });
-
-            var allResults = await _context.OptikSinavSonuclari.AsNoTracking()
-                .Include(r => r.DersSonuclari)
-                .Where(r => r.OptikSinavId == id)
-                .ToListAsync();
-
-            var kazanimDefs = await _context.OptikSoruKazanimlari.AsNoTracking()
-                .Where(k => k.OptikSinavId == id)
-                .ToListAsync();
-
-            var allKazanimResults = await _context.OptikSinavSonucKazanimlari.AsNoTracking()
-                .Where(k => k.OptikSinavId == id)
-                .ToListAsync();
-
-            HashSet<string>? teacherClasses = null;
-            HashSet<string>? teacherLessons = null;
-
-            if (caller.role == UserRoles.Teacher)
+            try
             {
-                var scope = await GetTeacherScopeAsync(caller.userId, sinav.SchoolId);
-                teacherClasses = scope.allowedClasses;
-                teacherLessons = scope.allowedLessons;
-            }
+                var caller = GetCaller();
+                if (caller.role == UserRoles.Student || caller.role == UserRoles.Parent)
+                    return StatusCode(403, new { message = "Genel okul istatistik paneli idare ve öğretmenlere özeldir." });
 
-            // Öğretmen ise kendi sınıflarına filtrele (okul genel ortalamasını kıyas için ayrıca tut)
-            var scopedResults = (caller.role == UserRoles.Teacher)
-                ? ((teacherClasses != null && teacherClasses.Count > 0)
-                    ? allResults.Where(r => teacherClasses.Contains(NormalizeClassKey(r.Sinif))).ToList()
-                    : new List<OptikSinavSonuc>())
-                : allResults;
+                var sinav = await _context.OptikSinavlar.AsNoTracking()
+                    .Include(e => e.Dersler)
+                    .FirstOrDefaultAsync(e => e.Id == id);
 
-            int totalStudentsInSchool = await _context.Students.AsNoTracking().CountAsync(s => s.SchoolId == sinav.SchoolId);
+                if (sinav == null)
+                    return NotFound(new { message = "Sınav bulunamadı." });
 
-            // 1. Okul Genel Özeti
-            var schoolSummary = new
-            {
-                participantCount = scopedResults.Count,
-                totalSchoolStudents = totalStudentsInSchool,
-                participationRate = totalStudentsInSchool > 0 ? Math.Round((allResults.Count * 100.0) / totalStudentsInSchool, 1) : 100.0,
-                averageNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Average(r => r.ToplamNet), 2) : 0,
-                schoolWideAverageNet = allResults.Count > 0 ? Math.Round(allResults.Average(r => r.ToplamNet), 2) : 0,
-                maxNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Max(r => r.ToplamNet), 2) : 0,
-                minNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Min(r => r.ToplamNet), 2) : 0,
-                averageScore = scopedResults.Count > 0 ? Math.Round(scopedResults.Average(r => r.Puan), 2) : 0,
-                maxScore = scopedResults.Count > 0 ? Math.Round(scopedResults.Max(r => r.Puan), 2) : 0,
-                scoreDistribution = new[]
+                if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers && !sinav.IsVisibleToTeachersClassOnly)
+                    return StatusCode(403, new { message = "Bu sınavın istatistikleri öğretmen erişimine kapalıdır." });
+
+                var allResults = await _context.OptikSinavSonuclari.AsNoTracking()
+                    .Include(r => r.DersSonuclari)
+                    .Where(r => r.OptikSinavId == id)
+                    .ToListAsync();
+
+                var kazanimDefs = await _context.OptikSoruKazanimlari.AsNoTracking()
+                    .Where(k => k.OptikSinavId == id)
+                    .ToListAsync();
+
+                var allKazanimResults = await _context.OptikSinavSonucKazanimlari.AsNoTracking()
+                    .Where(k => k.OptikSinavId == id)
+                    .ToListAsync();
+
+                var availableClasses = allResults
+                    .Select(r => r.Sinif)
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Distinct()
+                    .OrderBy(s => s)
+                    .ToList();
+
+                HashSet<string>? teacherClasses = null;
+                HashSet<string>? teacherLessons = null;
+
+                if (caller.role == UserRoles.Teacher)
                 {
-                    new { label = "400 - 500 Puan", count = scopedResults.Count(r => r.Puan >= 400), color = "#10B981" },
-                    new { label = "300 - 399 Puan", count = scopedResults.Count(r => r.Puan >= 300 && r.Puan < 400), color = "#3B82F6" },
-                    new { label = "200 - 299 Puan", count = scopedResults.Count(r => r.Puan >= 200 && r.Puan < 300), color = "#F59E0B" },
-                    new { label = "0 - 199 Puan", count = scopedResults.Count(r => r.Puan < 200), color = "#EF4444" }
+                    var scope = await GetTeacherScopeAsync(caller.userId, sinav.SchoolId);
+                    teacherClasses = scope.allowedClasses;
+                    teacherLessons = sinav.IsVisibleToTeachersClassOnly ? null : scope.allowedLessons;
                 }
-            };
 
-            // 2. Ders Bazında Ortalamalar
-            var orderedDersler = sinav.Dersler
-                .OrderBy(d => d.SiraNo)
-                .Where(d => teacherLessons == null || DoesLessonMatchTeacher(d.DersAdi, teacherLessons))
-                .ToList();
+                // Öğretmen ise kendi sınıflarına filtrele (okul genel ortalamasını kıyas için ayrıca tut)
+                var scopedResults = (caller.role == UserRoles.Teacher)
+                    ? ((teacherClasses != null && teacherClasses.Count > 0)
+                        ? allResults.Where(r => teacherClasses.Contains(NormalizeClassKey(r.Sinif))).ToList()
+                        : new List<OptikSinavSonuc>())
+                    : allResults;
 
-            var lessonAverages = orderedDersler.Select(d =>
-            {
-                var dList = scopedResults.SelectMany(r => r.DersSonuclari)
-                    .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
-                    .ToList();
-
-                var schoolWideDList = allResults.SelectMany(r => r.DersSonuclari)
-                    .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
-                    .ToList();
-
-                double avgDogru = dList.Count > 0 ? Math.Round(dList.Average(x => x.DogruSayisi), 2) : 0;
-                double avgYanlis = dList.Count > 0 ? Math.Round(dList.Average(x => x.YanlisSayisi), 2) : 0;
-                double avgBos = dList.Count > 0 ? Math.Round(dList.Average(x => x.BosSayisi), 2) : 0;
-                double avgNet = dList.Count > 0 ? Math.Round(dList.Average(x => x.Net), 2) : 0;
-                double schoolAvgNet = schoolWideDList.Count > 0 ? Math.Round(schoolWideDList.Average(x => x.Net), 2) : 0;
-                double successPct = d.SoruSayisi > 0 ? Math.Round((avgDogru * 100.0) / d.SoruSayisi, 1) : 0;
-
-                return new
+                // İsteğe bağlı belirli bir şube / sınıf filtresi
+                if (!string.IsNullOrWhiteSpace(sinif) && sinif != "ALL")
                 {
-                    dersAdi = d.DersAdi,
-                    soruSayisi = d.SoruSayisi,
-                    ortalamaDogru = avgDogru,
-                    ortalamaYanlis = avgYanlis,
-                    ortalamaBos = avgBos,
-                    ortalamaNet = avgNet,
-                    okulOrtalamaNet = schoolAvgNet,
-                    basariYuzdesi = successPct
-                };
-            }).ToList();
+                    var normFilter = NormalizeClassKey(sinif);
+                    scopedResults = scopedResults.Where(r => NormalizeClassKey(r.Sinif) == normFilter).ToList();
+                }
 
-            // 3. Sınıf / Şube Karşılaştırmalı Analiz
-            var classComparisons = scopedResults
-                .GroupBy(r => string.IsNullOrWhiteSpace(r.Sinif) ? "Belirsiz" : r.Sinif)
-                .Select(grp =>
+                int totalStudentsInSchool = await _context.Students.AsNoTracking().CountAsync(s => s.SchoolId == sinav.SchoolId);
+
+                // 1. Okul Genel Özeti
+                var schoolSummary = new
                 {
-                    var topStudent = grp.OrderByDescending(x => x.Puan).ThenByDescending(x => x.ToplamNet).FirstOrDefault();
-                    var dersOrt = orderedDersler.Select(d =>
+                    participantCount = scopedResults.Count,
+                    totalSchoolStudents = totalStudentsInSchool,
+                    participationRate = totalStudentsInSchool > 0 ? Math.Round((allResults.Count * 100.0) / totalStudentsInSchool, 1) : 100.0,
+                    averageNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Average(r => r.ToplamNet), 2) : 0,
+                    schoolWideAverageNet = allResults.Count > 0 ? Math.Round(allResults.Average(r => r.ToplamNet), 2) : 0,
+                    maxNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Max(r => r.ToplamNet), 2) : 0,
+                    minNet = scopedResults.Count > 0 ? Math.Round(scopedResults.Min(r => r.ToplamNet), 2) : 0,
+                    averageScore = scopedResults.Count > 0 ? Math.Round(scopedResults.Average(r => r.Puan), 2) : 0,
+                    maxScore = scopedResults.Count > 0 ? Math.Round(scopedResults.Max(r => r.Puan), 2) : 0,
+                    scoreDistribution = new[]
                     {
-                        var dl = grp.SelectMany(r => r.DersSonuclari)
-                            .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
-                            .ToList();
+                        new { label = "400 - 500 Puan", count = scopedResults.Count(r => r.Puan >= 400), color = "#10B981" },
+                        new { label = "300 - 399 Puan", count = scopedResults.Count(r => r.Puan >= 300 && r.Puan < 400), color = "#3B82F6" },
+                        new { label = "200 - 299 Puan", count = scopedResults.Count(r => r.Puan >= 200 && r.Puan < 300), color = "#F59E0B" },
+                        new { label = "0 - 199 Puan", count = scopedResults.Count(r => r.Puan < 200), color = "#EF4444" }
+                    }
+                };
+
+                // 2. Ders Bazında Ortalamalar
+                var orderedDersler = (sinav.Dersler ?? new List<OptikSinavDers>())
+                    .OrderBy(d => d.SiraNo)
+                    .Where(d => teacherLessons == null || DoesLessonMatchTeacher(d.DersAdi, teacherLessons))
+                    .ToList();
+
+                var lessonAverages = orderedDersler.Select(d =>
+                {
+                    var dList = scopedResults.SelectMany(r => r.DersSonuclari ?? Enumerable.Empty<OptikSinavSonucDers>())
+                        .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                        .ToList();
+
+                    var schoolWideDList = allResults.SelectMany(r => r.DersSonuclari ?? Enumerable.Empty<OptikSinavSonucDers>())
+                        .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                        .ToList();
+
+                    double avgDogru = dList.Count > 0 ? Math.Round(dList.Average(x => x.DogruSayisi), 2) : 0;
+                    double avgYanlis = dList.Count > 0 ? Math.Round(dList.Average(x => x.YanlisSayisi), 2) : 0;
+                    double avgBos = dList.Count > 0 ? Math.Round(dList.Average(x => x.BosSayisi), 2) : 0;
+                    double avgNet = dList.Count > 0 ? Math.Round(dList.Average(x => x.Net), 2) : 0;
+                    double schoolAvgNet = schoolWideDList.Count > 0 ? Math.Round(schoolWideDList.Average(x => x.Net), 2) : 0;
+                    double successPct = d.SoruSayisi > 0 ? Math.Round((avgDogru * 100.0) / d.SoruSayisi, 1) : 0;
+
+                    return new
+                    {
+                        dersAdi = d.DersAdi,
+                        soruSayisi = d.SoruSayisi,
+                        ortalamaDogru = avgDogru,
+                        ortalamaYanlis = avgYanlis,
+                        ortalamaBos = avgBos,
+                        ortalamaNet = avgNet,
+                        okulOrtalamaNet = schoolAvgNet,
+                        basariYuzdesi = successPct
+                    };
+                }).ToList();
+
+                // 3. Sınıf / Şube Karşılaştırmalı Analiz
+                var classComparisons = scopedResults
+                    .GroupBy(r => string.IsNullOrWhiteSpace(r.Sinif) ? "Belirsiz" : r.Sinif)
+                    .Select(grp =>
+                    {
+                        var topStudent = grp.OrderByDescending(x => x.Puan).ThenByDescending(x => x.ToplamNet).FirstOrDefault();
+                        var dersOrt = orderedDersler.Select(d =>
+                        {
+                            var dl = grp.SelectMany(r => r.DersSonuclari ?? Enumerable.Empty<OptikSinavSonucDers>())
+                                .Where(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                                .ToList();
+                            return new
+                            {
+                                dersAdi = d.DersAdi,
+                                ortalamaNet = dl.Count > 0 ? Math.Round(dl.Average(x => x.Net), 2) : 0,
+                                basariYuzdesi = (dl.Count > 0 && d.SoruSayisi > 0)
+                                    ? Math.Round((dl.Average(x => x.DogruSayisi) * 100.0) / d.SoruSayisi, 1)
+                                    : 0
+                            };
+                        }).ToList();
+
                         return new
                         {
-                            dersAdi = d.DersAdi,
-                            ortalamaNet = dl.Count > 0 ? Math.Round(dl.Average(x => x.Net), 2) : 0,
-                            basariYuzdesi = (dl.Count > 0 && d.SoruSayisi > 0)
-                                ? Math.Round((dl.Average(x => x.DogruSayisi) * 100.0) / d.SoruSayisi, 1)
-                                : 0
+                            sinif = grp.Key,
+                            katilimciSayisi = grp.Count(),
+                            ortalamaNet = grp.Any() ? Math.Round(grp.Average(x => x.ToplamNet), 2) : 0,
+                            ortalamaPuan = grp.Any() ? Math.Round(grp.Average(x => x.Puan), 2) : 0,
+                            enYuksekNet = grp.Any() ? Math.Round(grp.Max(x => x.ToplamNet), 2) : 0,
+                            birinciOgrenci = topStudent != null ? $"{topStudent.AdSoyad} ({topStudent.ToplamNet:F2} Net)" : "-",
+                            dersOrtalamalari = dersOrt
                         };
-                    }).ToList();
-
-                    return new
-                    {
-                        sinif = grp.Key,
-                        katilimciSayisi = grp.Count(),
-                        ortalamaNet = Math.Round(grp.Average(x => x.ToplamNet), 2),
-                        ortalamaPuan = Math.Round(grp.Average(x => x.Puan), 2),
-                        enYuksekNet = Math.Round(grp.Max(x => x.ToplamNet), 2),
-                        birinciOgrenci = topStudent != null ? $"{topStudent.AdSoyad} ({topStudent.ToplamNet:F2} Net)" : "-",
-                        dersOrtalamalari = dersOrt
-                    };
-                })
-                .OrderByDescending(c => c.ortalamaNet)
-                .ToList();
-
-            // 4. Ders Ders Soru Zorluk İndeksi & Çeldirici (Şık Dağılımı) Analizi
-            var lessonItemAnalyses = orderedDersler.Select(d =>
-            {
-                var dResults = scopedResults
-                    .Select(r => new
-                    {
-                        r.KitapcikTuru,
-                        Ders = r.DersSonuclari.FirstOrDefault(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
                     })
-                    .Where(x => x.Ders != null)
+                    .OrderByDescending(c => c.ortalamaNet)
                     .ToList();
 
-                var lessonKazanimMap = kazanimDefs
-                    .Where(k => NormalizeLessonKey(k.DersAdi) == NormalizeLessonKey(d.DersAdi))
-                    .GroupBy(k => k.SoruNo)
-                    .ToDictionary(g => g.Key, g => g.First());
-
-                var questions = new List<object>();
-                for (int q = 1; q <= d.SoruSayisi; q++)
+                // 4. Ders Ders Soru Zorluk İndeksi & Çeldirici (Şık Dağılımı) Analizi
+                var lessonItemAnalyses = orderedDersler.Select(d =>
                 {
-                    int idx = q - 1;
-                    int cDogru = 0, cYanlis = 0, cBos = 0;
-                    int optA = 0, optB = 0, optC = 0, optD = 0, optE = 0;
+                    var dResults = scopedResults
+                        .Select(r => new
+                        {
+                            r.KitapcikTuru,
+                            Ders = (r.DersSonuclari ?? Enumerable.Empty<OptikSinavSonucDers>())
+                                .FirstOrDefault(x => NormalizeLessonKey(x.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                        })
+                        .Where(x => x.Ders != null)
+                        .ToList();
 
-                    foreach (var item in dResults)
+                    var lessonKazanimMap = (kazanimDefs ?? new List<OptikSoruKazanim>())
+                        .Where(k => NormalizeLessonKey(k.DersAdi) == NormalizeLessonKey(d.DersAdi))
+                        .GroupBy(k => k.SoruNo)
+                        .ToDictionary(g => g.Key, g => g.First());
+
+                    var questions = new List<object>();
+                    for (int q = 1; q <= d.SoruSayisi; q++)
                     {
-                        var dr = item.Ders!;
-                        char rawCvp = idx < dr.OgrenciCevaplari.Length ? dr.OgrenciCevaplari[idx] : ' ';
-                        char cvp = char.ToUpperInvariant(rawCvp);
-                        string keyStr = dr.CevapAnahtari ?? d.CevapAnahtariA ?? "";
-                        char rawKey = idx < keyStr.Length ? keyStr[idx] : ' ';
-                        char keyChar = char.ToUpperInvariant(rawKey);
+                        int idx = q - 1;
+                        int cDogru = 0, cYanlis = 0, cBos = 0;
+                        int optA = 0, optB = 0, optC = 0, optD = 0, optE = 0;
 
-                        if (cvp == 'A') optA++;
-                        else if (cvp == 'B') optB++;
-                        else if (cvp == 'C') optC++;
-                        else if (cvp == 'D') optD++;
-                        else if (cvp == 'E') optE++;
+                        foreach (var item in dResults)
+                        {
+                            var dr = item.Ders;
+                            if (dr == null) continue;
 
-                        if (keyChar == 'X') continue;
-                        if (keyChar == 'H') cDogru++;
-                        else if (cvp == ' ' || cvp == '*' || cvp == '-') cBos++;
-                        else if (cvp == keyChar) cDogru++;
-                        else cYanlis++;
+                            string ogrCvpStr = dr.OgrenciCevaplari ?? string.Empty;
+                            char rawCvp = idx < ogrCvpStr.Length ? ogrCvpStr[idx] : ' ';
+                            char cvp = char.ToUpperInvariant(rawCvp);
+
+                            string keyStr = dr.CevapAnahtari ?? d.CevapAnahtariA ?? "";
+                            char rawKey = idx < keyStr.Length ? keyStr[idx] : ' ';
+                            char keyChar = char.ToUpperInvariant(rawKey);
+
+                            if (cvp == 'A') optA++;
+                            else if (cvp == 'B') optB++;
+                            else if (cvp == 'C') optC++;
+                            else if (cvp == 'D') optD++;
+                            else if (cvp == 'E') optE++;
+
+                            if (keyChar == 'X') continue;
+                            if (keyChar == 'H') cDogru++;
+                            else if (cvp == ' ' || cvp == '*' || cvp == '-' || cvp == '.') cBos++;
+                            else if (cvp == keyChar) cDogru++;
+                            else cYanlis++;
+                        }
+
+                        int totalAns = cDogru + cYanlis + cBos;
+                        double dogruPct = totalAns > 0 ? Math.Round((cDogru * 100.0) / totalAns, 1) : 0;
+                        lessonKazanimMap.TryGetValue(q, out var kDef);
+
+                        char aKeyChar = (q - 1) < (d.CevapAnahtariA?.Length ?? 0) ? char.ToUpperInvariant(d.CevapAnahtariA![q - 1]) : '-';
+
+                        questions.Add(new
+                        {
+                            soruNo = q,
+                            dogruCevapA = aKeyChar.ToString(),
+                            konuAdi = kDef?.KonuAdi ?? $"Soru #{q}",
+                            kazanimAciklamasi = kDef?.KazanimAciklamasi,
+                            dogruSayisi = cDogru,
+                            yanlisSayisi = cYanlis,
+                            bosSayisi = cBos,
+                            dogruYuzdesi = dogruPct,
+                            zorlukDuzeyi = dogruPct >= 75 ? "Kolay" : (dogruPct >= 45 ? "Orta" : "Zor / Çok Fire Verilen"),
+                            secenekDagilimi = new Dictionary<string, int>
+                            {
+                                { "A", optA },
+                                { "B", optB },
+                                { "C", optC },
+                                { "D", optD },
+                                { "E", optE },
+                                { "Bos", cBos }
+                            }
+                        });
                     }
 
-                    int totalAns = cDogru + cYanlis + cBos;
-                    double dogruPct = totalAns > 0 ? Math.Round((cDogru * 100.0) / totalAns, 1) : 0;
-                    lessonKazanimMap.TryGetValue(q, out var kDef);
-
-                    char aKeyChar = (q - 1) < (d.CevapAnahtariA?.Length ?? 0) ? char.ToUpperInvariant(d.CevapAnahtariA![q - 1]) : '-';
-
-                    questions.Add(new
-                    {
-                        soruNo = q,
-                        dogruCevapA = aKeyChar.ToString(),
-                        konuAdi = kDef?.KonuAdi ?? $"Soru #{q}",
-                        kazanimAciklamasi = kDef?.KazanimAciklamasi,
-                        dogruSayisi = cDogru,
-                        yanlisSayisi = cYanlis,
-                        bosSayisi = cBos,
-                        dogruYuzdesi = dogruPct,
-                        zorlukDuzeyi = dogruPct >= 75 ? "Kolay" : (dogruPct >= 45 ? "Orta" : "Zor / Çok Fire Verilen"),
-                        secenekDagilimi = new
-                        {
-                            A = optA,
-                            B = optB,
-                            C = optC,
-                            D = optD,
-                            E = optE,
-                            a = optA,
-                            b = optB,
-                            c = optC,
-                            d = optD,
-                            e = optE,
-                            Bos = cBos,
-                            bos = cBos
-                        }
-                    });
-                }
-
-                return new
-                {
-                    dersAdi = d.DersAdi,
-                    soruSayisi = d.SoruSayisi,
-                    sorular = questions
-                };
-            }).ToList();
-
-            // 5. Konu / Kazanım Başarı Özeti (En Çok Fire Verilen Konular)
-            var scopedResultIds = scopedResults.Select(r => r.Id).ToHashSet();
-            var topicSummaries = allKazanimResults
-                .Where(k => scopedResultIds.Contains(k.OptikSinavSonucId) &&
-                            (teacherLessons == null || DoesLessonMatchTeacher(k.DersAdi, teacherLessons)))
-                .GroupBy(k => new { k.DersAdi, k.KonuAdi, k.KazanimAciklamasi })
-                .Select(g =>
-                {
-                    int topSoru = g.Sum(x => x.ToplamSoru);
-                    int topDogru = g.Sum(x => x.DogruSayisi);
-                    int topYanlis = g.Sum(x => x.YanlisSayisi);
-                    int topBos = g.Sum(x => x.BosSayisi);
-                    double pct = topSoru > 0 ? Math.Round((topDogru * 100.0) / topSoru, 1) : 0;
                     return new
                     {
-                        dersAdi = g.Key.DersAdi,
-                        konuAdi = g.Key.KonuAdi,
-                        kazanimAciklamasi = g.Key.KazanimAciklamasi,
-                        ogrenciSayisi = g.Count(),
-                        toplamSoru = topSoru,
-                        toplamDogru = topDogru,
-                        toplamYanlis = topYanlis,
-                        toplamBos = topBos,
-                        basariYuzdesi = pct,
-                        durum = pct >= 75 ? "Başarılı" : (pct >= 50 ? "Orta Düzey" : "Tekrar Edilmeli (Eksik Kazanım)")
+                        dersAdi = d.DersAdi,
+                        soruSayisi = d.SoruSayisi,
+                        sorular = questions
                     };
-                })
-                .OrderBy(t => t.basariYuzdesi)
-                .ToList();
+                }).ToList();
 
-            if (caller.userId != Guid.Empty)
-            {
-                var threshold = DateTime.UtcNow.AddMinutes(-15);
-                var recent = await _context.AuditLogs.AnyAsync(l =>
-                    l.UserId == caller.userId &&
-                    l.ActionType == "QUERY_EXAM_RESULTS" &&
-                    l.EntityId == id.ToString() &&
-                    l.Timestamp >= threshold
-                );
-                if (!recent)
-                {
-                    var (deviceType, platformDetail) = AuditLogService.DetectClientDevice(Request);
-                    var detailsObj = new
+                // 5. Konu / Kazanım Başarı Özeti (En Çok Fire Verilen Konular)
+                var scopedResultIds = scopedResults.Select(r => r.Id).ToHashSet();
+                var topicSummaries = (allKazanimResults ?? new List<OptikSinavSonucKazanim>())
+                    .Where(k => scopedResultIds.Contains(k.OptikSinavSonucId) &&
+                                (teacherLessons == null || DoesLessonMatchTeacher(k.DersAdi, teacherLessons)))
+                    .GroupBy(k => new { DersAdi = k.DersAdi ?? "", KonuAdi = k.KonuAdi ?? "", KazanimAciklamasi = k.KazanimAciklamasi ?? "" })
+                    .Select(g =>
                     {
-                        device = deviceType,
-                        platform = platformDetail,
-                        examId = id,
-                        examName = sinav.SinavAdi
-                    };
-                    await _auditLog.LogAsync(
-                        _context,
-                        sinav.SchoolId,
-                        caller.userId,
-                        caller.userName,
-                        caller.fullName,
-                        caller.role,
-                        "QUERY_EXAM_RESULTS",
-                        "OptikSinav",
-                        id.ToString(),
-                        $"'{sinav.SinavAdi}' sınav istatistikleri incelendi. [{deviceType}]",
-                        System.Text.Json.JsonSerializer.Serialize(detailsObj),
-                        HttpContext?.Connection?.RemoteIpAddress?.ToString()
-                    );
-                    await _context.SaveChangesAsync();
-                }
-            }
+                        int topSoru = g.Sum(x => x.ToplamSoru);
+                        int topDogru = g.Sum(x => x.DogruSayisi);
+                        int topYanlis = g.Sum(x => x.YanlisSayisi);
+                        int topBos = g.Sum(x => x.BosSayisi);
+                        double pct = topSoru > 0 ? Math.Round((topDogru * 100.0) / topSoru, 1) : 0;
+                        return new
+                        {
+                            dersAdi = g.Key.DersAdi,
+                            konuAdi = g.Key.KonuAdi,
+                            kazanimAciklamasi = g.Key.KazanimAciklamasi,
+                            ogrenciSayisi = g.Count(),
+                            toplamSoru = topSoru,
+                            toplamDogru = topDogru,
+                            toplamYanlis = topYanlis,
+                            toplamBos = topBos,
+                            basariYuzdesi = pct,
+                            durum = pct >= 75 ? "Başarılı" : (pct >= 50 ? "Orta Düzey" : "Tekrar Edilmeli (Eksik Kazanım)")
+                        };
+                    })
+                    .OrderBy(t => t.basariYuzdesi)
+                    .ToList();
 
-            return Ok(new
-            {
-                exam = new
+                try
                 {
-                    sinav.Id,
-                    sinav.SinavAdi,
-                    sinav.UygulamaTarihi,
-                    sinav.IsPublishedToStudents,
-                    sinav.ShowRankingToStudents,
-                    sinav.IsVisibleToTeachers,
-                    sinav.HasKazanimAnalysis
-                },
-                schoolSummary,
-                lessonAverages,
-                classComparisons,
-                lessonItemAnalyses,
-                topicSummaries
-            });
+                    if (caller.userId != Guid.Empty)
+                    {
+                        var threshold = DateTime.UtcNow.AddMinutes(-15);
+                        var recent = await _context.AuditLogs.AnyAsync(l =>
+                            l.UserId == caller.userId &&
+                            l.ActionType == "QUERY_EXAM_RESULTS" &&
+                            l.EntityId == id.ToString() &&
+                            l.Timestamp >= threshold
+                        );
+                        if (!recent)
+                        {
+                            var (deviceType, platformDetail) = AuditLogService.DetectClientDevice(Request);
+                            var detailsObj = new
+                            {
+                                device = deviceType,
+                                platform = platformDetail,
+                                examId = id,
+                                examName = sinav.SinavAdi
+                            };
+                            await _auditLog.LogAsync(
+                                _context,
+                                sinav.SchoolId,
+                                caller.userId,
+                                caller.userName,
+                                caller.fullName,
+                                caller.role,
+                                "QUERY_EXAM_RESULTS",
+                                "OptikSinav",
+                                id.ToString(),
+                                $"'{sinav.SinavAdi}' sınav istatistikleri incelendi. [{deviceType}]",
+                                System.Text.Json.JsonSerializer.Serialize(detailsObj),
+                                HttpContext?.Connection?.RemoteIpAddress?.ToString()
+                            );
+                            await _context.SaveChangesAsync();
+                        }
+                    }
+                }
+                catch (Exception logEx)
+                {
+                    Console.WriteLine($"[OptikController.GetStatistics] Audit log error: {logEx.Message}");
+                }
+
+                return Ok(new
+                {
+                    selectedClass = string.IsNullOrWhiteSpace(sinif) || sinif == "ALL" ? "ALL" : sinif,
+                    availableClasses,
+                    exam = new
+                    {
+                        sinav.Id,
+                        sinav.SinavAdi,
+                    sinavTuru = string.IsNullOrWhiteSpace(sinav.SinavTuru) ? "SERBEST" : sinav.SinavTuru,
+                    sinav.BagliTytSinavId,
+                    sinav.VarsayilanTytPuani,
+                    sinav.TabanPuan,
+                    sinav.ToplamPuan,
+
+
+
+
+
+                        sinav.UygulamaTarihi,
+                        sinav.IsPublishedToStudents,
+                        sinav.ShowRankingToStudents,
+                        sinav.IsVisibleToTeachers,
+                        sinav.HasKazanimAnalysis
+                    },
+                    schoolSummary,
+                    lessonAverages,
+                    classComparisons,
+                    lessonItemAnalyses,
+                    topicSummaries,
+                    recentSameTypeExams = await BuildRecentSameTypeSchoolExamsAsync(
+                        sinav.SchoolId,
+                        sinav.SinavTuru,
+                        sinav.Id,
+                        caller.role,
+                        teacherClasses,
+                        sinif
+                    )
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[OptikController.GetStatistics] CRITICAL ERROR: {ex}");
+                return StatusCode(500, new { message = "İstatistikler yüklenirken bir hata oluştu: " + ex.Message, details = ex.ToString() });
+            }
         }
 
         // =====================================================================
@@ -2098,7 +2848,7 @@ namespace OgretmenAjanda.Api.Controllers
             if (sinav == null)
                 return NotFound(new { message = "Sınav bulunamadı." });
 
-            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers)
+            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers && !sinav.IsVisibleToTeachersClassOnly)
                 return StatusCode(403, new { message = "Bu sınavın karneleri öğretmen erişimine kapalıdır." });
 
             if ((caller.role == UserRoles.Student || caller.role == UserRoles.Parent) && !sinav.IsPublishedToStudents)
@@ -2142,7 +2892,7 @@ namespace OgretmenAjanda.Api.Controllers
             if (caller.role == UserRoles.Teacher)
             {
                 var scope = await GetTeacherScopeAsync(caller.userId, sinav.SchoolId);
-                teacherLessons = scope.allowedLessons;
+                teacherLessons = sinav.IsVisibleToTeachersClassOnly ? null : scope.allowedLessons;
                 if (scope.allowedClasses.Count > 0 && !scope.allowedClasses.Contains(NormalizeClassKey(targetResult.Sinif)))
                 {
                     return StatusCode(403, new { message = "Yalnızca dersine girdiğiniz şubelerdeki öğrencilerin sınav karnelerini görüntüleyebilirsiniz." });
@@ -2293,12 +3043,35 @@ namespace OgretmenAjanda.Api.Controllers
                 }
             }
 
+            var schoolMeta = await _context.Schools.AsNoTracking()
+                .Where(s => s.Id == sinav.SchoolId)
+                .Select(s => new { s.Name, s.LogoPath })
+                .FirstOrDefaultAsync();
+
+            var singleRecentByStu = await BuildRecentExamsByStudentAsync(
+                sinav.SchoolId,
+                sinav.SinavTuru,
+                sinav.Id,
+                string.IsNullOrWhiteSpace(targetResult.OgrenciNo) ? Array.Empty<string>() : new[] { targetResult.OgrenciNo },
+                showRanking,
+                caller.role,
+                teacherLessons
+            );
+            singleRecentByStu.TryGetValue(targetResult.OgrenciNo ?? string.Empty, out var singleRecentExams);
+
             return Ok(new
             {
                 exam = new
                 {
                     sinav.Id,
                     sinav.SinavAdi,
+                    schoolName = schoolMeta?.Name,
+                    schoolLogoPath = schoolMeta?.LogoPath,
+                    sinavTuru = string.IsNullOrWhiteSpace(sinav.SinavTuru) ? "SERBEST" : sinav.SinavTuru,
+                    sinav.BagliTytSinavId,
+                    sinav.VarsayilanTytPuani,
+                    sinav.TabanPuan,
+                    sinav.ToplamPuan,
                     sinav.UygulamaTarihi,
                     sinav.YanlisDogruyuGotururSayisi,
                     sinav.ShowRankingToStudents,
@@ -2325,8 +3098,204 @@ namespace OgretmenAjanda.Api.Controllers
                     sinifKatilimci = showRanking ? (int?)targetResult.SinifKatilimci : null
                 },
                 lessons = lessonBreakdowns,
-                kazanimAnalizi = filteredKazanimlar
+                kazanimAnalizi = filteredKazanimlar,
+                recentExams = singleRecentExams ?? new List<object>()
             });
+        }
+
+        private static (double? sayPuan, double? eaPuan, double? sozPuan) ComputeFieldScores(
+            string normType,
+            IEnumerable<OptikSinavSonucDers> dersler)
+        {
+            if (normType != "TYT" && normType != "AYT")
+                return (null, null, null);
+
+            double turkce = 0, sosyal = 0, mat = 0, fen = 0;
+            double tdeSos1 = 0, sos2 = 0;
+
+            foreach (var d in dersler)
+            {
+                double net = Math.Max(0, d.Net);
+                string can = GetCanonicalLessonKey(d.DersAdi);
+                string norm = NormalizeLessonKey(d.DersAdi);
+
+                if (normType == "TYT")
+                {
+                    if (can == "TURKCE" || can == "EDEBIYAT") turkce += net;
+                    else if (can == "MATEMATIK") mat += net;
+                    else if (can == "FEN" || can == "FIZIK" || can == "KIMYA" || can == "BIYOLOJI") fen += net;
+                    else if (can == "SOSYAL" || can == "TARIH" || can == "COGRAFYA" || can == "FELSEFE" || can == "DIN") sosyal += net;
+                }
+                else
+                {
+                    if (can == "MATEMATIK") mat += net;
+                    else if (can == "FEN" || can == "FIZIK" || can == "KIMYA" || can == "BIYOLOJI") fen += net;
+                    else if (can == "EDEBIYAT" || norm.Contains("TARIH1") || norm.Contains("TARIH-1") || norm.Contains("COGRAFYA1") || norm.Contains("COGRAFYA-1")) tdeSos1 += net;
+                    else if (norm.Contains("TARIH2") || norm.Contains("TARIH-2") || norm.Contains("COGRAFYA2") || norm.Contains("COGRAFYA-2") || can == "FELSEFE" || can == "DIN") sos2 += net;
+                }
+            }
+
+            if (normType == "TYT")
+            {
+                double say = Math.Round(Math.Clamp(100.0 + ((turkce * 3.0 + sosyal * 2.0 + mat * 3.8 + fen * 4.2) / 396.0) * 400.0, 100.0, 500.0), 2);
+                double ea = Math.Round(Math.Clamp(100.0 + ((turkce * 3.5 + sosyal * 3.0 + mat * 3.8 + fen * 1.7) / 386.0) * 400.0, 100.0, 500.0), 2);
+                double soz = Math.Round(Math.Clamp(100.0 + ((turkce * 4.0 + sosyal * 4.2 + mat * 2.0 + fen * 1.5) / 354.0) * 400.0, 100.0, 500.0), 2);
+                return (say, ea, soz);
+            }
+            else
+            {
+                double say = Math.Round(Math.Clamp(100.0 + ((mat + fen) / 80.0) * 400.0, 100.0, 500.0), 2);
+                double ea = Math.Round(Math.Clamp(100.0 + ((tdeSos1 + mat) / 80.0) * 400.0, 100.0, 500.0), 2);
+                double soz = Math.Round(Math.Clamp(100.0 + ((tdeSos1 + sos2) / 80.0) * 400.0, 100.0, 500.0), 2);
+                return (say, ea, soz);
+            }
+        }
+
+        private async Task<List<object>> BuildRecentSameTypeSchoolExamsAsync(
+            Guid schoolId,
+            string? currentSinavTuru,
+            Guid currentExamId,
+            string callerRole,
+            HashSet<string>? teacherClasses,
+            string? classFilter)
+        {
+            string normType = string.IsNullOrWhiteSpace(currentSinavTuru)
+                ? "SERBEST"
+                : currentSinavTuru.Trim().ToUpperInvariant();
+
+            bool isTeacher = callerRole == UserRoles.Teacher;
+            var sameTypeExams = (await _context.OptikSinavlar.AsNoTracking()
+                .Where(e => e.SchoolId == schoolId)
+                .ToListAsync())
+                .Where(e =>
+                    (string.IsNullOrWhiteSpace(e.SinavTuru) ? "SERBEST" : e.SinavTuru.Trim().ToUpperInvariant()) == normType &&
+                    (!isTeacher || e.IsVisibleToTeachers || e.IsVisibleToTeachersClassOnly))
+                .OrderByDescending(e => e.UygulamaTarihi)
+                .ThenByDescending(e => e.CreatedAt)
+                .Take(6)
+                .ToList();
+
+            if (sameTypeExams.Count == 0)
+                return new List<object>();
+
+            var examIds = sameTypeExams.Select(e => e.Id).ToList();
+            var allResults = await _context.OptikSinavSonuclari.AsNoTracking()
+                .Where(r => r.SchoolId == schoolId && examIds.Contains(r.OptikSinavId))
+                .ToListAsync();
+
+            bool hasClassFilter = !string.IsNullOrWhiteSpace(classFilter) && classFilter != "ALL";
+            string normClassFilter = hasClassFilter ? NormalizeClassKey(classFilter) : string.Empty;
+
+            return sameTypeExams.Select(ex =>
+            {
+                var exResults = allResults.Where(r => r.OptikSinavId == ex.Id);
+                if (isTeacher && teacherClasses != null)
+                {
+                    exResults = teacherClasses.Count > 0
+                        ? exResults.Where(r => teacherClasses.Contains(NormalizeClassKey(r.Sinif)))
+                        : Enumerable.Empty<OptikSinavSonuc>();
+                }
+                if (hasClassFilter)
+                {
+                    exResults = exResults.Where(r => NormalizeClassKey(r.Sinif) == normClassFilter);
+                }
+
+                var list = exResults.ToList();
+                return (object)new
+                {
+                    sinavId = ex.Id,
+                    sinavAdi = ex.SinavAdi,
+                    uygulamaTarihi = ex.UygulamaTarihi,
+                    sinavTuru = normType,
+                    isCurrentExam = ex.Id == currentExamId,
+                    participantCount = list.Count,
+                    averageNet = list.Count > 0 ? Math.Round(list.Average(x => x.ToplamNet), 2) : 0,
+                    averageScore = list.Count > 0 ? Math.Round(list.Average(x => x.Puan), 2) : 0,
+                    maxScore = list.Count > 0 ? Math.Round(list.Max(x => x.Puan), 2) : 0
+                };
+            }).ToList();
+        }
+
+        private async Task<Dictionary<string, List<object>>> BuildRecentExamsByStudentAsync(
+            Guid schoolId,
+            string? currentSinavTuru,
+            Guid currentExamId,
+            IEnumerable<string> studentNos,
+            bool showRanking,
+            string callerRole = "",
+            HashSet<string>? teacherLessons = null)
+        {
+            var distinctNos = studentNos.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct().ToList();
+            if (distinctNos.Count == 0)
+                return new Dictionary<string, List<object>>();
+
+            string normType = string.IsNullOrWhiteSpace(currentSinavTuru)
+                ? "SERBEST"
+                : currentSinavTuru.Trim().ToUpperInvariant();
+
+            bool isStudentOrParent = callerRole == UserRoles.Student || callerRole == UserRoles.Parent;
+            bool isTeacher = callerRole == UserRoles.Teacher;
+
+            var sameTypeExams = (await _context.OptikSinavlar.AsNoTracking()
+                .Where(e => e.SchoolId == schoolId)
+                .ToListAsync())
+                .Where(e =>
+                    (string.IsNullOrWhiteSpace(e.SinavTuru) ? "SERBEST" : e.SinavTuru.Trim().ToUpperInvariant()) == normType &&
+                    (!isStudentOrParent || e.IsPublishedToStudents) &&
+                    (!isTeacher || e.IsVisibleToTeachers || e.IsVisibleToTeachersClassOnly))
+                .ToDictionary(e => e.Id, e => e);
+
+            if (sameTypeExams.Count == 0)
+                return new Dictionary<string, List<object>>();
+
+            var sameTypeIds = sameTypeExams.Keys.ToList();
+            var pastResultsAll = await _context.OptikSinavSonuclari.AsNoTracking()
+                .Include(r => r.DersSonuclari)
+                .Where(r => r.SchoolId == schoolId && sameTypeIds.Contains(r.OptikSinavId) && distinctNos.Contains(r.OgrenciNo))
+                .ToListAsync();
+
+            return pastResultsAll
+                .GroupBy(r => r.OgrenciNo)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g
+                        .OrderByDescending(pr => sameTypeExams.TryGetValue(pr.OptikSinavId, out var ex) ? ex.UygulamaTarihi : pr.CreatedAt)
+                        .ThenByDescending(pr => pr.CreatedAt)
+                        .Take(8)
+                        .Select(pr =>
+                        {
+                            sameTypeExams.TryGetValue(pr.OptikSinavId, out var ex);
+                            bool canShowRank = showRanking && (!isStudentOrParent || (ex?.ShowRankingToStudents ?? false));
+                            bool applyTeacherLessonFilter = isTeacher && teacherLessons != null && !(ex?.IsVisibleToTeachersClassOnly ?? false);
+                            var (sayPuan, eaPuan, sozPuan) = ComputeFieldScores(normType, pr.DersSonuclari);
+                            return (object)new
+                            {
+                                sinavId = pr.OptikSinavId,
+                                sinavAdi = ex?.SinavAdi ?? "Deneme Sınavı",
+                                uygulamaTarihi = ex?.UygulamaTarihi,
+                                sinavTuru = normType,
+                                isCurrentExam = pr.OptikSinavId == currentExamId,
+                                toplamNet = Math.Round(pr.ToplamNet, 2),
+                                puan = Math.Round(pr.Puan, 2),
+                                sayPuan,
+                                eaPuan,
+                                sozPuan,
+                                okulSirasi = canShowRank ? (int?)pr.OkulSirasi : null,
+                                toplamKatilimci = canShowRank ? (int?)pr.ToplamKatilimci : null,
+                                dersler = pr.DersSonuclari
+                                    .Where(ds => !applyTeacherLessonFilter || DoesLessonMatchTeacher(ds.DersAdi, teacherLessons!))
+                                    .Select(ds => new
+                                    {
+                                        dersAdi = ds.DersAdi,
+                                        dogruSayisi = ds.DogruSayisi,
+                                        yanlisSayisi = ds.YanlisSayisi,
+                                        bosSayisi = ds.BosSayisi,
+                                        net = Math.Round(ds.Net, 2)
+                                    }).ToList()
+                            };
+                        })
+                        .ToList()
+                );
         }
         public class BulkStudentReportsRequest
         {
@@ -2348,7 +3317,7 @@ namespace OgretmenAjanda.Api.Controllers
             if (sinav == null)
                 return NotFound(new { message = "Sınav bulunamadı." });
 
-            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers)
+            if (caller.role == UserRoles.Teacher && !sinav.IsVisibleToTeachers && !sinav.IsVisibleToTeachersClassOnly)
                 return StatusCode(403, new { message = "Bu sınavın karneleri öğretmen erişimine kapalıdır." });
 
             var allResults = await _context.OptikSinavSonuclari.AsNoTracking()
@@ -2361,7 +3330,7 @@ namespace OgretmenAjanda.Api.Controllers
             if (caller.role == UserRoles.Teacher)
             {
                 var scope = await GetTeacherScopeAsync(caller.userId, sinav.SchoolId);
-                teacherLessons = scope.allowedLessons;
+                teacherLessons = sinav.IsVisibleToTeachersClassOnly ? null : scope.allowedLessons;
             }
 
             List<OptikSinavSonuc> targetResults;
@@ -2413,20 +3382,15 @@ namespace OgretmenAjanda.Api.Controllers
                 .ToList();
 
             var studentNos = targetResults.Select(r => r.OgrenciNo).Where(n => !string.IsNullOrEmpty(n)).Distinct().ToList();
-            var pastResultsAll = await _context.OptikSinavSonuclari.AsNoTracking()
-                .Include(r => r.DersSonuclari)
-                .Where(r => r.SchoolId == sinav.SchoolId && studentNos.Contains(r.OgrenciNo))
-                .OrderByDescending(r => r.CreatedAt)
-                .ToListAsync();
-
-            var pastExamIds = pastResultsAll.Select(r => r.OptikSinavId).Distinct().ToList();
-            var pastExamsMap = await _context.OptikSinavlar.AsNoTracking()
-                .Where(e => pastExamIds.Contains(e.Id))
-                .ToDictionaryAsync(e => e.Id, e => e);
-
-            var pastExamsByStudent = pastResultsAll
-                .GroupBy(r => r.OgrenciNo)
-                .ToDictionary(g => g.Key, g => g.Take(6).ToList());
+            var recentExamsByStudent = await BuildRecentExamsByStudentAsync(
+                sinav.SchoolId,
+                sinav.SinavTuru,
+                sinav.Id,
+                studentNos,
+                showRanking: true,
+                callerRole: caller.role,
+                teacherLessons: teacherLessons
+            );
 
             var reports = targetResults.Select(targetResult =>
             {
@@ -2522,29 +3486,8 @@ namespace OgretmenAjanda.Api.Controllers
                     .ThenBy(k => k.basariYuzdesi)
                     .ToList();
 
-                pastExamsByStudent.TryGetValue(targetResult.OgrenciNo, out var pList);
-                var recentExams = (pList ?? new List<OptikSinavSonuc>())
-                    .Where(pr => pastExamsMap.ContainsKey(pr.OptikSinavId))
-                    .Select(pr =>
-                    {
-                        pastExamsMap.TryGetValue(pr.OptikSinavId, out var ex);
-                        return new
-                        {
-                            sinavId = pr.OptikSinavId,
-                            sinavAdi = ex?.SinavAdi ?? "Deneme Sınavı",
-                            uygulamaTarihi = ex?.UygulamaTarihi,
-                            sinavTuru = ex?.SinavTuru ?? "SERBEST",
-                            toplamNet = Math.Round(pr.ToplamNet, 2),
-                            puan = Math.Round(pr.Puan, 2),
-                            okulSirasi = (int?)pr.OkulSirasi,
-                            toplamKatilimci = (int?)pr.ToplamKatilimci,
-                            dersler = pr.DersSonuclari.Select(ds => new
-                            {
-                                dersAdi = ds.DersAdi,
-                                net = Math.Round(ds.Net, 2)
-                            }).ToList()
-                        };
-                    }).ToList();
+                recentExamsByStudent.TryGetValue(targetResult.OgrenciNo ?? string.Empty, out var recentExams);
+                recentExams ??= new List<object>();
 
                 return new
                 {
@@ -2627,13 +3570,24 @@ namespace OgretmenAjanda.Api.Controllers
                 }
             }
 
+            var schoolMeta = await _context.Schools.AsNoTracking()
+                .Where(s => s.Id == sinav.SchoolId)
+                .Select(s => new { s.Name, s.LogoPath })
+                .FirstOrDefaultAsync();
+
             return Ok(new
             {
                 exam = new
                 {
                     sinav.Id,
                     sinav.SinavAdi,
+                    schoolName = schoolMeta?.Name,
+                    schoolLogoPath = schoolMeta?.LogoPath,
                     sinavTuru = string.IsNullOrWhiteSpace(sinav.SinavTuru) ? "SERBEST" : sinav.SinavTuru,
+                    sinav.BagliTytSinavId,
+                    sinav.VarsayilanTytPuani,
+                    sinav.TabanPuan,
+                    sinav.ToplamPuan,
                     sinav.UygulamaTarihi,
                     sinav.YanlisDogruyuGotururSayisi,
                     sinav.ShowRankingToStudents,

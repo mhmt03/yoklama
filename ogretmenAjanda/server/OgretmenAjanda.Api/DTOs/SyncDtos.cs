@@ -125,9 +125,12 @@ namespace OgretmenAjanda.Api.DTOs
 
     public class EvaluationSyncRequest
     {
-        public Guid Id { get; set; }
-        public Guid SchoolId { get; set; }
-        public Guid StudentId { get; set; }
+        public Guid? Id { get; set; }
+        public Guid? SchoolId { get; set; }
+        public Guid? StudentId { get; set; }
+        public string? ExternalKey { get; set; }
+        public string? SchoolCode { get; set; }
+        public string? StudentNumber { get; set; }
         public string Type { get; set; } = "NOTE";
         public string? Title { get; set; }
         public string Content { get; set; } = string.Empty;

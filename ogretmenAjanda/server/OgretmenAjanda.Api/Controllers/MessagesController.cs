@@ -28,11 +28,35 @@ namespace OgretmenAjanda.Api.Controllers
         private Guid CurrentUserId => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
         private string CurrentUserRole => User.FindFirstValue(ClaimTypes.Role)!;
 
+        private async Task<User?> ResolveCurrentActorAsync()
+        {
+            var user = await _context.Users.FindAsync(CurrentUserId);
+            if (user != null) return user;
+
+            var student = await _context.Students.AsNoTracking().FirstOrDefaultAsync(s => s.Id == CurrentUserId);
+            if (student != null)
+            {
+                return new User
+                {
+                    Id = student.Id,
+                    Username = student.StudentNumber,
+                    FullName = string.Equals(CurrentUserRole, UserRoles.Parent, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(student.ParentName)
+                        ? $"{student.ParentName} (Veli: {student.FullName})"
+                        : student.FullName,
+                    Role = string.IsNullOrWhiteSpace(CurrentUserRole) ? UserRoles.Student : CurrentUserRole,
+                    SchoolId = student.SchoolId,
+                    RelationId = student.RelationId
+                };
+            }
+
+            return null;
+        }
+
         // Kullanıcının veya okulun mesajlarını listele (scope: personal/inbox, sent, all)
         [HttpGet]
         public async Task<IActionResult> GetMyMessages([FromQuery] Guid schoolId, [FromQuery] string? scope = null)
         {
-            var user = await _context.Users.FindAsync(CurrentUserId);
+            var user = await ResolveCurrentActorAsync();
             if (user == null) return Unauthorized();
 
             var sId = await ResolveSchoolIdAsync(schoolId != Guid.Empty ? schoolId.ToString() : null, user.SchoolId);
@@ -51,8 +75,43 @@ namespace OgretmenAjanda.Api.Controllers
         [HttpPost]
         public async Task<IActionResult> SendMessage([FromBody] SendMessageRequest request)
         {
-            var sender = await _context.Users.FindAsync(CurrentUserId);
+            var sender = await ResolveCurrentActorAsync();
             if (sender == null) return Unauthorized();
+
+            // Öğrenci ve Veli sadece TEKİL kişiye mesaj gönderebilir (toplu gönderim yasak)
+            bool isStudentOrParentSender = string.Equals(sender.Role, UserRoles.Student, StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(sender.Role, UserRoles.Parent, StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(CurrentUserRole, UserRoles.Student, StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(CurrentUserRole, UserRoles.Parent, StringComparison.OrdinalIgnoreCase);
+
+            if (isStudentOrParentSender)
+            {
+                if (!request.ReceiverId.HasValue || request.ReceiverId.Value == Guid.Empty)
+                {
+                    return BadRequest(new { message = "Öğrenci ve veliler toplu mesaj gönderemez. Lütfen yalnızca tekil bir alıcı (İdareci, Rehber veya Ders Öğretmeni) seçiniz." });
+                }
+
+                var recipient = await _context.Users.FindAsync(request.ReceiverId.Value);
+                if (recipient == null || !recipient.IsActive ||
+                    (recipient.Role != UserRoles.SchoolAdmin && recipient.Role != UserRoles.InstitutionAdmin &&
+                     recipient.Role != UserRoles.Staff && recipient.Role != UserRoles.Teacher))
+                {
+                    return BadRequest(new { message = "Seçilen alıcıya mesaj gönderilemez." });
+                }
+
+                bool isStaffRecipient = recipient.Role == UserRoles.SchoolAdmin || recipient.Role == UserRoles.InstitutionAdmin || recipient.Role == UserRoles.Staff;
+                request.TargetRole = isStaffRecipient ? "SPECIFIC_STAFF" : "SPECIFIC_TEACHER";
+                request.TargetAudience = isStaffRecipient ? "STAFF" : "TEACHER";
+                request.ReceiverName = recipient.FullName;
+                if (string.IsNullOrWhiteSpace(request.TargetDescription))
+                {
+                    request.TargetDescription = $"{recipient.FullName} ({(isStaffRecipient ? "Okul İdaresi" : "Öğretmen")})";
+                }
+                if (request.SchoolId == Guid.Empty && sender.SchoolId.HasValue)
+                {
+                    request.SchoolId = sender.SchoolId.Value;
+                }
+            }
 
             // Öğretmen yetki kontrolü
             if (sender.Role == UserRoles.Teacher && !string.IsNullOrEmpty(sender.PermissionsJson))
@@ -183,7 +242,7 @@ namespace OgretmenAjanda.Api.Controllers
         [HttpGet("unread-count")]
         public async Task<IActionResult> GetUnreadCount([FromQuery] string? schoolId, [FromQuery] string? scope = null)
         {
-            var user = await _context.Users.FindAsync(CurrentUserId);
+            var user = await ResolveCurrentActorAsync();
             if (user == null) return Ok(new { count = 0 });
 
             var sId = await ResolveSchoolIdAsync(schoolId, user.SchoolId);
@@ -214,7 +273,7 @@ namespace OgretmenAjanda.Api.Controllers
         [HttpPost("mark-all-read")]
         public async Task<IActionResult> MarkAllAsRead([FromQuery] string? schoolId)
         {
-            var user = await _context.Users.FindAsync(CurrentUserId);
+            var user = await ResolveCurrentActorAsync();
             if (user == null) return Unauthorized();
 
             var sId = await ResolveSchoolIdAsync(schoolId, user.SchoolId);
@@ -228,6 +287,173 @@ namespace OgretmenAjanda.Api.Controllers
 
             await _context.SaveChangesAsync();
             return Ok(new { success = true, markedCount = unreadMessages.Count });
+        }
+
+        // Sistem Admini / Okul İdaresi: Tüm öğrencilerin veya seçilen öğrencilerin mesaj kutularını temizle
+        [HttpPost("clear-student-inboxes")]
+        public async Task<IActionResult> ClearStudentInboxes([FromBody] ClearStudentInboxesRequest request)
+        {
+            var isStaffOrAdmin = CurrentUserRole.Equals("ADMIN", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("STAFF", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("SCHOOL_ADMIN", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("SUPERADMIN", StringComparison.OrdinalIgnoreCase);
+
+            if (!isStaffOrAdmin)
+            {
+                return StatusCode(403, new { message = "Öğrenci mesaj kutularını temizleme yetkiniz bulunmamaktadır." });
+            }
+
+            var callerUser = await _context.Users.FindAsync(CurrentUserId);
+            var targetSchoolId = request.SchoolId.HasValue && request.SchoolId.Value != Guid.Empty
+                ? request.SchoolId.Value
+                : (callerUser?.SchoolId ?? Guid.Empty);
+
+            var nowUtc = DateTime.UtcNow;
+            int clearedStudentsCount = 0;
+            int deletedMessagesCount = 0;
+
+            if (request.ClearAllStudents)
+            {
+                var studentsQuery = _context.Students.AsQueryable();
+                if (targetSchoolId != Guid.Empty)
+                {
+                    studentsQuery = studentsQuery.Where(s => s.SchoolId == targetSchoolId);
+                }
+                else if (!CurrentUserRole.Equals("SUPERADMIN", StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest(new { message = "Okul bilgisi bulunamadı." });
+                }
+
+                var studentsList = await studentsQuery.ToListAsync();
+                foreach (var s in studentsList)
+                {
+                    s.MessagesClearedAt = nowUtc;
+                }
+                clearedStudentsCount = studentsList.Count;
+
+                var studentMsgQuery = _context.AppMessages.Where(m =>
+                    m.TargetRole != "STAFF" && m.TargetRole != "ADMIN" && m.TargetRole != "SCHOOL_ADMIN" &&
+                    m.TargetRole != "TEACHER" && m.TargetRole != "TEACHERS" && m.TargetRole != "SPECIFIC_TEACHER" &&
+                    m.TargetAudience != "STAFF" && m.TargetAudience != "ADMIN" && m.TargetAudience != "TEACHER");
+
+                if (targetSchoolId != Guid.Empty)
+                {
+                    studentMsgQuery = studentMsgQuery.Where(m => m.SchoolId == targetSchoolId);
+                }
+
+                var msgsToDelete = await studentMsgQuery.ToListAsync();
+                deletedMessagesCount = msgsToDelete.Count;
+                if (deletedMessagesCount > 0)
+                {
+                    _context.AppMessages.RemoveRange(msgsToDelete);
+                }
+            }
+            else if (request.StudentIds != null && request.StudentIds.Count > 0)
+            {
+                var targetStudentIds = request.StudentIds.Where(id => id != Guid.Empty).Distinct().ToList();
+                var selectedStudents = await _context.Students
+                    .Where(s => targetStudentIds.Contains(s.Id))
+                    .ToListAsync();
+
+                if (selectedStudents.Count == 0)
+                {
+                    return BadRequest(new { message = "Seçilen öğrenciler bulunamadı." });
+                }
+
+                foreach (var s in selectedStudents)
+                {
+                    s.MessagesClearedAt = nowUtc;
+                }
+                clearedStudentsCount = selectedStudents.Count;
+
+                var studentIdsSet = selectedStudents.Select(s => s.Id).ToHashSet();
+                var studentNumbers = selectedStudents
+                    .Select(s => (s.StudentNumber ?? "").Trim())
+                    .Where(n => !string.IsNullOrEmpty(n))
+                    .Distinct()
+                    .ToList();
+
+                var possibleUsernames = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var no in studentNumbers)
+                {
+                    possibleUsernames.Add(no);
+                    possibleUsernames.Add($"o_{no}");
+                    possibleUsernames.Add($"v_{no}");
+                    possibleUsernames.Add($"vo_{no}");
+                }
+
+                var schoolIds = selectedStudents.Select(s => s.SchoolId).Distinct().ToList();
+                var relatedUsers = await _context.Users
+                    .Where(u => u.SchoolId.HasValue && schoolIds.Contains(u.SchoolId.Value) && possibleUsernames.Contains(u.Username))
+                    .Select(u => u.Id)
+                    .ToListAsync();
+
+                var allTargetGuidIds = studentIdsSet.Union(relatedUsers).ToList();
+
+                var directMsgs = await _context.AppMessages
+                    .Where(m => (m.ReceiverId.HasValue && allTargetGuidIds.Contains(m.ReceiverId.Value)) ||
+                                allTargetGuidIds.Contains(m.SenderId))
+                    .ToListAsync();
+
+                deletedMessagesCount = directMsgs.Count;
+                if (deletedMessagesCount > 0)
+                {
+                    _context.AppMessages.RemoveRange(directMsgs);
+                }
+            }
+            else
+            {
+                return BadRequest(new { message = "Lütfen temizlenecek öğrencileri seçiniz veya 'Tüm Öğrenciler' seçeneğini kullanınız." });
+            }
+
+            await _auditLogService.LogAsync(
+                _context,
+                targetSchoolId != Guid.Empty ? targetSchoolId : null,
+                CurrentUserId,
+                callerUser?.Username,
+                callerUser?.FullName,
+                CurrentUserRole,
+                "STUDENT_INBOX_CLEARED",
+                "AppMessage",
+                targetSchoolId != Guid.Empty ? targetSchoolId.ToString() : "ALL",
+                request.ClearAllStudents
+                    ? $"Tüm öğrencilerin ({clearedStudentsCount} öğrenci) mesaj kutuları temizlendi ({deletedMessagesCount} mesaj silindi)."
+                    : $"Seçilen {clearedStudentsCount} öğrencinin mesaj kutusu temizlendi ({deletedMessagesCount} bireysel mesaj silindi)."
+            );
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                success = true,
+                clearedStudentsCount,
+                deletedMessagesCount,
+                message = request.ClearAllStudents
+                    ? $"Tüm öğrencilerin ({clearedStudentsCount} öğrenci) mesaj kutuları başarıyla temizlendi."
+                    : $"Seçilen {clearedStudentsCount} öğrencinin mesaj kutusu başarıyla temizlendi."
+            });
+        }
+
+        // Tekil mesaj silme (İdare / Admin veya Gönderen)
+        [HttpDelete("{messageId}")]
+        public async Task<IActionResult> DeleteMessage(Guid messageId)
+        {
+            var msg = await _context.AppMessages.FindAsync(messageId);
+            if (msg == null) return NotFound(new { message = "Mesaj bulunamadı." });
+
+            var isStaffOrAdmin = CurrentUserRole.Equals("ADMIN", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("STAFF", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("SCHOOL_ADMIN", StringComparison.OrdinalIgnoreCase) ||
+                                 CurrentUserRole.Equals("SUPERADMIN", StringComparison.OrdinalIgnoreCase);
+
+            if (!isStaffOrAdmin && msg.SenderId != CurrentUserId)
+            {
+                return StatusCode(403, new { message = "Bu mesajı silme yetkiniz yok." });
+            }
+
+            _context.AppMessages.Remove(msg);
+            await _context.SaveChangesAsync();
+            return Ok(new { success = true, message = "Mesaj silindi." });
         }
 
         private async Task<IQueryable<AppMessage>> BuildUserMessageQueryAsync(Guid schoolId, User user, bool unreadOnly, string? scope = null)
@@ -299,11 +525,19 @@ namespace OgretmenAjanda.Api.Controllers
                 var studentGrade = student?.Grade;
                 var studentSection = student?.Section;
 
-                // İdare veya öğretmenlere atılan dahili mesajlar asla öğrenci veya veliye gösterilmez
+                if (student?.MessagesClearedAt != null)
+                {
+                    var clearedAt = student.MessagesClearedAt.Value;
+                    query = query.Where(m => m.CreatedAt > clearedAt);
+                }
+
+                // İdare veya öğretmenlere atılan dahili mesajlar asla öğrenci veya veliye gösterilmez (öğrencinin kendi gönderdiği mesajlar hariç)
                 query = query.Where(m =>
-                    m.TargetRole != "STAFF" && m.TargetRole != "ADMIN" && m.TargetRole != "SCHOOL_ADMIN" &&
-                    m.TargetRole != "TEACHER" && m.TargetRole != "TEACHERS" && m.TargetRole != "SPECIFIC_TEACHER" &&
-                    m.TargetAudience != "STAFF" && m.TargetAudience != "ADMIN" && m.TargetAudience != "TEACHER");
+                    m.SenderId == user.Id ||
+                    (m.TargetRole != "STAFF" && m.TargetRole != "ADMIN" && m.TargetRole != "SCHOOL_ADMIN" &&
+                     m.TargetRole != "SPECIFIC_STAFF" &&
+                     m.TargetRole != "TEACHER" && m.TargetRole != "TEACHERS" && m.TargetRole != "SPECIFIC_TEACHER" &&
+                     m.TargetAudience != "STAFF" && m.TargetAudience != "ADMIN" && m.TargetAudience != "TEACHER"));
 
                 if (isParent)
                 {
@@ -389,5 +623,12 @@ namespace OgretmenAjanda.Api.Controllers
     public class RegisterPushTokenRequest
     {
         public string Token { get; set; } = string.Empty;
+    }
+
+    public class ClearStudentInboxesRequest
+    {
+        public Guid? SchoolId { get; set; }
+        public bool ClearAllStudents { get; set; }
+        public System.Collections.Generic.List<Guid>? StudentIds { get; set; }
     }
 }

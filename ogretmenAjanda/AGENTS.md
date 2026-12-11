@@ -43,3 +43,36 @@ Docs: https://docs.expo.dev/eas/index.md
 ## Git Rules
 
 - **Otomatik Git Push:** Herhangi bir hata düzeltmesi, kod değişikliği veya geliştirme tamamlandığında, kullanıcıya sormadan değişiklikleri otomatik olarak `git add .`, `git commit` ve `git push origin main` komutlarıyla Git'e gönder.
+
+---
+
+## Project Map & Architecture (`ogretmenAjanda`)
+
+- **Frontend:** Expo (~57) / React Native (0.86) / React 19 / TypeScript, navigation via `@react-navigation/*` (`App.tsx`, not Expo Router).
+- **Backend:** C# ASP.NET Core Web API in `server/OgretmenAjanda.Api` (SQLite `ogretmenajanda.db`).
+  - Live URL: `https://ogretmenajanda.runasp.net` | Local API: `http://localhost:5079/api` (see `src/services/apiClient.ts`).
+- **Build & Deploy Scripts (root):**
+  - `npm run build:web` / `web_ve_server_paketle.bat`: Expo web export + .NET publish packaging.
+  - `upload_ftp.ps1`: FTP deploy to `site99031.siteasp.net` (`/wwwroot`).
+  - `apk_uret.bat` / `npm run build:apk`: Android APK build (`ogretmenajanda.apk`).
+
+### Key Frontend Screens (`src/screens/`)
+- `HomeScreen.tsx` (+ `src/screens/home/`): Teacher cockpit — active/next lesson hero card, daily schedule list (with duty-day red border/label & free-hour substitution duties, 5-min polling), agenda alerts, proctor duties.
+- `ScheduleScreen.tsx` & `ScheduleManageScreen.tsx`: Teacher weekly/daily schedule view, AI/Excel schedule import, school sync (`syncScheduleFromSchool`), duty-day banner.
+- `SchoolAdminScreen.tsx` (+ `src/screens/schoolAdmin/controllers/`, `tabs/`, `modals/`): School admin panel — teachers, classes, lessons, schedules, duties (`DutyAssignmentTabView.tsx`, `SingleLessonDutyTabView.tsx`), live radar (`RadarTabView.tsx`), snapshot sync (`handleManualSyncSnapshot` / 15-min web auto-sync `handleAutoSyncSnapshot` in `photoAndDataHandlers.ts`).
+- `ClassDetailScreen.tsx`, `ClassCockpitScreen.tsx`, `ClassesScreen.tsx`: Class management, attendance, grades, student 360° notes.
+- `ExamPlannerScreen.tsx`, `ClassicExamScoringScreen.tsx`, `TeacherOptikResultsScreen.tsx`: Exam planning, proctor duties, classic/optical exam scoring.
+- `AgendaScreen.tsx`, `AssignmentsScreen.tsx`, `MessagesScreen.tsx`, `YearlyPlanScreen.tsx`, `ReportsScreen.tsx`, `OperationsScreen.tsx`: Agenda, assignments, messaging, yearly plans, reports, backup/settings.
+- `RoleSelectScreen.tsx`, `StudentDashboardScreen.tsx`, `StudentNotesScreen.tsx`, `SuperAdminScreen.tsx`: Role selection, student portal, super admin.
+
+### Key Services (`src/services/`) & Local DB (`src/database/operations/`)
+- `apiClient.ts`: Base URL resolution (`getPlatformDefaultApiUrl`), JWT auth, `apiRequest`, session helpers.
+- `dutySubstitutionService.ts`: `fetchMySubstitutions`, `fetchMyDutyDays` (with `@my_duty_days_cache`), `fetchSchoolSubstitutions`, `saveSubstitution`, `deleteSubstitution`.
+- `schoolSnapshotService.ts`: Offline-first school snapshot (`loadSchoolSnapshotFromStorage`, `patchLocalSchoolSnapshot`, `fetchAndCacheSchoolSnapshot`).
+- `scheduleSyncService.ts`: Pulls teacher schedule from server (`syncScheduleFromSchool`).
+- `src/database/operations/`: Local SQLite CRUD (`scheduleOperations.ts`, `schoolOperations.ts`, `classOperations.ts`, `studentOperations.ts`, `agendaOperations.ts`, `examPlannerOperations.ts`, `yearlyPlanOperations.ts`, etc.).
+
+### Key Backend Controllers (`server/OgretmenAjanda.Api/Controllers/`)
+- `SchoolsController.cs`: School management, snapshot (`{schoolId}/snapshot`), duties (`{schoolId}/duties`, `duties/mine`), substitutions (`{schoolId}/substitutions`, `substitutions/mine`).
+- `ExamPlannerController.cs`: Exam planning & `teacher-proctor-duties`.
+- `OptikController.cs`, `PermissionsController.cs`: Optical exam processing & role permissions.

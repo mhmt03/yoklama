@@ -43,6 +43,8 @@ namespace OgretmenAjanda.Api.Data
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"ParentPasswordHash\" TEXT;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"ParentCustomPassword\" TEXT;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"StudentCustomPassword\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"MessagesClearedAt\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Schools\" ADD COLUMN \"LogoPath\" TEXT;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"StudentEvaluations\" ADD COLUMN \"TargetAudience\" TEXT DEFAULT 'BOTH';"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"StudentEvaluations\" ADD COLUMN \"IsSharedWithStudent\" INTEGER DEFAULT 1;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"AppMessages\" ADD COLUMN \"TargetAudience\" TEXT DEFAULT 'ALL';"); } catch { }
@@ -50,6 +52,70 @@ namespace OgretmenAjanda.Api.Data
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"AppMessages\" ADD COLUMN \"ReplyToContent\" TEXT;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"AppMessages\" ADD COLUMN \"Subject\" TEXT;"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"WrittenExams\" ADD COLUMN \"IsPublishedToStudents\" INTEGER NOT NULL DEFAULT 1;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Schools\" ADD COLUMN \"ActiveAcademicYear\" TEXT DEFAULT '2026-2027';"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"Status\" TEXT DEFAULT 'ACTIVE';"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"GraduationYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"GraduatedClass\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"UniversityName\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"DepartmentName\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"AlumniPhone\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"AlumniEmail\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Students\" ADD COLUMN \"AlumniNotes\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"Assignments\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"StudentEvaluations\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"ScheduleItems\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"YearlyPlanItems\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"TeacherDuties\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"DutySubstitutions\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"DutySubstitutions\" ADD COLUMN \"AssignmentType\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"OptikSinavlar\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+            try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE \"ClassicExamConfigs\" ADD COLUMN \"AcademicYear\" TEXT;"); } catch { }
+
+            try
+            {
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE TABLE IF NOT EXISTS ""AcademicYears"" (
+                        ""Id"" TEXT NOT NULL PRIMARY KEY,
+                        ""SchoolId"" TEXT NOT NULL,
+                        ""Code"" TEXT NOT NULL,
+                        ""Name"" TEXT NOT NULL,
+                        ""IsActive"" INTEGER NOT NULL DEFAULT 0,
+                        ""IsLocked"" INTEGER NOT NULL DEFAULT 0,
+                        ""StartDate"" TEXT,
+                        ""EndDate"" TEXT,
+                        ""CreatedAt"" TEXT NOT NULL
+                    );
+                ");
+                await context.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS \"IX_AcademicYears_School_Code\" ON \"AcademicYears\" (\"SchoolId\", \"Code\");");
+            }
+            catch { }
+
+            try
+            {
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE TABLE IF NOT EXISTS ""StudentEnrollments"" (
+                        ""Id"" TEXT NOT NULL PRIMARY KEY,
+                        ""SchoolId"" TEXT NOT NULL,
+                        ""StudentId"" TEXT NOT NULL,
+                        ""AcademicYear"" TEXT NOT NULL,
+                        ""Grade"" TEXT NOT NULL,
+                        ""Section"" TEXT NOT NULL,
+                        ""StudentNumber"" TEXT NOT NULL,
+                        ""Status"" TEXT NOT NULL DEFAULT 'ACTIVE',
+                        ""CreatedAt"" TEXT NOT NULL
+                    );
+                ");
+                await context.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS \"IX_StudentEnrollments_School_Year_Student\" ON \"StudentEnrollments\" (\"SchoolId\", \"AcademicYear\", \"StudentId\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_StudentEnrollments_School_Year_Class\" ON \"StudentEnrollments\" (\"SchoolId\", \"AcademicYear\", \"Grade\", \"Section\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_Students_School_Status\" ON \"Students\" (\"SchoolId\", \"Status\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_Students_School_GradYear\" ON \"Students\" (\"SchoolId\", \"GraduationYear\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_SchoolClasses_School_Year\" ON \"SchoolClasses\" (\"SchoolId\", \"AcademicYear\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_ScheduleItems_School_Year\" ON \"ScheduleItems\" (\"SchoolId\", \"AcademicYear\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_TeacherDuties_School_Year\" ON \"TeacherDuties\" (\"SchoolId\", \"AcademicYear\");");
+                await context.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS \"IX_OptikSinavlar_School_Year\" ON \"OptikSinavlar\" (\"SchoolId\", \"AcademicYear\");");
+            }
+            catch { }
             try { await context.Database.ExecuteSqlRawAsync("UPDATE \"AppMessages\" SET \"TargetAudience\" = 'STAFF' WHERE \"TargetRole\" IN ('STAFF', 'ADMIN', 'SCHOOL_ADMIN') AND (\"TargetAudience\" = 'ALL' OR \"TargetAudience\" IS NULL);"); } catch { }
             try { await context.Database.ExecuteSqlRawAsync("UPDATE \"AppMessages\" SET \"TargetAudience\" = 'TEACHER' WHERE \"TargetRole\" IN ('TEACHER', 'TEACHERS', 'SPECIFIC_TEACHER') AND (\"TargetAudience\" = 'ALL' OR \"TargetAudience\" IS NULL);"); } catch { }
 
@@ -264,6 +330,7 @@ namespace OgretmenAjanda.Api.Data
                         ""IsPublishedToStudents"" INTEGER NOT NULL DEFAULT 0,
                         ""ShowRankingToStudents"" INTEGER NOT NULL DEFAULT 0,
                         ""IsVisibleToTeachers"" INTEGER NOT NULL DEFAULT 1,
+                        ""IsVisibleToTeachersClassOnly"" INTEGER NOT NULL DEFAULT 0,
                         ""HasKazanimAnalysis"" INTEGER NOT NULL DEFAULT 0,
                         ""CreatedAt"" TEXT NOT NULL
                     );
@@ -304,6 +371,12 @@ namespace OgretmenAjanda.Api.Data
             try
             {
                 await context.Database.ExecuteSqlRawAsync(@"ALTER TABLE ""OptikSinavlar"" ADD COLUMN ""VarsayilanTytPuani"" REAL NOT NULL DEFAULT 150.0;");
+            }
+            catch { }
+
+            try
+            {
+                await context.Database.ExecuteSqlRawAsync(@"ALTER TABLE ""OptikSinavlar"" ADD COLUMN ""IsVisibleToTeachersClassOnly"" INTEGER NOT NULL DEFAULT 0;");
             }
             catch { }
 
@@ -472,6 +545,54 @@ namespace OgretmenAjanda.Api.Data
             }
             catch { }
 
+            try
+            {
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE TABLE IF NOT EXISTS ""ClassicExamConfigs"" (
+                        ""Id"" TEXT NOT NULL PRIMARY KEY,
+                        ""SchoolId"" TEXT NOT NULL,
+                        ""SchoolCode"" TEXT,
+                        ""TeacherId"" TEXT NOT NULL,
+                        ""TeacherName"" TEXT,
+                        ""ClassName"" TEXT NOT NULL,
+                        ""CourseName"" TEXT NOT NULL,
+                        ""ExamTitle"" TEXT NOT NULL,
+                        ""Term"" INTEGER NOT NULL DEFAULT 1,
+                        ""ExamType"" TEXT NOT NULL DEFAULT 'exam1',
+                        ""QuestionCount"" INTEGER NOT NULL DEFAULT 10,
+                        ""QuestionMaxScoresJson"" TEXT NOT NULL DEFAULT '[]',
+                        ""IsSharedWithStudent"" INTEGER NOT NULL DEFAULT 0,
+                        ""IsSharedWithParent"" INTEGER NOT NULL DEFAULT 0,
+                        ""UpdatedAt"" TEXT NOT NULL
+                    );
+                ");
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE INDEX IF NOT EXISTS ""IX_ClassicExamConfigs_Teacher"" ON ""ClassicExamConfigs"" (""TeacherId"", ""ClassName"", ""CourseName"", ""ExamTitle"");
+                ");
+            }
+            catch { }
+
+            try
+            {
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE TABLE IF NOT EXISTS ""ClassicExamScores"" (
+                        ""Id"" TEXT NOT NULL PRIMARY KEY,
+                        ""ClassicExamConfigId"" TEXT NOT NULL,
+                        ""StudentNumber"" TEXT NOT NULL,
+                        ""StudentName"" TEXT,
+                        ""ScoresJson"" TEXT NOT NULL DEFAULT '{{}}',
+                        ""TotalScore"" REAL NOT NULL DEFAULT 0,
+                        ""IsAbsent"" INTEGER NOT NULL DEFAULT 0,
+                        ""UpdatedAt"" TEXT NOT NULL,
+                        FOREIGN KEY (""ClassicExamConfigId"") REFERENCES ""ClassicExamConfigs"" (""Id"") ON DELETE CASCADE
+                    );
+                ");
+                await context.Database.ExecuteSqlRawAsync(@"
+                    CREATE INDEX IF NOT EXISTS ""IX_ClassicExamScores_ConfigStudent"" ON ""ClassicExamScores"" (""ClassicExamConfigId"", ""StudentNumber"");
+                ");
+            }
+            catch { }
+
             // 1. Süper Admin: mehmetsuper / 1234 (veya mehmet / 123456)
             var superAdmin = await context.Users.FirstOrDefaultAsync(u => u.Username.ToLower() == "mehmetsuper");
             if (superAdmin == null)
@@ -575,7 +696,70 @@ namespace OgretmenAjanda.Api.Data
             if (testSchool2 != null)
             {
                 context.Schools.Remove(testSchool2);
+                // Mevcut okullar için varsayılan aktif eğitim-öğretim yılı ve dönemsel kayıt (backfill)
+            try
+            {
+                var schools = await context.Schools.ToListAsync();
+                foreach (var sch in schools)
+                {
+                    if (string.IsNullOrWhiteSpace(sch.ActiveAcademicYear))
+                    {
+                        sch.ActiveAcademicYear = "2026-2027";
+                    }
+                    var yearCode = sch.ActiveAcademicYear.Trim();
+                    var existsYear = await context.AcademicYears.AnyAsync(a => a.SchoolId == sch.Id && a.Code == yearCode);
+                    if (!existsYear)
+                    {
+                        context.AcademicYears.Add(new AcademicYear
+                        {
+                            SchoolId = sch.Id,
+                            Code = yearCode,
+                            Name = $"{yearCode} Eğitim Öğretim Yılı",
+                            IsActive = true,
+                            IsLocked = false
+                        });
+                    }
+                }
                 await context.SaveChangesAsync();
+
+                // Mevcut verilerde AcademicYear null olanları okulun aktif yılına bağla
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"Status\" = 'ACTIVE' WHERE \"Status\" IS NULL OR \"Status\" = '';");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Students\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"SchoolClasses\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"SchoolClasses\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ScheduleItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ScheduleItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"TeacherDuties\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"TeacherDuties\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"DutySubstitutions\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"DutySubstitutions\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Assignments\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Assignments\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"StudentEvaluations\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"StudentEvaluations\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"YearlyPlanItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"YearlyPlanItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"WrittenExams\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"WrittenExams\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"OptikSinavlar\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"OptikSinavlar\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ClassicExamConfigs\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ClassicExamConfigs\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+
+                // Aktif öğrencilerin mevcut dönem enrollment kayıtları yoksa oluştur
+                await context.Database.ExecuteSqlRawAsync(@"
+                    INSERT OR IGNORE INTO ""StudentEnrollments"" (""Id"", ""SchoolId"", ""StudentId"", ""AcademicYear"", ""Grade"", ""Section"", ""StudentNumber"", ""Status"", ""CreatedAt"")
+                    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab',abs(random())%4+1,1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))),
+                           s.""SchoolId"",
+                           s.""Id"",
+                           COALESCE(s.""AcademicYear"", '2026-2027'),
+                           s.""Grade"",
+                           s.""Section"",
+                           s.""StudentNumber"",
+                           COALESCE(s.""Status"", 'ACTIVE'),
+                           CURRENT_TIMESTAMP
+                    FROM ""Students"" s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ""StudentEnrollments"" e
+                        WHERE e.""SchoolId"" = s.""SchoolId""
+                          AND e.""StudentId"" = s.""Id""
+                          AND e.""AcademicYear"" = COALESCE(s.""AcademicYear"", '2026-2027')
+                    );
+                ");
+            }
+            catch { }
+
+            await context.SaveChangesAsync();
             }
 
             // 4. Öğretmen: mehmetogretmen / 1234 (Fizik Öğretmeni) - Okul ve İlişki ID ile bağlı
@@ -618,7 +802,70 @@ namespace OgretmenAjanda.Api.Data
                     if (string.IsNullOrEmpty(t.CustomerId)) t.CustomerId = testSchool.CustomerId ?? "mg-egitim";
                     if (string.IsNullOrEmpty(t.RelationId)) t.RelationId = testSchool.RelationId ?? "ILK-10001";
                 }
+                // Mevcut okullar için varsayılan aktif eğitim-öğretim yılı ve dönemsel kayıt (backfill)
+            try
+            {
+                var schools = await context.Schools.ToListAsync();
+                foreach (var sch in schools)
+                {
+                    if (string.IsNullOrWhiteSpace(sch.ActiveAcademicYear))
+                    {
+                        sch.ActiveAcademicYear = "2026-2027";
+                    }
+                    var yearCode = sch.ActiveAcademicYear.Trim();
+                    var existsYear = await context.AcademicYears.AnyAsync(a => a.SchoolId == sch.Id && a.Code == yearCode);
+                    if (!existsYear)
+                    {
+                        context.AcademicYears.Add(new AcademicYear
+                        {
+                            SchoolId = sch.Id,
+                            Code = yearCode,
+                            Name = $"{yearCode} Eğitim Öğretim Yılı",
+                            IsActive = true,
+                            IsLocked = false
+                        });
+                    }
+                }
                 await context.SaveChangesAsync();
+
+                // Mevcut verilerde AcademicYear null olanları okulun aktif yılına bağla
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"Status\" = 'ACTIVE' WHERE \"Status\" IS NULL OR \"Status\" = '';");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Students\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"SchoolClasses\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"SchoolClasses\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ScheduleItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ScheduleItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"TeacherDuties\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"TeacherDuties\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"DutySubstitutions\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"DutySubstitutions\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Assignments\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Assignments\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"StudentEvaluations\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"StudentEvaluations\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"YearlyPlanItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"YearlyPlanItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"WrittenExams\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"WrittenExams\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"OptikSinavlar\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"OptikSinavlar\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ClassicExamConfigs\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ClassicExamConfigs\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+
+                // Aktif öğrencilerin mevcut dönem enrollment kayıtları yoksa oluştur
+                await context.Database.ExecuteSqlRawAsync(@"
+                    INSERT OR IGNORE INTO ""StudentEnrollments"" (""Id"", ""SchoolId"", ""StudentId"", ""AcademicYear"", ""Grade"", ""Section"", ""StudentNumber"", ""Status"", ""CreatedAt"")
+                    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab',abs(random())%4+1,1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))),
+                           s.""SchoolId"",
+                           s.""Id"",
+                           COALESCE(s.""AcademicYear"", '2026-2027'),
+                           s.""Grade"",
+                           s.""Section"",
+                           s.""StudentNumber"",
+                           COALESCE(s.""Status"", 'ACTIVE'),
+                           CURRENT_TIMESTAMP
+                    FROM ""Students"" s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ""StudentEnrollments"" e
+                        WHERE e.""SchoolId"" = s.""SchoolId""
+                          AND e.""StudentId"" = s.""Id""
+                          AND e.""AcademicYear"" = COALESCE(s.""AcademicYear"", '2026-2027')
+                    );
+                ");
+            }
+            catch { }
+
+            await context.SaveChangesAsync();
             }
 
             // 5. Varsayılan Sınıf & Şubeler (9-A, 9-B, 10-A, 11-A, 12-A)
@@ -749,7 +996,70 @@ namespace OgretmenAjanda.Api.Data
 
                 if (anyModified)
                 {
-                    await context.SaveChangesAsync();
+                    // Mevcut okullar için varsayılan aktif eğitim-öğretim yılı ve dönemsel kayıt (backfill)
+            try
+            {
+                var schools = await context.Schools.ToListAsync();
+                foreach (var sch in schools)
+                {
+                    if (string.IsNullOrWhiteSpace(sch.ActiveAcademicYear))
+                    {
+                        sch.ActiveAcademicYear = "2026-2027";
+                    }
+                    var yearCode = sch.ActiveAcademicYear.Trim();
+                    var existsYear = await context.AcademicYears.AnyAsync(a => a.SchoolId == sch.Id && a.Code == yearCode);
+                    if (!existsYear)
+                    {
+                        context.AcademicYears.Add(new AcademicYear
+                        {
+                            SchoolId = sch.Id,
+                            Code = yearCode,
+                            Name = $"{yearCode} Eğitim Öğretim Yılı",
+                            IsActive = true,
+                            IsLocked = false
+                        });
+                    }
+                }
+                await context.SaveChangesAsync();
+
+                // Mevcut verilerde AcademicYear null olanları okulun aktif yılına bağla
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"Status\" = 'ACTIVE' WHERE \"Status\" IS NULL OR \"Status\" = '';");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Students\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"SchoolClasses\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"SchoolClasses\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ScheduleItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ScheduleItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"TeacherDuties\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"TeacherDuties\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"DutySubstitutions\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"DutySubstitutions\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Assignments\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Assignments\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"StudentEvaluations\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"StudentEvaluations\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"YearlyPlanItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"YearlyPlanItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"WrittenExams\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"WrittenExams\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"OptikSinavlar\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"OptikSinavlar\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ClassicExamConfigs\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ClassicExamConfigs\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+
+                // Aktif öğrencilerin mevcut dönem enrollment kayıtları yoksa oluştur
+                await context.Database.ExecuteSqlRawAsync(@"
+                    INSERT OR IGNORE INTO ""StudentEnrollments"" (""Id"", ""SchoolId"", ""StudentId"", ""AcademicYear"", ""Grade"", ""Section"", ""StudentNumber"", ""Status"", ""CreatedAt"")
+                    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab',abs(random())%4+1,1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))),
+                           s.""SchoolId"",
+                           s.""Id"",
+                           COALESCE(s.""AcademicYear"", '2026-2027'),
+                           s.""Grade"",
+                           s.""Section"",
+                           s.""StudentNumber"",
+                           COALESCE(s.""Status"", 'ACTIVE'),
+                           CURRENT_TIMESTAMP
+                    FROM ""Students"" s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ""StudentEnrollments"" e
+                        WHERE e.""SchoolId"" = s.""SchoolId""
+                          AND e.""StudentId"" = s.""Id""
+                          AND e.""AcademicYear"" = COALESCE(s.""AcademicYear"", '2026-2027')
+                    );
+                ");
+            }
+            catch { }
+
+            await context.SaveChangesAsync();
                 }
             }
             catch { }
@@ -771,8 +1081,134 @@ namespace OgretmenAjanda.Api.Data
                 }
                 if (studentModified)
                 {
-                    await context.SaveChangesAsync();
+                    // Mevcut okullar için varsayılan aktif eğitim-öğretim yılı ve dönemsel kayıt (backfill)
+            try
+            {
+                var schools = await context.Schools.ToListAsync();
+                foreach (var sch in schools)
+                {
+                    if (string.IsNullOrWhiteSpace(sch.ActiveAcademicYear))
+                    {
+                        sch.ActiveAcademicYear = "2026-2027";
+                    }
+                    var yearCode = sch.ActiveAcademicYear.Trim();
+                    var existsYear = await context.AcademicYears.AnyAsync(a => a.SchoolId == sch.Id && a.Code == yearCode);
+                    if (!existsYear)
+                    {
+                        context.AcademicYears.Add(new AcademicYear
+                        {
+                            SchoolId = sch.Id,
+                            Code = yearCode,
+                            Name = $"{yearCode} Eğitim Öğretim Yılı",
+                            IsActive = true,
+                            IsLocked = false
+                        });
+                    }
                 }
+                await context.SaveChangesAsync();
+
+                // Mevcut verilerde AcademicYear null olanları okulun aktif yılına bağla
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"Status\" = 'ACTIVE' WHERE \"Status\" IS NULL OR \"Status\" = '';");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Students\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"SchoolClasses\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"SchoolClasses\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ScheduleItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ScheduleItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"TeacherDuties\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"TeacherDuties\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"DutySubstitutions\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"DutySubstitutions\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Assignments\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Assignments\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"StudentEvaluations\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"StudentEvaluations\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"YearlyPlanItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"YearlyPlanItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"WrittenExams\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"WrittenExams\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"OptikSinavlar\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"OptikSinavlar\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ClassicExamConfigs\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ClassicExamConfigs\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+
+                // Aktif öğrencilerin mevcut dönem enrollment kayıtları yoksa oluştur
+                await context.Database.ExecuteSqlRawAsync(@"
+                    INSERT OR IGNORE INTO ""StudentEnrollments"" (""Id"", ""SchoolId"", ""StudentId"", ""AcademicYear"", ""Grade"", ""Section"", ""StudentNumber"", ""Status"", ""CreatedAt"")
+                    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab',abs(random())%4+1,1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))),
+                           s.""SchoolId"",
+                           s.""Id"",
+                           COALESCE(s.""AcademicYear"", '2026-2027'),
+                           s.""Grade"",
+                           s.""Section"",
+                           s.""StudentNumber"",
+                           COALESCE(s.""Status"", 'ACTIVE'),
+                           CURRENT_TIMESTAMP
+                    FROM ""Students"" s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ""StudentEnrollments"" e
+                        WHERE e.""SchoolId"" = s.""SchoolId""
+                          AND e.""StudentId"" = s.""Id""
+                          AND e.""AcademicYear"" = COALESCE(s.""AcademicYear"", '2026-2027')
+                    );
+                ");
+            }
+            catch { }
+
+            await context.SaveChangesAsync();
+                }
+            }
+            catch { }
+
+            // Mevcut okullar için varsayılan aktif eğitim-öğretim yılı ve dönemsel kayıt (backfill)
+            try
+            {
+                var schools = await context.Schools.ToListAsync();
+                foreach (var sch in schools)
+                {
+                    if (string.IsNullOrWhiteSpace(sch.ActiveAcademicYear))
+                    {
+                        sch.ActiveAcademicYear = "2026-2027";
+                    }
+                    var yearCode = sch.ActiveAcademicYear.Trim();
+                    var existsYear = await context.AcademicYears.AnyAsync(a => a.SchoolId == sch.Id && a.Code == yearCode);
+                    if (!existsYear)
+                    {
+                        context.AcademicYears.Add(new AcademicYear
+                        {
+                            SchoolId = sch.Id,
+                            Code = yearCode,
+                            Name = $"{yearCode} Eğitim Öğretim Yılı",
+                            IsActive = true,
+                            IsLocked = false
+                        });
+                    }
+                }
+                await context.SaveChangesAsync();
+
+                // Mevcut verilerde AcademicYear null olanları okulun aktif yılına bağla
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"Status\" = 'ACTIVE' WHERE \"Status\" IS NULL OR \"Status\" = '';");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Students\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Students\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"SchoolClasses\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"SchoolClasses\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ScheduleItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ScheduleItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"TeacherDuties\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"TeacherDuties\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"DutySubstitutions\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"DutySubstitutions\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"Assignments\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"Assignments\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"StudentEvaluations\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"StudentEvaluations\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"YearlyPlanItems\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"YearlyPlanItems\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"WrittenExams\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"WrittenExams\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"OptikSinavlar\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"OptikSinavlar\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+                await context.Database.ExecuteSqlRawAsync("UPDATE \"ClassicExamConfigs\" SET \"AcademicYear\" = COALESCE((SELECT \"ActiveAcademicYear\" FROM \"Schools\" WHERE \"Schools\".\"Id\" = \"ClassicExamConfigs\".\"SchoolId\"), '2026-2027') WHERE \"AcademicYear\" IS NULL;");
+
+                // Aktif öğrencilerin mevcut dönem enrollment kayıtları yoksa oluştur
+                await context.Database.ExecuteSqlRawAsync(@"
+                    INSERT OR IGNORE INTO ""StudentEnrollments"" (""Id"", ""SchoolId"", ""StudentId"", ""AcademicYear"", ""Grade"", ""Section"", ""StudentNumber"", ""Status"", ""CreatedAt"")
+                    SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2) || '-' || substr('89ab',abs(random())%4+1,1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))),
+                           s.""SchoolId"",
+                           s.""Id"",
+                           COALESCE(s.""AcademicYear"", '2026-2027'),
+                           s.""Grade"",
+                           s.""Section"",
+                           s.""StudentNumber"",
+                           COALESCE(s.""Status"", 'ACTIVE'),
+                           CURRENT_TIMESTAMP
+                    FROM ""Students"" s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ""StudentEnrollments"" e
+                        WHERE e.""SchoolId"" = s.""SchoolId""
+                          AND e.""StudentId"" = s.""Id""
+                          AND e.""AcademicYear"" = COALESCE(s.""AcademicYear"", '2026-2027')
+                    );
+                ");
             }
             catch { }
 

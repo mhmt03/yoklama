@@ -46,6 +46,8 @@ namespace OgretmenAjanda.Api.Services
         public Guid? SchoolId { get; set; }
         public string? SchoolCode { get; set; }
         public string? SchoolName { get; set; }
+        public string? InstitutionCode { get; set; }
+        public string? InstitutionName { get; set; }
         public string IntegrityCheck { get; set; } = "ok";
         public Dictionary<string, int> RecordCounts { get; set; } = new();
     }
@@ -53,6 +55,7 @@ namespace OgretmenAjanda.Api.Services
     public class BackupSettingsDto
     {
         public bool AutoBackupEnabled { get; set; } = true;
+        public int AutoBackupIntervalHours { get; set; } = 24; // 6, 12, 24, 48, 168 (haftalık)
         public int AutoBackupHourTr { get; set; } = 3; // 03:00 TR
         public int RetentionDays { get; set; } = 30;
         public int MaxQuotaMb { get; set; } = 500;
@@ -96,9 +99,12 @@ namespace OgretmenAjanda.Api.Services
     public interface IBackupService
     {
         string BackupsDirectory { get; }
+        string KeyFilePath { get; }
         bool IsSafeFileName(string fileName);
         BackupSettingsDto GetSettings();
         BackupSettingsDto SaveSettings(BackupSettingsDto settings);
+        Task<byte[]> EncryptBackupFileForDownloadAsync(string zipFilePath);
+        byte[] DecryptUploadedBackupBytes(byte[] encryptedBytes);
         Task<BackupFileInfoDto> CreateFullBackupAsync(AppDbContext context, string triggerType = "manual", string? reason = null);
         Task<BackupFileInfoDto> CreateSchoolBackupAsync(AppDbContext context, Guid schoolId, string triggerType = "manual", string? reason = null);
         Task<object> ListBackupsAsync(AppDbContext context, Guid? schoolId, bool isSuperAdmin);
@@ -112,21 +118,134 @@ namespace OgretmenAjanda.Api.Services
     public class BackupService : IBackupService
     {
         private static readonly Regex SafeFileRegex = new(@"^[A-Za-z0-9_\-\.]+\.zip$", RegexOptions.Compiled);
+        private static readonly byte[] EncMagic = Encoding.ASCII.GetBytes("OGJBAK1\0");
         private static readonly SemaphoreSlim BackupLock = new(1, 1);
         private readonly string _backupsDir;
         private readonly string _settingsPath;
+        private readonly string _keyDir;
+        private readonly string _keyFilePath;
 
         public string BackupsDirectory => _backupsDir;
+        public string KeyFilePath => _keyFilePath;
 
         public BackupService()
         {
-            // wwwroot DIŞINDA güvenli yedek dizini
+            // wwwroot DIŞINDA güvenli yedek dizini (FTP üzerinden /wwwroot/Backups olarak erişilir)
             _backupsDir = Path.Combine(Directory.GetCurrentDirectory(), "Backups");
             if (!Directory.Exists(_backupsDir))
             {
                 Directory.CreateDirectory(_backupsDir);
             }
             _settingsPath = Path.Combine(_backupsDir, "backup_settings.json");
+            _keyDir = Path.Combine(_backupsDir, "Key");
+            if (!Directory.Exists(_keyDir))
+            {
+                Directory.CreateDirectory(_keyDir);
+            }
+            _keyFilePath = Path.Combine(_keyDir, "backup_password.txt");
+            // Sunucu açılışında şifre dosyasını garanti altına al
+            _ = GetOrCreateEncryptionPassword();
+        }
+
+        private string GetOrCreateEncryptionPassword()
+        {
+            try
+            {
+                if (File.Exists(_keyFilePath))
+                {
+                    var lines = File.ReadAllLines(_keyFilePath, Encoding.UTF8);
+                    foreach (var raw in lines)
+                    {
+                        var line = raw.Trim();
+                        if (string.IsNullOrEmpty(line) || line.StartsWith("#")) continue;
+                        if (line.StartsWith("PASSWORD=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var val = line.Substring("PASSWORD=".Length).Trim();
+                            if (!string.IsNullOrEmpty(val)) return val;
+                        }
+                        return line;
+                    }
+                }
+            }
+            catch { }
+
+            // Güçlü rastgele 32 karakterli anahtar üret ve FTP üzerindeki txt dosyasına yaz
+            var randomBytes = RandomNumberGenerator.GetBytes(24);
+            var generated = Convert.ToBase64String(randomBytes).Replace("+", "A").Replace("/", "B").Replace("=", "");
+            try
+            {
+                var content = new StringBuilder();
+                content.AppendLine("# Ogretmen Ajanda Veritabani Yedek Sifreleme Anahtari (AES-256)");
+                content.AppendLine("# Bu sifre indirilen .ogjbak yedek dosyalarini sifrelemek ve geri yuklemek icin kullanilir.");
+                content.AppendLine("# Yedekler yalnizca Ogretmen Ajanda uygulamasi tarafindan bu anahtar ile acilabilir.");
+                content.AppendLine($"PASSWORD={generated}");
+                File.WriteAllText(_keyFilePath, content.ToString(), Encoding.UTF8);
+            }
+            catch { }
+            return generated;
+        }
+
+        public async Task<byte[]> EncryptBackupFileForDownloadAsync(string zipFilePath)
+        {
+            var plainBytes = await File.ReadAllBytesAsync(zipFilePath);
+            var password = GetOrCreateEncryptionPassword();
+            var salt = RandomNumberGenerator.GetBytes(16);
+            var iv = RandomNumberGenerator.GetBytes(16);
+            var key = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100000, HashAlgorithmName.SHA256, 32);
+
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.IV = iv;
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+
+            using var ms = new MemoryStream();
+            await ms.WriteAsync(EncMagic, 0, EncMagic.Length);
+            await ms.WriteAsync(salt, 0, salt.Length);
+            await ms.WriteAsync(iv, 0, iv.Length);
+            using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+            {
+                await cs.WriteAsync(plainBytes, 0, plainBytes.Length);
+                cs.FlushFinalBlock();
+            }
+            return ms.ToArray();
+        }
+
+        public byte[] DecryptUploadedBackupBytes(byte[] encryptedBytes)
+        {
+            if (encryptedBytes == null || encryptedBytes.Length <= EncMagic.Length + 32)
+                throw new InvalidDataException("Geçersiz şifreli yedek dosyası.");
+
+            for (int i = 0; i < EncMagic.Length; i++)
+            {
+                if (encryptedBytes[i] != EncMagic[i])
+                    throw new InvalidDataException("Bu dosya Öğretmen Ajanda şifreli yedek (.ogjbak) formatında değil.");
+            }
+
+            var salt = new byte[16];
+            var iv = new byte[16];
+            Buffer.BlockCopy(encryptedBytes, EncMagic.Length, salt, 0, 16);
+            Buffer.BlockCopy(encryptedBytes, EncMagic.Length + 16, iv, 0, 16);
+
+            var cipherOffset = EncMagic.Length + 32;
+            var cipherLen = encryptedBytes.Length - cipherOffset;
+
+            var password = GetOrCreateEncryptionPassword();
+            var key = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100000, HashAlgorithmName.SHA256, 32);
+
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.IV = iv;
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+
+            using var outMs = new MemoryStream();
+            using (var inMs = new MemoryStream(encryptedBytes, cipherOffset, cipherLen))
+            using (var cs = new CryptoStream(inMs, aes.CreateDecryptor(), CryptoStreamMode.Read))
+            {
+                cs.CopyTo(outMs);
+            }
+            return outMs.ToArray();
         }
 
         public bool IsSafeFileName(string fileName)
@@ -155,6 +274,7 @@ namespace OgretmenAjanda.Api.Services
         {
             try
             {
+                if (settings.AutoBackupIntervalHours < 1 || settings.AutoBackupIntervalHours > 720) settings.AutoBackupIntervalHours = 24;
                 if (settings.AutoBackupHourTr < 0 || settings.AutoBackupHourTr > 23) settings.AutoBackupHourTr = 3;
                 if (settings.RetentionDays < 1) settings.RetentionDays = 7;
                 if (settings.MaxQuotaMb < 50) settings.MaxQuotaMb = 100;
@@ -317,10 +437,9 @@ namespace OgretmenAjanda.Api.Services
 
                 var nowUtc = DateTime.UtcNow;
                 var trNow = nowUtc.AddHours(3);
-                var safeCode = SanitizeToken(school.Code);
+                var safeSchoolName = SanitizeTurkishFileSlug(string.IsNullOrWhiteSpace(school.Name) ? school.Code : school.Name, 45);
                 var safeTrigger = SanitizeToken(triggerType);
-                var shortId = schoolId.ToString("N").Substring(0, 8);
-                var zipFileName = $"school_{safeCode}_{shortId}_{trNow:yyyyMMdd_HHmmss}_{safeTrigger}.zip";
+                var zipFileName = $"{safeSchoolName}_{trNow:yyyyMMdd_HHmmss}_{safeTrigger}.zip";
                 var zipFullPath = Path.Combine(_backupsDir, zipFileName);
 
                 var manifest = new BackupManifest
@@ -401,7 +520,7 @@ namespace OgretmenAjanda.Api.Services
                     FileName = fi.Name,
                     SizeBytes = fi.Length,
                     CreatedAtUtc = manifest?.CreatedAtUtc ?? fi.CreationTimeUtc,
-                    Scope = manifest?.Scope ?? (fi.Name.StartsWith("school_", StringComparison.OrdinalIgnoreCase) ? "school" : "full"),
+                    Scope = manifest?.Scope ?? (fi.Name.StartsWith("full_", StringComparison.OrdinalIgnoreCase) ? "full" : "school"),
                     TriggerType = manifest?.TriggerType ?? "manual",
                     Reason = manifest?.Reason,
                     SchoolId = manifest?.SchoolId,
@@ -429,24 +548,57 @@ namespace OgretmenAjanda.Api.Services
             var hoursSinceLast = latest != null ? (DateTime.UtcNow - latest.CreatedAtUtc).TotalHours : 9999;
             var settings = GetSettings();
 
-            // Süper admin için okul bazlı özet
+            // Süper admin için tüm kurumlar ve okullar bazında özet + kurum adı eşleştirmesi
             object? schoolSummaries = null;
             if (isSuperAdmin)
             {
-                var allSchools = await context.Schools.AsNoTracking().Where(s => s.IsActive).Select(s => new { s.Id, s.Name, s.Code }).ToListAsync();
+                var allSchools = await context.Schools.AsNoTracking()
+                    .Where(s => s.IsActive)
+                    .Select(s => new { s.Id, s.Name, s.Code, s.CustomerId })
+                    .ToListAsync();
+
+                var allInstitutions = await context.Institutions.AsNoTracking()
+                    .Select(i => new { i.Code, i.Name })
+                    .ToListAsync();
+                var instByCode = allInstitutions
+                    .Where(i => !string.IsNullOrWhiteSpace(i.Code))
+                    .GroupBy(i => i.Code.Trim().ToLowerInvariant())
+                    .ToDictionary(g => g.Key, g => g.First().Name);
+
+                var schoolLookup = allSchools.ToDictionary(s => s.Id, s => s);
+
+                foreach (var dto in items)
+                {
+                    if (dto.SchoolId.HasValue && schoolLookup.TryGetValue(dto.SchoolId.Value, out var sch))
+                    {
+                        if (string.IsNullOrWhiteSpace(dto.SchoolName)) dto.SchoolName = sch.Name;
+                        if (string.IsNullOrWhiteSpace(dto.SchoolCode)) dto.SchoolCode = sch.Code;
+                        dto.InstitutionCode = sch.CustomerId;
+                        if (!string.IsNullOrWhiteSpace(sch.CustomerId) && instByCode.TryGetValue(sch.CustomerId.Trim().ToLowerInvariant(), out var instName))
+                        {
+                            dto.InstitutionName = instName;
+                        }
+                    }
+                }
+
                 schoolSummaries = allSchools.Select(s =>
                 {
-                    var latestForSchool = items.FirstOrDefault(i => i.SchoolId == s.Id || i.Scope == "full");
+                    var schoolOnlyBackups = items.Where(i => i.Scope == "school" && i.SchoolId == s.Id).ToList();
+                    var latestForSchool = schoolOnlyBackups.FirstOrDefault() ?? items.FirstOrDefault(i => i.Scope == "full");
+                    string? instName = (!string.IsNullOrWhiteSpace(s.CustomerId) && instByCode.TryGetValue(s.CustomerId.Trim().ToLowerInvariant(), out var n)) ? n : null;
                     return new
                     {
                         schoolId = s.Id,
                         schoolName = s.Name,
                         schoolCode = s.Code,
+                        institutionCode = s.CustomerId,
+                        institutionName = instName,
+                        schoolBackupCount = schoolOnlyBackups.Count,
                         lastBackupAtUtc = latestForSchool?.CreatedAtUtc,
                         lastBackupFileName = latestForSchool?.FileName,
                         isStale = latestForSchool == null || (DateTime.UtcNow - latestForSchool.CreatedAtUtc).TotalHours > 48
                     };
-                }).ToList();
+                }).OrderBy(x => x.institutionName ?? x.schoolName).ThenBy(x => x.schoolName).ToList();
             }
 
             return new
@@ -899,6 +1051,22 @@ namespace OgretmenAjanda.Api.Services
             var clean = Regex.Replace(input.Trim(), @"[^A-Za-z0-9_\-]", "");
             return string.IsNullOrEmpty(clean) ? "backup" : clean.ToLowerInvariant();
         }
+
+        private static string SanitizeTurkishFileSlug(string? input, int maxLen = 45)
+        {
+            if (string.IsNullOrWhiteSpace(input)) return "kurum";
+            var tr = input.Trim()
+                .Replace('ç', 'c').Replace('Ç', 'c')
+                .Replace('ğ', 'g').Replace('Ğ', 'g')
+                .Replace('ı', 'i').Replace('İ', 'i')
+                .Replace('ö', 'o').Replace('Ö', 'o')
+                .Replace('ş', 's').Replace('Ş', 's')
+                .Replace('ü', 'u').Replace('Ü', 'u')
+                .ToLowerInvariant();
+            var slug = Regex.Replace(tr, @"[^a-z0-9]+", "_").Trim('_');
+            if (string.IsNullOrEmpty(slug)) return "kurum";
+            return slug.Length > maxLen ? slug.Substring(0, maxLen).TrimEnd('_') : slug;
+        }
     }
 
     public class BackupSchedulerService : BackgroundService
@@ -926,16 +1094,43 @@ namespace OgretmenAjanda.Api.Services
                     {
                         var nowUtc = DateTime.UtcNow;
                         var trNow = nowUtc.AddHours(3);
+                        var intervalHours = Math.Max(1, settings.AutoBackupIntervalHours);
                         bool neverBackedUp = !settings.LastAutoBackupUtc.HasValue;
-                        bool moreThan23Hours = settings.LastAutoBackupUtc.HasValue && (nowUtc - settings.LastAutoBackupUtc.Value).TotalHours >= 23;
-                        bool isTargetHour = trNow.Hour == settings.AutoBackupHourTr;
+                        double elapsedHours = settings.LastAutoBackupUtc.HasValue
+                            ? (nowUtc - settings.LastAutoBackupUtc.Value).TotalHours
+                            : 9999;
 
-                        // Eğer hiç otomatik yedek alınmadıysa veya hedef saatte 23+ saat geçtiyse
-                        if (neverBackedUp || (isTargetHour && moreThan23Hours) || (settings.LastAutoBackupUtc.HasValue && (nowUtc - settings.LastAutoBackupUtc.Value).TotalHours >= 24))
+                        bool shouldRun = neverBackedUp || elapsedHours >= intervalHours;
+                        if (!neverBackedUp && intervalHours == 24)
+                        {
+                            // Günlük modda tercih edilen TR saatinde çalıştır
+                            shouldRun = (trNow.Hour == settings.AutoBackupHourTr && elapsedHours >= 23) || elapsedHours >= 24;
+                        }
+
+                        if (shouldRun)
                         {
                             using var scope = _serviceProvider.CreateScope();
                             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-                            await _backupService.CreateFullBackupAsync(db, "auto", "Zamanlanmış günlük otomatik sistem yedeği");
+                            await _backupService.CreateFullBackupAsync(db, "auto", $"Zamanlanmış otomatik sistem yedeği ({intervalHours} saatte bir)");
+
+                            // Aktif okullar için de okul bazlı otomatik yedek al ki okul adminleri listesinde görünsün
+                            var activeSchoolIds = await db.Schools
+                                .AsNoTracking()
+                                .Where(s => s.IsActive)
+                                .Select(s => s.Id)
+                                .ToListAsync(stoppingToken);
+                            foreach (var sid in activeSchoolIds)
+                            {
+                                try
+                                {
+                                    await _backupService.CreateSchoolBackupAsync(db, sid, "auto", $"Zamanlanmış otomatik okul yedeği ({intervalHours} saatte bir)");
+                                }
+                                catch (Exception sEx)
+                                {
+                                    Console.WriteLine($"[BackupSchedulerService] Okul otomatik yedeği hatası ({sid}): {sEx.Message}");
+                                }
+                            }
+
                             settings.LastAutoBackupUtc = nowUtc;
                             _backupService.SaveSettings(settings);
                         }
@@ -948,7 +1143,7 @@ namespace OgretmenAjanda.Api.Services
 
                 try
                 {
-                    await Task.Delay(TimeSpan.FromMinutes(30), stoppingToken);
+                    await Task.Delay(TimeSpan.FromMinutes(15), stoppingToken);
                 }
                 catch
                 {

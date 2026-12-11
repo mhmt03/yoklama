@@ -58,7 +58,7 @@ import {
   getPendingAgendaCountToday,
 } from '../../database/operations/agendaOperations';
 import { School, getSchools, getActiveSchool, setActiveSchool, createSchool, SCHOOL_COLORS, syncAffiliatedSchools, refreshAffiliatedSchoolsFromServer, getDefaultSchoolId, setDefaultSchoolId, activateDefaultSchoolOnStartup } from '../../database/operations/schoolOperations';
-import { getActiveUserSession } from '../../services/apiClient';
+import { getActiveUserSession, apiRequest, updateActiveUserSession } from '../../services/apiClient';
 import { getActiveTeacherName } from '../../utils/roleService';
 import { getTeacherTaughtLessons } from '../../services/yearlyPlanSyncService';
 import { subscribeUnreadCount, fetchUnreadMessageCount } from '../../services/messageNotificationService';
@@ -135,8 +135,24 @@ export function createHomeHandlers(ctx: HomeCtx) {
       const affSchools = (session?.affiliatedSchools && session.affiliatedSchools.length > 0)
         ? session.affiliatedSchools
         : (session?.schoolName ? [{ id: session.schoolCode || 'OKL-10001', name: session.schoolName, code: session.schoolCode || 'OKL-10001', geminiApiKey: session.geminiApiKey, geminiModel: session.geminiModel }] : []);
-      const isInst = !!(session?.schoolCode || session?.schoolId || affSchools.length > 0);
+      const isInst = !!(session?.schoolCode || session?.schoolId || affSchools.length > 0) && !session?.isIndependent;
       setIsInstitutionalTeacher(isInst);
+
+      // Kurumsal okula bağlı öğretmense idarenin atadığı güncel yetki şablonunu senkronize et
+      if (isInst) {
+        apiRequest<any>('permissions/me', 'GET', undefined, false, true)
+          .then(async (meRes) => {
+            if (meRes.success && meRes.data) {
+              await updateActiveUserSession((prev) => ({
+                ...prev,
+                role: meRes.data.role || prev.role,
+                permissionsJson: meRes.data.permissionsJson ?? prev.permissionsJson,
+                permissions: meRes.data.permissions ?? prev.permissions,
+              }));
+            }
+          })
+          .catch(() => {});
+      }
 
       // 1. Önce yerel veritabanındaki mevcut okulları anında göster
       const initialActive = await getActiveSchool();

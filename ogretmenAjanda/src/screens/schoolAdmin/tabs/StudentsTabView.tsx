@@ -18,6 +18,8 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../../theme/colors';
 import { SchoolAdminCtx, styles, HtmlSelect } from '../schoolAdminStyles';
+import { StudentExportModal } from '../modals/StudentExportModal';
+import { apiRequest } from '../../../services/apiClient';
 
 export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -51,8 +53,93 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     setEditingStudent,
     setEditStudentModalVisible,
     handleDeleteStudent,
-    setStudentVisibleCount
+    setStudentVisibleCount,
+    selectedSchool,
+    allSchoolSchedules,
+    sortedTeachers,
+    effectivePermissions,
   } = ctx;
+
+  const canManageStudents = effectivePermissions?.['ogrenci.manage'] !== false;
+  const canExportReports = effectivePermissions?.['rapor.export'] !== false;
+
+  // İçe Aktarma & Araçlar Hamburger / Açılır Menü State
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
+  // Özelleştirilebilir Excel Export Modal State
+  const [exportModalVisible, setExportModalVisible] = useState(false);
+  // Seçili Öğrenciler (Mesaj Kutusu Temizleme vb. Toplu İşlemler İçin)
+  const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [clearingInbox, setClearingInbox] = useState(false);
+
+  const toggleSelectStudent = (studentId: string) => {
+    setSelectedStudentIds((prev) =>
+      prev.includes(studentId) ? prev.filter((id) => id !== studentId) : [...prev, studentId]
+    );
+  };
+
+  const handleToggleSelectAllFiltered = () => {
+    const filteredIds = filteredStudents.map((s: any) => String(s.id)).filter(Boolean);
+    const allSelected =
+      filteredIds.length > 0 && filteredIds.every((id: string) => selectedStudentIds.includes(id));
+    if (allSelected) {
+      setSelectedStudentIds((prev) => prev.filter((id) => !filteredIds.includes(id)));
+    } else {
+      setSelectedStudentIds((prev) => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  };
+
+  const confirmAndClearInboxes = (clearAll: boolean, targetIds?: string[], label?: string) => {
+    const title = clearAll
+      ? '🧹 Tüm Öğrencilerin Mesaj Kutularını Temizle'
+      : '🧹 Seçilen Öğrencilerin Mesaj Kutularını Temizle';
+    const desc = clearAll
+      ? `Okuldaki tüm öğrencilerin (${students.length} öğrenci) mesaj kutularındaki mesaj ve duyuruları temizlemek istediğinize emin misiniz?`
+      : `${label || `Seçilen ${targetIds?.length || 0} öğrencinin`} mesaj kutusunu temizlemek istediğinize emin misiniz?`;
+
+    const runClear = async () => {
+      setClearingInbox(true);
+      try {
+        const res = await apiRequest<any>('messages/clear-student-inboxes', 'POST', {
+          schoolId: selectedSchool?.id,
+          clearAllStudents: clearAll,
+          studentIds: clearAll ? [] : targetIds,
+        });
+        if (res.success) {
+          const msg = res.data?.message || 'Öğrenci mesaj kutuları başarıyla temizlendi.';
+          if (Platform.OS === 'web' && typeof window !== 'undefined') {
+            window.alert(msg);
+          } else {
+            Alert.alert('Başarılı ✅', msg);
+          }
+          if (!clearAll && targetIds && targetIds.length > 1) {
+            setSelectedStudentIds([]);
+          }
+        } else {
+          const err = res.error || 'Mesaj kutuları temizlenemedi.';
+          if (Platform.OS === 'web' && typeof window !== 'undefined') {
+            window.alert(err);
+          } else {
+            Alert.alert('Hata', err);
+          }
+        }
+      } catch (e: any) {
+        Alert.alert('Hata', e?.message || 'İşlem sırasında bir hata oluştu.');
+      } finally {
+        setClearingInbox(false);
+      }
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`${title}\n\n${desc}`)) {
+        runClear();
+      }
+    } else {
+      Alert.alert(title, desc, [
+        { text: 'Vazgeç', style: 'cancel' },
+        { text: 'Evet, Temizle', style: 'destructive', onPress: runClear },
+      ]);
+    }
+  };
 
   const availableGrades = useMemo(() => {
     const grades = new Set<string>();
@@ -102,9 +189,72 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
           </View>
         </View>
 
-        {/* Butonlar Satırı */}
+        {/* Butonlar ve İşlem Grubu Satırı */}
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-          {students.length > 0 && (
+          {!canManageStudents && (
+            <View style={{ backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}>
+              <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>👁️ Salt Görüntüleme Modu (Öğrenci Ekleme/Düzenleme/Silme Kapalı)</Text>
+            </View>
+          )}
+
+          {/* 1. Hızlı Manuel Ekle Butonu */}
+          {canManageStudents && (
+            <TouchableOpacity
+              style={styles.primaryAddBtn}
+              onPress={() => setAddStudentModalVisible(true)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="person-add" size={13} color="#fff" />
+              <Text style={styles.primaryAddBtnText}>+ Yeni Öğrenci</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* 2. Özelleştirilebilir Öğrenci Excel Export Butonu */}
+          {canExportReports && (
+            <TouchableOpacity
+              style={[styles.primaryAddBtn, { backgroundColor: '#059669' }]}
+              onPress={() => setExportModalVisible(true)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="download-outline" size={13} color="#fff" />
+              <Text style={styles.primaryAddBtnText}>📊 Excel Listesi Al</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* 3. İçe Aktarma & Toplu Yükleme Hamburger / Açılır Menüsü */}
+          {canManageStudents && (
+            <TouchableOpacity
+              style={[
+                styles.primaryAddBtn,
+                { backgroundColor: importMenuOpen ? '#3730A3' : '#4F46E5', gap: 5 },
+              ]}
+              onPress={() => setImportMenuOpen(!importMenuOpen)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="cloud-upload-outline" size={14} color="#fff" />
+              <Text style={styles.primaryAddBtnText}>Toplu Yükleme & Fotoğraf</Text>
+              <Ionicons
+                name={importMenuOpen ? 'chevron-up' : 'chevron-down'}
+                size={14}
+                color="#fff"
+              />
+            </TouchableOpacity>
+          )}
+
+          {/* 4. Şablon İndir */}
+          {canManageStudents && (
+            <TouchableOpacity
+              style={[styles.primaryAddBtn, { backgroundColor: '#475569' }]}
+              onPress={handleDownloadStudentTemplate}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="document-outline" size={13} color="#fff" />
+              <Text style={styles.primaryAddBtnText}>Şablon</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* 5. Silme Butonu */}
+          {canManageStudents && students.length > 0 && (
             <TouchableOpacity
               style={[
                 styles.dangerHeaderBtn,
@@ -119,77 +269,186 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
             </TouchableOpacity>
           )}
 
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#475569' }]}
-            onPress={handleDownloadStudentTemplate}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="download-outline" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>Şablon</Text>
-          </TouchableOpacity>
+          {/* 6. Öğrenci Seçimi & Mesaj Kutusu Temizleme Butonları */}
+          {canManageStudents && students.length > 0 && (
+            <>
+              <TouchableOpacity
+                style={[
+                  styles.primaryAddBtn,
+                  {
+                    backgroundColor:
+                      filteredStudents.length > 0 &&
+                      filteredStudents.every((s: any) => selectedStudentIds.includes(String(s.id)))
+                        ? '#1D4ED8'
+                        : '#64748B',
+                  },
+                ]}
+                onPress={handleToggleSelectAllFiltered}
+                activeOpacity={0.8}
+              >
+                <Ionicons
+                  name={
+                    filteredStudents.length > 0 &&
+                    filteredStudents.every((s: any) => selectedStudentIds.includes(String(s.id)))
+                      ? 'checkbox'
+                      : 'square-outline'
+                  }
+                  size={13}
+                  color="#fff"
+                />
+                <Text style={styles.primaryAddBtnText}>
+                  {filteredStudents.length > 0 &&
+                  filteredStudents.every((s: any) => selectedStudentIds.includes(String(s.id)))
+                    ? 'Seçimi Kaldır'
+                    : `Listeyi Seç (${filteredStudents.length})`}
+                </Text>
+              </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#7C3AED' }]}
-            onPress={handlePickAndUploadBulkPhotos}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="images-outline" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>Toplu Foto</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#2563EB' }]}
-            onPress={handlePickWordAndExtractPhotos}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="document-text-outline" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>Word'den Foto (.docx)</Text>
-          </TouchableOpacity>
+              {selectedStudentIds.length > 0 && (
+                <TouchableOpacity
+                  style={[styles.primaryAddBtn, { backgroundColor: '#D97706' }]}
+                  onPress={() =>
+                    confirmAndClearInboxes(
+                      false,
+                      selectedStudentIds,
+                      `Seçilen ${selectedStudentIds.length} öğrencinin`
+                    )
+                  }
+                  disabled={clearingInbox}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="mail-unread-outline" size={13} color="#fff" />
+                  <Text style={styles.primaryAddBtnText}>
+                    🧹 Seçilenlerin Mesaj Kutusunu Temizle ({selectedStudentIds.length})
+                  </Text>
+                </TouchableOpacity>
+              )}
 
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#4338CA' }]}
-            onPress={handlePickPdfAndExtractPhotos}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="document-attach-outline" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>PDF'den Foto</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#9333EA' }]}
-            onPress={handlePickAndExtractPhotosWithAi}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="sparkles" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>AI ile Foto</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#059669' }]}
-            onPress={handlePickAndParseExcel}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="document-text" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>Excel</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.primaryAddBtn, { backgroundColor: '#8B5CF6' }]}
-            onPress={handlePickAndParseExcelWithAi}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="sparkles" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>AI ile Excel</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.primaryAddBtn}
-            onPress={() => setAddStudentModalVisible(true)}
-            activeOpacity={0.8}
-          >
-            <Ionicons name="person-add" size={13} color="#fff" />
-            <Text style={styles.primaryAddBtnText}>+ Ekle</Text>
-          </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.primaryAddBtn, { backgroundColor: '#EA580C' }]}
+                onPress={() => confirmAndClearInboxes(true)}
+                disabled={clearingInbox}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="trash-bin-outline" size={13} color="#fff" />
+                <Text style={styles.primaryAddBtnText}>
+                  🧹 Tüm Öğrencilerin Mesaj Kutularını Temizle
+                </Text>
+              </TouchableOpacity>
+            </>
+          )}
         </View>
+
+        {/* 📂 AÇILIR İÇE AKTARMA & FOTOĞRAF MENÜSÜ (Gruplanmış Menü) */}
+        {importMenuOpen && (
+          <View
+            style={{
+              backgroundColor: '#F8FAFC',
+              borderWidth: 1.5,
+              borderColor: '#C7D2FE',
+              borderRadius: 12,
+              padding: 12,
+              marginTop: 8,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: '#E2E8F0' }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Ionicons name="folder-open" size={15} color="#4F46E5" />
+                <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E1B4B' }}>
+                  Toplu Öğrenci ve Fotoğraf İçe Aktarma Araçları
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setImportMenuOpen(false)}>
+                <Ionicons name="close" size={18} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {/* Excel Normal */}
+              <TouchableOpacity
+                style={[styles.primaryAddBtn, { backgroundColor: '#059669' }]}
+                onPress={() => {
+                  setImportMenuOpen(false);
+                  handlePickAndParseExcel();
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="document-text" size={13} color="#fff" />
+                <Text style={styles.primaryAddBtnText}>Excel'den Yükle (.xlsx)</Text>
+              </TouchableOpacity>
+
+              {/* Excel AI */}
+              <TouchableOpacity
+                style={[styles.primaryAddBtn, { backgroundColor: '#8B5CF6' }]}
+                onPress={() => {
+                  setImportMenuOpen(false);
+                  handlePickAndParseExcelWithAi();
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="sparkles" size={13} color="#fff" />
+                <Text style={styles.primaryAddBtnText}>AI Destekli Excel Analiz</Text>
+              </TouchableOpacity>
+
+              {Platform.OS === 'web' && (
+                <>
+                  {/* Toplu Foto */}
+                  <TouchableOpacity
+                    style={[styles.primaryAddBtn, { backgroundColor: '#7C3AED' }]}
+                    onPress={() => {
+                      setImportMenuOpen(false);
+                      handlePickAndUploadBulkPhotos();
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="images-outline" size={13} color="#fff" />
+                    <Text style={styles.primaryAddBtnText}>Toplu Fotoğraf Yükle</Text>
+                  </TouchableOpacity>
+
+                  {/* Word Foto */}
+                  <TouchableOpacity
+                    style={[styles.primaryAddBtn, { backgroundColor: '#2563EB' }]}
+                    onPress={() => {
+                      setImportMenuOpen(false);
+                      handlePickWordAndExtractPhotos();
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="document-text-outline" size={13} color="#fff" />
+                    <Text style={styles.primaryAddBtnText}>Word'den Foto (.docx)</Text>
+                  </TouchableOpacity>
+
+                  {/* PDF Foto */}
+                  <TouchableOpacity
+                    style={[styles.primaryAddBtn, { backgroundColor: '#4338CA' }]}
+                    onPress={() => {
+                      setImportMenuOpen(false);
+                      handlePickPdfAndExtractPhotos();
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="document-attach-outline" size={13} color="#fff" />
+                    <Text style={styles.primaryAddBtnText}>PDF'den Foto</Text>
+                  </TouchableOpacity>
+
+                  {/* AI Foto */}
+                  <TouchableOpacity
+                    style={[styles.primaryAddBtn, { backgroundColor: '#9333EA' }]}
+                    onPress={() => {
+                      setImportMenuOpen(false);
+                      handlePickAndExtractPhotosWithAi();
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="sparkles" size={13} color="#fff" />
+                    <Text style={styles.primaryAddBtnText}>AI ile Fotoğraf Ayıkla</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+          </View>
+        )}
       </View>
 
       {/* 🏷️ Hızlı Kademe Filtresi (9'lar, 10'lar...) */}
@@ -337,14 +596,34 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
         filteredStudents.slice(0, studentVisibleCount).map((student: any) => {
           const photoUrl = student.photoPath ? `${serverBaseUrl}${student.photoPath}` : null;
           const isUploading = photoUploadingId === student.id;
+          const isSelectedStudent = selectedStudentIds.includes(String(student.id));
 
           return (
-            <View key={student.id} style={styles.studentCard}>
+            <View
+              key={student.id}
+              style={[
+                styles.studentCard,
+                isSelectedStudent && { borderColor: '#3B82F6', borderWidth: 1.5, backgroundColor: '#F8FAFC' },
+              ]}
+            >
               <TouchableOpacity
                 style={styles.studentCardTop}
                 onPress={() => handleOpenStudentDetail(student)}
                 activeOpacity={0.7}
               >
+                {/* Çoklu Seçim Checkbox */}
+                <TouchableOpacity
+                  onPress={() => toggleSelectStudent(String(student.id))}
+                  style={{ paddingRight: 8, paddingVertical: 6, justifyContent: 'center' }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Ionicons
+                    name={isSelectedStudent ? 'checkbox' : 'square-outline'}
+                    size={20}
+                    color={isSelectedStudent ? '#2563EB' : '#94A3B8'}
+                  />
+                </TouchableOpacity>
+
                 {/* Fotoğraf / Avatar */}
                 <TouchableOpacity
                   style={styles.studentPhotoContainer}
@@ -360,9 +639,11 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                       <Text style={styles.studentInitials}>{student.fullName.slice(0, 2).toUpperCase()}</Text>
                     </View>
                   )}
-                  <View style={styles.cameraBadge}>
-                    <Ionicons name="camera" size={12} color="#fff" />
-                  </View>
+                  {Platform.OS === 'web' && (
+                    <View style={styles.cameraBadge}>
+                      <Ionicons name="camera" size={12} color="#fff" />
+                    </View>
+                  )}
                 </TouchableOpacity>
 
                 {/* Bilgiler */}
@@ -422,6 +703,25 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                   <Text style={[styles.cardActionBtnText, { color: '#4F46E5', fontWeight: '700' }]}>Giriş & Şifre</Text>
                 </TouchableOpacity>
 
+                {ctx?.canImpersonate && (
+                  <>
+                    <TouchableOpacity
+                      style={[styles.cardActionBtn, { borderColor: '#A7F3D0', backgroundColor: '#ECFDF5' }]}
+                      onPress={() => ctx?.handleImpersonateUser?.('STUDENT', String(student.id), student.fullName)}
+                    >
+                      <Ionicons name="log-in-outline" size={13} color="#059669" />
+                      <Text style={[styles.cardActionBtnText, { color: '#047857', fontWeight: '700' }]}>Öğrenci Olarak Giriş</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.cardActionBtn, { borderColor: '#BFDBFE', backgroundColor: '#EFF6FF' }]}
+                      onPress={() => ctx?.handleImpersonateUser?.('PARENT', String(student.id), student.fullName)}
+                    >
+                      <Ionicons name="people-outline" size={13} color="#2563EB" />
+                      <Text style={[styles.cardActionBtnText, { color: '#1D4ED8', fontWeight: '700' }]}>Veli Olarak Giriş</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+
                 {student.parentPhone && (
                   <TouchableOpacity
                     style={[styles.cardActionBtn, { borderColor: '#86EFAC', backgroundColor: '#F0FDF4' }]}
@@ -432,32 +732,52 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                   </TouchableOpacity>
                 )}
 
-                <TouchableOpacity
-                  style={styles.cardActionBtn}
-                  onPress={() => handlePickAndUploadPhoto(student)}
-                >
-                  <Ionicons name="camera-outline" size={13} color="#4F46E5" />
-                  <Text style={styles.cardActionBtnText}>Fotoğraf</Text>
-                </TouchableOpacity>
+                {canManageStudents && (
+                  <>
+                    <TouchableOpacity
+                      style={styles.cardActionBtn}
+                      onPress={() => handlePickAndUploadPhoto(student)}
+                    >
+                      <Ionicons name="camera-outline" size={13} color="#4F46E5" />
+                      <Text style={styles.cardActionBtnText}>Fotoğraf</Text>
+                    </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={styles.cardActionBtn}
-                  onPress={() => {
-                    setEditingStudent({ ...student });
-                    setEditStudentModalVisible(true);
-                  }}
-                >
-                  <Ionicons name="pencil" size={13} color="#4F46E5" />
-                  <Text style={styles.cardActionBtnText}>Düzenle</Text>
-                </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.cardActionBtn}
+                      onPress={() => {
+                        setEditingStudent({ ...student });
+                        setEditStudentModalVisible(true);
+                      }}
+                    >
+                      <Ionicons name="pencil" size={13} color="#4F46E5" />
+                      <Text style={styles.cardActionBtnText}>Düzenle</Text>
+                    </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={[styles.cardActionBtn, { borderColor: '#FECACA', backgroundColor: '#FEE2E2' }]}
-                  onPress={() => handleDeleteStudent(student.id, student.fullName)}
-                >
-                  <Ionicons name="trash-outline" size={13} color="#DC2626" />
-                  <Text style={[styles.cardActionBtnText, { color: '#DC2626' }]}>Sil</Text>
-                </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.cardActionBtn, { borderColor: '#FED7AA', backgroundColor: '#FFF7ED' }]}
+                      onPress={() =>
+                        confirmAndClearInboxes(
+                          false,
+                          [String(student.id)],
+                          `'${student.fullName} (${student.studentNumber})' adlı öğrencinin`
+                        )
+                      }
+                    >
+                      <Ionicons name="mail-open-outline" size={13} color="#C2410C" />
+                      <Text style={[styles.cardActionBtnText, { color: '#C2410C', fontWeight: '700' }]}>
+                        Mesaj Kutusunu Temizle
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.cardActionBtn, { borderColor: '#FECACA', backgroundColor: '#FEE2E2' }]}
+                      onPress={() => handleDeleteStudent(student.id, student.fullName)}
+                    >
+                      <Ionicons name="trash-outline" size={13} color="#DC2626" />
+                      <Text style={[styles.cardActionBtnText, { color: '#DC2626' }]}>Sil</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
               </View>
             </View>
           );
@@ -473,6 +793,17 @@ export function StudentsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
           </Text>
         </TouchableOpacity>
       )}
+
+      {/* 📊 Özelleştirilebilir Öğrenci Excel Export Modalı */}
+      <StudentExportModal
+        visible={exportModalVisible}
+        onClose={() => setExportModalVisible(false)}
+        school={selectedSchool}
+        students={students}
+        classes={classes}
+        schedules={allSchoolSchedules}
+        teachers={sortedTeachers}
+      />
     </View>
   );
 }

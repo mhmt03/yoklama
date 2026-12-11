@@ -66,3 +66,42 @@ function walk(dir) {
 const nm = path.resolve(__dirname, '../node_modules');
 walk(nm);
 console.log('Finished checking all tslib instances in node_modules.');
+
+// Android edge-to-edge / Expo Go SDK 58 uyumluluğu: StatusBarManager.setColor / setTranslucent undefined ise çökme önlenir
+function patchNativeStatusBarAndroid() {
+  const targetPath = path.join(
+    nm,
+    'react-native',
+    'src',
+    'private',
+    'specs_DEPRECATED',
+    'modules',
+    'NativeStatusBarManagerAndroid.js'
+  );
+  if (!fs.existsSync(targetPath)) return;
+  let content = fs.readFileSync(targetPath, 'utf8');
+  let changed = false;
+
+  if (content.includes('NativeModule.setColor(color, animated);') && !content.includes("typeof NativeModule.setColor === 'function'")) {
+    content = content.replace(
+      'NativeModule.setColor(color, animated);',
+      "if (typeof NativeModule.setColor === 'function') { NativeModule.setColor(color, animated); }"
+    );
+    changed = true;
+  }
+
+  if (content.includes('NativeModule.setTranslucent(translucent);') && !content.includes("typeof NativeModule.setTranslucent === 'function'")) {
+    content = content.replace(
+      'NativeModule.setTranslucent(translucent);',
+      "if (typeof NativeModule.setTranslucent === 'function') { NativeModule.setTranslucent(translucent); }"
+    );
+    changed = true;
+  }
+
+  if (changed) {
+    fs.writeFileSync(targetPath, content, 'utf8');
+    console.log('✅ Patched NativeStatusBarManagerAndroid.js for edge-to-edge compatibility.');
+  }
+}
+
+patchNativeStatusBarAndroid();

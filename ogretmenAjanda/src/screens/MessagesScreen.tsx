@@ -532,12 +532,8 @@ export function MessagesScreen({ navigation }: any) {
               </View>
             </View>
 
-            {/* Yatay Seçenek Çipleri */}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.targetChipsScroll}
-            >
+            {/* Alıcı Seçenek Çipleri (Web ve Mobilde Tam Görünür - Çok Satırlı Sarma) */}
+            <View style={[styles.targetChipsScroll, { flexWrap: 'wrap', paddingHorizontal: 14 }]}>
               {/* 1. Dersine Girdiğim Tüm Öğrenciler (Tüm Okul Yerine) */}
               <TouchableOpacity
                 style={[styles.targetChip, targetType === 'MY_STUDENTS' && styles.targetChipActive]}
@@ -663,7 +659,7 @@ export function MessagesScreen({ navigation }: any) {
                   {selectedStudent ? `${selectedStudent.student_number} - ${selectedStudent.full_name}` : 'Öğrenci Seç...'}
                 </Text>
               </TouchableOpacity>
-            </ScrollView>
+            </View>
 
             {/* Metin Giriş Satırı */}
             <View style={styles.inputRow}>
@@ -884,7 +880,7 @@ export function MessagesScreen({ navigation }: any) {
 
             {/* Şube Filtresi */}
             {classesList.length > 0 && (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
                 <TouchableOpacity
                   style={[styles.filterChip, selectedClassFilter === 'all' && styles.filterChipActive]}
                   onPress={() => setSelectedClassFilter('all')}
@@ -904,7 +900,7 @@ export function MessagesScreen({ navigation }: any) {
                     </Text>
                   </TouchableOpacity>
                 ))}
-              </ScrollView>
+              </View>
             )}
 
             <ScrollView style={{ maxHeight: 360 }}>

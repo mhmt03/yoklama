@@ -174,6 +174,8 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
     selectedLogRole,
     selectedLogAction,
     selectedLogTime,
+    logCustomStartDate,
+    logCustomEndDate,
     selectedLogDevice,
     logSearch,
     setLogs,
@@ -847,10 +849,7 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
         absenceReason,
         assignedTeachers: assigned
           ? [{ teacherName: assigned.substituteTeacherName, dutyPlace: assigned.dutyPlace || 'Nöbet Alanı' }]
-          : visibleDutyTeachers.map((d: any) => ({
-              teacherName: d.teacherName,
-              dutyPlace: d.dutyPlace || 'Nöbet Alanı',
-            })),
+          : [],
       };
     });
 
@@ -1012,6 +1011,10 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
   };
 
   const handlePickAndUploadBulkPhotos = async () => {
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
     if (!selectedSchool) return;
     try {
       const res = await DocumentPicker.getDocumentAsync({
@@ -1244,6 +1247,11 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
       } else if (timeF === 'month') {
         const m = new Date(now.getFullYear(), now.getMonth(), 1);
         query += `&startDate=${m.toISOString().split('T')[0]}`;
+      } else if (timeF === 'custom') {
+        const cStart = overrideFilters?.startDate !== undefined ? overrideFilters.startDate : logCustomStartDate;
+        const cEnd = overrideFilters?.endDate !== undefined ? overrideFilters.endDate : logCustomEndDate;
+        if (cStart && cStart.trim()) query += `&startDate=${encodeURIComponent(cStart.trim())}`;
+        if (cEnd && cEnd.trim()) query += `&endDate=${encodeURIComponent(cEnd.trim())}`;
       }
 
       const res = await apiRequest<any>(query);
@@ -1284,6 +1292,9 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
       } else if (selectedLogTime === 'month') {
         const m = new Date(now.getFullYear(), now.getMonth(), 1);
         query += `&startDate=${m.toISOString().split('T')[0]}`;
+      } else if (selectedLogTime === 'custom') {
+        if (logCustomStartDate && logCustomStartDate.trim()) query += `&startDate=${encodeURIComponent(logCustomStartDate.trim())}`;
+        if (logCustomEndDate && logCustomEndDate.trim()) query += `&endDate=${encodeURIComponent(logCustomEndDate.trim())}`;
       }
 
       const session = await getActiveUserSession();
@@ -1348,6 +1359,59 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
     }
   };
 
+  const handleDeleteFilteredLogs = async () => {
+    if (!selectedSchool?.id) return;
+    const executeDelete = async () => {
+      try {
+        setIsPurgingLogs(true);
+        const params: string[] = [];
+        if (selectedLogUser && selectedLogUser !== 'all') params.push(`userId=${encodeURIComponent(selectedLogUser)}`);
+        if (selectedLogRole && selectedLogRole !== 'all') params.push(`userRole=${encodeURIComponent(selectedLogRole)}`);
+        if (selectedLogAction && selectedLogAction !== 'all') params.push(`actionType=${encodeURIComponent(selectedLogAction)}`);
+        if (selectedLogDevice && selectedLogDevice !== 'all') params.push(`device=${encodeURIComponent(selectedLogDevice)}`);
+        if (logSearch && logSearch.trim()) params.push(`search=${encodeURIComponent(logSearch.trim())}`);
+
+        const now = new Date();
+        if (selectedLogTime === 'today') {
+          params.push(`startDate=${now.toISOString().split('T')[0]}`);
+        } else if (selectedLogTime === 'last7') {
+          const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+          params.push(`startDate=${d.toISOString().split('T')[0]}`);
+        } else if (selectedLogTime === 'month') {
+          const m = new Date(now.getFullYear(), now.getMonth(), 1);
+          params.push(`startDate=${m.toISOString().split('T')[0]}`);
+        } else if (selectedLogTime === 'custom') {
+          if (logCustomStartDate && logCustomStartDate.trim()) params.push(`startDate=${encodeURIComponent(logCustomStartDate.trim())}`);
+          if (logCustomEndDate && logCustomEndDate.trim()) params.push(`endDate=${encodeURIComponent(logCustomEndDate.trim())}`);
+        }
+
+        const qs = params.length > 0 ? `?${params.join('&')}` : '';
+        const res = await apiRequest<{ success: boolean; deletedCount: number; message: string }>(
+          `schools/${selectedSchool.id}/audit-logs${qs}`,
+          'DELETE'
+        );
+        setIsPurgingLogs(false);
+        Alert.alert('İşlem Başarılı', (res as any)?.message || 'Filtrelenmiş log kayıtları veritabanından silindi.');
+        await loadAuditLogs();
+      } catch (err: any) {
+        setIsPurgingLogs(false);
+        Alert.alert('Hata', err?.message || 'Filtrelenmiş loglar silinirken hata oluştu.');
+      }
+    };
+
+    const msg = `Şu anda uygulanan filtrelere uyan log kayıtları veritabanından kalıcı olarak silinecek (fiziksel disk arşivi korunur). Onaylıyor musunuz?`;
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(msg)) {
+        await executeDelete();
+      }
+    } else {
+      Alert.alert('Filtreli Logları Sil', msg, [
+        { text: 'İptal', style: 'cancel' },
+        { text: 'Evet, Sil', style: 'destructive', onPress: executeDelete },
+      ]);
+    }
+  };
+
   return {
     handleSaveAdminCredentials,
     handleDeleteAllLessons,
@@ -1383,6 +1447,7 @@ export function createPlanExcelAndSystemHandlers(ctx: SchoolAdminCtx) {
     handleResetUsageStats,
     loadAuditLogs,
     handleExportLogs,
-    handlePurgeLogs
+    handlePurgeLogs,
+    handleDeleteFilteredLogs
   };
 }

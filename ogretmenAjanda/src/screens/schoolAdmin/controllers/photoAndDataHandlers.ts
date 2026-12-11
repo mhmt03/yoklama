@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Clipboard from 'expo-clipboard';
+import { pickSinglePhotoFromSource } from '../../../utils/photoService';
 import { apiRequest, DEFAULT_API_URL, clearAuthSession, getActiveUserSession, getAuthToken } from '../../../services/apiClient';
 import {
   parseMasterScheduleWithAi,
@@ -361,10 +362,17 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
           onPress: async () => {
             setSavingReviewPhotos(true);
             try {
-              const preparedPhotos: { studentNumber: string; photoBase64: string; fileName: string }[] = [];
+              const preparedPhotos: { studentId?: string; studentNumber: string; photoBase64: string; fileName: string }[] = [];
               for (const item of toSave) {
-                const stdNo = item.matchedStudent?.student_number || item.detectedNumber;
-                if (!stdNo) continue;
+                const matched: any = item.matchedStudent;
+                const studentId = matched?.id ? String(matched.id) : undefined;
+                const stdNo = String(
+                  matched?.studentNumber ||
+                  matched?.student_number ||
+                  item.detectedNumber ||
+                  ''
+                ).trim();
+                if (!stdNo && !studentId) continue;
                 try {
                   let b64 = '';
                   if (item.tempUri && item.tempUri.startsWith('data:image')) {
@@ -375,10 +383,11 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
                   }
                   if (b64) {
                     preparedPhotos.push({
+                      studentId,
                       studentNumber: stdNo,
                       photoBase64: b64,
                       base64Data: b64,
-                      fileName: `${stdNo}.jpg`,
+                      fileName: `${stdNo || studentId || 'photo'}.jpg`,
                     } as any);
                   }
                 } catch (bErr) {
@@ -395,9 +404,10 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
               // 50'şerli paketler halinde sunucuya aktar
               const BATCH_SIZE = 50;
               let totalSaved = 0;
+              let totalFailed = 0;
               for (let i = 0; i < preparedPhotos.length; i += BATCH_SIZE) {
                 const chunk = preparedPhotos.slice(i, i + BATCH_SIZE);
-                const apiRes = await apiRequest<{ updatedCount: number; successCount?: number }>(
+                const apiRes = await apiRequest<{ updatedCount?: number; successCount?: number; failedCount?: number }>(
                   `uploads/batch-student-photos?schoolId=${selectedSchool.id}`,
                   'POST',
                   {
@@ -406,18 +416,34 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
                     photos: chunk,
                   }
                 );
-                if (apiRes.success) {
-                  totalSaved += apiRes.data?.updatedCount || apiRes.data?.successCount || chunk.length;
+                if (apiRes.success && apiRes.data) {
+                  totalSaved += apiRes.data.updatedCount ?? apiRes.data.successCount ?? 0;
+                  totalFailed += apiRes.data.failedCount ?? 0;
+                } else {
+                  totalFailed += chunk.length;
                 }
               }
 
-              Alert.alert(
-                'Tamamlandı 🎉',
-                `Toplam ${totalSaved} öğrencinin vesikalık fotoğrafı başarıyla yüklendi ve sisteme kaydedildi.`
-              );
+              if (totalSaved > 0) {
+                Alert.alert(
+                  'Tamamlandı 🎉',
+                  totalFailed > 0
+                    ? `Toplam ${totalSaved} öğrencinin fotoğrafı kaydedildi. (${totalFailed} fotoğraf öğrenci numarası eşleşmediği için atlandı.)`
+                    : `Toplam ${totalSaved} öğrencinin vesikalık fotoğrafı başarıyla yüklendi ve sisteme kaydedildi.`
+                );
+              } else {
+                Alert.alert(
+                  'Kayıt Yapılamadı',
+                  'Fotoğraflar sunucuya gönderildi ancak hiçbir öğrenci kaydı güncellenemedi. Öğrenci numaralarını kontrol edin.'
+                );
+              }
               setPhotoReviewModalVisible(false);
               setReviewPhotos([]);
-              loadStudents(selectedSchool.id);
+              await loadStudents(selectedSchool.id);
+              try {
+                const snap = await fetchAndCacheSchoolSnapshot(selectedSchool.id);
+                if (snap) applySnapshotData(snap);
+              } catch {}
             } catch (err: any) {
               Alert.alert('Hata', err.message || 'Fotoğraflar sunucuya kaydedilirken hata oluştu.');
             } finally {
@@ -892,33 +918,43 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
     if (snap.syncedAt) setLastSyncTime(snap.syncedAt);
   };
 
-  const handleManualSyncSnapshot = async () => {
+  const syncSnapshot = async (silent: boolean) => {
     if (!selectedSchool) return;
-    setSyncingSnapshot(true);
+    if (silent && Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    if (!silent) setSyncingSnapshot(true);
     try {
       const snap = await fetchAndCacheSchoolSnapshot(selectedSchool.id);
       if (snap) {
         applySnapshotData(snap);
-        Alert.alert(
-          'Veriler Eşitlendi 🎉',
-          `Sunucudaki güncel okul verileri telefona başarıyla indirildi:\n\n` +
-          `• Öğretmenler: ${snap.teachers.length}\n` +
-          `• Şubeler: ${snap.classes.length}\n` +
-          `• Dersler: ${snap.lessons.length}\n` +
-          `• Haftalık Ders Saatleri: ${snap.schedules.length}\n` +
-          `• Nöbetçi Kayıtları: ${snap.duties.length}\n` +
-          `• Öğrenciler: ${snap.students?.length || 0}\n\n` +
-          `Artık Boş Ders Radarı, Şubede Kim Var, Öğretmen Programı ve Fotoğraflı Öğrenci Listeleri telefondan anında (0ms) çalışacaktır.`
-        );
-      } else {
+        if (!silent) {
+          Alert.alert(
+            'Veriler Eşitlendi 🎉',
+            `Sunucudaki güncel okul verileri telefona başarıyla indirildi:\n\n` +
+            `• Öğretmenler: ${snap.teachers.length}\n` +
+            `• Şubeler: ${snap.classes.length}\n` +
+            `• Dersler: ${snap.lessons.length}\n` +
+            `• Haftalık Ders Saatleri: ${snap.schedules.length}\n` +
+            `• Nöbetçi Kayıtları: ${snap.duties.length}\n` +
+            `• Öğrenciler: ${snap.students?.length || 0}\n\n` +
+            `Artık Boş Ders Radarı, Şubede Kim Var, Öğretmen Programı ve Fotoğraflı Öğrenci Listeleri telefondan anında (0ms) çalışacaktır.`
+          );
+        }
+      } else if (!silent) {
         Alert.alert('Eşitleme Uyarısı', 'Sunucudan veri paketi alınamadı. İnternet bağlantınızı kontrol ediniz.');
       }
     } catch (e: any) {
-      Alert.alert('Hata', 'Eşitleme sırasında hata oluştu: ' + (e?.message || e));
+      if (!silent) {
+        Alert.alert('Hata', 'Eşitleme sırasında hata oluştu: ' + (e?.message || e));
+      }
     } finally {
-      setSyncingSnapshot(false);
+      if (!silent) setSyncingSnapshot(false);
     }
   };
+
+  const handleManualSyncSnapshot = () => syncSnapshot(false);
+  const handleAutoSyncSnapshot = () => syncSnapshot(true);
 
   const loadAllSchoolData = async (schoolId: string) => {
     // 1. FAST OFFLINE: Önce telefondaki yerel depodan anında yükle (0ms gecikme)
@@ -1169,6 +1205,89 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
     setEditSchoolModel(schoolToEdit.geminiModel || '');
     setEditSchoolDailyHours(String(schoolToEdit.dailyLessonHours || scheduleDailyHours || 8));
     setEditModalVisible(true);
+  };
+
+  const handleUploadSchoolLogo = async (schoolTarget: any) => {
+    const target = schoolTarget || editingSchoolObj || selectedSchool;
+    if (!target?.id) return;
+    try {
+      const picked = await pickSinglePhotoFromSource('gallery');
+      if (!picked || !picked.uri) return;
+
+      setUpdatingSchool(true);
+      let base64Data = '';
+      if (picked.uri.startsWith('data:')) {
+        base64Data = picked.uri;
+      } else {
+        const rawB64 = await readUriAsBase64(picked.uri);
+        if (!rawB64) {
+          throw new Error('Seçilen görsel okunamadı.');
+        }
+        base64Data = rawB64.startsWith('data:') ? rawB64 : `data:image/png;base64,${rawB64}`;
+      }
+
+      const res = await apiRequest<any>('Uploads/school-logo-base64', 'POST', {
+        schoolId: target.id,
+        base64Data,
+      });
+
+      if (res.success && res.data?.logoPath) {
+        const newLogoPath = res.data.logoPath;
+        setEditingSchoolObj((prev: any) => (prev && prev.id === target.id ? { ...prev, logoPath: newLogoPath } : prev));
+        ctx.setSchools?.((prev: any[]) =>
+          Array.isArray(prev) ? prev.map((s: any) => (s.id === target.id ? { ...s, logoPath: newLogoPath } : s)) : prev
+        );
+        if (selectedSchool?.id === target.id) {
+          ctx.setSelectedSchool?.((prev: any) => (prev ? { ...prev, logoPath: newLogoPath } : prev));
+        }
+        try {
+          const { updateActiveUserSession } = await import('../../../services/apiClient');
+          await updateActiveUserSession((prev: any) => ({
+            ...prev,
+            schoolLogoPath: prev.schoolId === target.id ? newLogoPath : prev.schoolLogoPath,
+            affiliatedSchools: prev.affiliatedSchools?.map((s: any) =>
+              s.id === target.id ? { ...s, logoPath: newLogoPath } : s
+            ),
+          }));
+        } catch {}
+
+        if (Platform.OS === 'web' && typeof window !== 'undefined') {
+          window.alert('Okul logosu başarıyla yüklendi.');
+        } else {
+          Alert.alert('Başarılı ✅', 'Okul logosu başarıyla yüklendi.');
+        }
+        await loadSchools();
+      } else {
+        Alert.alert('Hata', res.error || 'Okul logosu yüklenemedi.');
+      }
+    } catch (e: any) {
+      Alert.alert('Hata', e?.message || 'Logo seçilirken hata oluştu.');
+    } finally {
+      setUpdatingSchool(false);
+    }
+  };
+
+  const handleRemoveSchoolLogo = async (schoolTarget: any) => {
+    const target = schoolTarget || editingSchoolObj || selectedSchool;
+    if (!target?.id) return;
+    setUpdatingSchool(true);
+    try {
+      const res = await apiRequest<any>(`Uploads/school-logo/${target.id}`, 'DELETE');
+      if (res.success) {
+        setEditingSchoolObj((prev: any) => (prev && prev.id === target.id ? { ...prev, logoPath: null } : prev));
+        ctx.setSchools?.((prev: any[]) =>
+          Array.isArray(prev) ? prev.map((s: any) => (s.id === target.id ? { ...s, logoPath: null } : s)) : prev
+        );
+        if (selectedSchool?.id === target.id) {
+          ctx.setSelectedSchool?.((prev: any) => (prev ? { ...prev, logoPath: null } : prev));
+        }
+        await loadSchools();
+      } else {
+        Alert.alert('Hata', res.error || 'Logo kaldırılamadı.');
+      }
+    } finally {
+      setUpdatingSchool(false);
+    }
   };
 
   const handleUpdateSchool = async () => {
@@ -1446,6 +1565,7 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
     loadSchools,
     applySnapshotData,
     handleManualSyncSnapshot,
+    handleAutoSyncSnapshot,
     loadAllSchoolData,
     handleSelectSchool,
     handleChangeDailyHours,
@@ -1460,6 +1580,8 @@ export function createPhotoAndDataHandlers(ctx: SchoolAdminCtx) {
     handleCopyCode,
     handleCreateSchool,
     handleOpenEditSchool,
+    handleUploadSchoolLogo,
+    handleRemoveSchoolLogo,
     handleUpdateSchool,
     handleDeleteSchool,
     handleCreateTeacher,

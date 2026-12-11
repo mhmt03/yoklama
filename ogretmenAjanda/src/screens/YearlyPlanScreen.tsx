@@ -65,6 +65,8 @@ import {
 } from '../services/yearlyPlanSyncService';
 import { getActiveUserRole } from '../utils/roleService';
 import { getActiveUserSession } from '../services/apiClient';
+import { getActiveSchool } from '../database/operations/schoolOperations';
+import { resolveTeacherEffectivePermissions } from '../utils/permissionCatalog';
 
 import { ensureGradesAndClassesDefined } from '../utils/setupChecks';
 export const YearlyPlanScreen: React.FC = () => {
@@ -100,6 +102,8 @@ export const YearlyPlanScreen: React.FC = () => {
   const [excelLoadingMsg, setExcelLoadingMsg] = useState('Excel dosyası okunuyor...');
   const [isAiPlanMode, setIsAiPlanMode] = useState(false);
   const [isTeacherUser, setIsTeacherUser] = useState(false);
+  const [isIndependentTeacher, setIsIndependentTeacher] = useState(false);
+  const [canUploadPlan, setCanUploadPlan] = useState(true);
 
   // Dynamic Document Column Mapping State
   const [docAnalysis, setDocAnalysis] = useState<DocumentAnalysisResult | null>(null);
@@ -136,10 +140,15 @@ export const YearlyPlanScreen: React.FC = () => {
 
       const role = ((await getActiveUserRole()) || '').toLowerCase();
       const session = await getActiveUserSession();
+      const activeSchool = await getActiveSchool();
       const isTeacher = role === 'teacher' || (session?.role || '').toLowerCase() === 'teacher';
       setIsTeacherUser(isTeacher);
 
-      if (isTeacher) {
+      const { isIndependent, permissions } = resolveTeacherEffectivePermissions(session, activeSchool);
+      setIsIndependentTeacher(isIndependent);
+      setCanUploadPlan(!isTeacher || isIndependent || permissions['plan.upload'] !== false);
+
+      if (isTeacher && !isIndependent) {
         const taught = await getTeacherTaughtLessons();
         if (taught.length > 0) {
           crs = crs.filter((c) =>
@@ -220,6 +229,13 @@ export const YearlyPlanScreen: React.FC = () => {
 
   // Single Add / Edit
   const handleOpenAdd = () => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz bireysel yıllık plan yükleme ve konu ekleme yetkisini kısıtlamıştır. Okulunuzun tanımladığı yıllık planları "Okuldan Planı Çek" butonuyla görüntüleyebilirsiniz.'
+      );
+      return;
+    }
     if (!scheduleInfo?.hasSchedule) {
       Alert.alert(
         'Ders Programı Bulunamadı',
@@ -249,6 +265,13 @@ export const YearlyPlanScreen: React.FC = () => {
   };
 
   const handleOpenEdit = (item: YearlyPlanItem) => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz yıllık plan düzenleme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     setEditingPlan(item);
     setFormCourseId(item.course_id);
     setFormGradeLevel(item.grade_level || selectedGradeLevel);
@@ -316,6 +339,13 @@ export const YearlyPlanScreen: React.FC = () => {
   };
 
   const handleDelete = (item: YearlyPlanItem) => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz yıllık plan silme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     Alert.alert(
       'Planı Sil',
       `"${item.week_number}. Hafta: ${item.subject_topic}" konusunu silmek istiyor musunuz?`,
@@ -456,6 +486,13 @@ export const YearlyPlanScreen: React.FC = () => {
 
   // Bulk Delete Entire Plan for this grade level & course
   const handleClearAllPlans = () => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz yıllık plan silme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     if (!selectedCourseId || plans.length === 0) return;
     const courseObj = courses.find((c) => c.id === selectedCourseId);
     const courseName = courseObj ? courseObj.name : 'Ders';
@@ -518,6 +555,13 @@ export const YearlyPlanScreen: React.FC = () => {
 
   // PDF / Word Document Handlers
   const handleUploadPdf = async () => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz bireysel yıllık plan belgesi (Word/PDF) yükleme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     if (!selectedCourseId) {
       Alert.alert('Uyarı', 'Lütfen önce bir ders seçiniz.');
       return;
@@ -564,6 +608,13 @@ export const YearlyPlanScreen: React.FC = () => {
   };
 
   const handleDeletePdf = () => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz yıllık plan belgesi silme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     if (!pdfDoc || !selectedCourseId) return;
     const isWord =
       pdfDoc.file_name.toLowerCase().endsWith('.docx') ||
@@ -587,6 +638,13 @@ export const YearlyPlanScreen: React.FC = () => {
 
   // Bulk Excel Handlers
   const handleOpenBulkModal = async () => {
+    if (!canUploadPlan) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz bireysel yıllık plan (Excel / Word / AI) yükleme yetkisini kısıtlamıştır. Okulunuzun tanımladığı yıllık planları "Okuldan Planı Çek" butonuyla görüntüleyebilirsiniz.'
+      );
+      return;
+    }
     if (!(await ensureGradesAndClassesDefined('Yıllık plan ekleme'))) return;
     if (!scheduleInfo?.hasSchedule) {
       Alert.alert(
@@ -992,18 +1050,18 @@ export const YearlyPlanScreen: React.FC = () => {
         subtitle="Haftalık konu ve defter takibi"
         showBack
         onBack={() => navigation.goBack()}
-        rightAction={{
+        rightAction={canUploadPlan ? {
           icon: 'add',
           label: 'Ekle',
           onPress: handleOpenAdd,
-        }}
+        } : undefined}
       />
 
       {/* 1. Sınıf Düzeyi Seçicisi */}
       <View style={styles.levelBar}>
         <View style={styles.levelBarHeader}>
           <Text style={styles.levelBarLabel}>Sınıf Düzeyi:</Text>
-          {!isTeacherUser && (
+          {(!isTeacherUser || isIndependentTeacher) && (
             <TouchableOpacity
               style={styles.manageLevelsBtn}
               onPress={() => navigation.navigate('ScheduleManage', { initialTab: 'grades' })}
@@ -1192,6 +1250,29 @@ export const YearlyPlanScreen: React.FC = () => {
             </View>
 
             {/* 4. Hızlı Aksiyon Şeridi (Excel/Word Yükle & Şablon İndir) */}
+            {!canUploadPlan ? (
+              <View style={{
+                backgroundColor: '#FEF2F2',
+                borderWidth: 1,
+                borderColor: '#FECACA',
+                borderRadius: 12,
+                padding: 12,
+                marginBottom: 12,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 10,
+              }}>
+                <Ionicons name="lock-closed" size={20} color="#DC2626" />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#991B1B' }}>
+                    Yıllık Plan Yükleme Yetkisi Okul Yönetimi Tarafından Kısıtlanmıştır
+                  </Text>
+                  <Text style={{ fontSize: 11.5, color: '#B91C1C', marginTop: 2, lineHeight: 16 }}>
+                    Okulunuzun tanımladığı yıllık planları yukarıdaki "Okuldan Planı Çek" butonuyla görüntüleyebilir ve indirebilirsiniz.
+                  </Text>
+                </View>
+              </View>
+            ) : (
             <View style={styles.actionStrip}>
               <TouchableOpacity
                 style={styles.actionStripBtn}
@@ -1210,6 +1291,7 @@ export const YearlyPlanScreen: React.FC = () => {
                 <Text style={styles.actionStripSecondaryBtnText}>Şablon İndir</Text>
               </TouchableOpacity>
             </View>
+            )}
 
             {/* PDF / Word Dosyası Yönetim Çubuğu */}
             <View style={styles.pdfSectionContainer}>

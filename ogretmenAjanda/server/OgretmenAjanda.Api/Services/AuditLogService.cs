@@ -53,15 +53,29 @@ namespace OgretmenAjanda.Api.Services
             DateTime? endDate = null,
             string? device = null
         );
+
+        Task<int> PurgeSchoolLogsAsync(
+            AppDbContext context,
+            Guid schoolId,
+            Guid? userId = null,
+            string? userRole = null,
+            string? actionType = null,
+            string? search = null,
+            DateTime? startDate = null,
+            DateTime? endDate = null,
+            string? device = null
+        );
     }
 
     public class AuditLogService : IAuditLogService
     {
         private static readonly object _fileLock = new object();
         private readonly string _logsDirectory;
+        private readonly IHttpContextAccessor? _httpContextAccessor;
 
-        public AuditLogService()
+        public AuditLogService(IHttpContextAccessor? httpContextAccessor = null)
         {
+            _httpContextAccessor = httpContextAccessor;
             _logsDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
             if (!Directory.Exists(_logsDirectory))
             {
@@ -85,6 +99,31 @@ namespace OgretmenAjanda.Api.Services
         )
         {
             var now = DateTime.UtcNow;
+
+            try
+            {
+                var httpCtx = _httpContextAccessor?.HttpContext;
+                if (httpCtx != null)
+                {
+                    httpCtx.Items["AuditLogged"] = true;
+                    if (string.IsNullOrWhiteSpace(ipAddress))
+                    {
+                        ipAddress = httpCtx.Connection?.RemoteIpAddress?.ToString();
+                    }
+                    if (string.IsNullOrWhiteSpace(detailsJson) && httpCtx.Request != null)
+                    {
+                        var (devType, platDetail) = DetectClientDevice(httpCtx.Request);
+                        detailsJson = System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            method = httpCtx.Request.Method,
+                            path = httpCtx.Request.Path.Value,
+                            device = devType,
+                            platform = platDetail
+                        });
+                    }
+                }
+            }
+            catch { }
 
             // 1. Veritabanına Kaydet
             var log = new AuditLog
@@ -302,15 +341,27 @@ namespace OgretmenAjanda.Api.Services
             // Zaman filtresi (Başlangıç)
             if (startDate.HasValue)
             {
-                var utcStart = startDate.Value.ToUniversalTime();
+                var utcStart = startDate.Value.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(startDate.Value, DateTimeKind.Local).ToUniversalTime()
+                    : startDate.Value.ToUniversalTime();
                 query = query.Where(l => l.Timestamp >= utcStart);
             }
 
-            // Zaman filtresi (Bitiş)
+            // Zaman filtresi (Bitiş - sadece tarih girildiyse gün sonuna kadar, saat varsa o dakikaya kadar)
             if (endDate.HasValue)
             {
-                var utcEnd = endDate.Value.ToUniversalTime().AddDays(1);
-                query = query.Where(l => l.Timestamp < utcEnd);
+                var baseEnd = endDate.Value.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(endDate.Value, DateTimeKind.Local).ToUniversalTime()
+                    : endDate.Value.ToUniversalTime();
+                if (endDate.Value.TimeOfDay == TimeSpan.Zero)
+                {
+                    var utcEnd = baseEnd.AddDays(1);
+                    query = query.Where(l => l.Timestamp < utcEnd);
+                }
+                else
+                {
+                    query = query.Where(l => l.Timestamp <= baseEnd.AddSeconds(59));
+                }
             }
 
             // Metin arama (Kullanıcı adı, isim, açıklama veya detayda)
@@ -777,8 +828,123 @@ namespace OgretmenAjanda.Api.Services
                 "OPTIK_EXAM_SAVED" => "📝 Optik Sınav Tanımlandı / Güncellendi",
                 "OPTIK_EXAM_EVALUATED" => "🎯 Optik Sınav Değerlendirildi",
                 "OPTIK_VISIBILITY_UPDATED" => "👁️ Optik Sınav Görünürlük Ayarları Değiştirildi",
+                "YEAR_TRANSITION" => "🔄 Yıl Sonu Aktarımı Yapıldı",
+                "CREATE" => "➕ Yeni Kayıt / İşlem",
+                "UPDATE" => "✏️ Güncelleme İşlemi",
+                "DELETE" => "🗑️ Silme İşlemi",
                 _ => actionType
             };
+        }
+
+        public async Task<int> PurgeSchoolLogsAsync(
+            AppDbContext context,
+            Guid schoolId,
+            Guid? userId = null,
+            string? userRole = null,
+            string? actionType = null,
+            string? search = null,
+            DateTime? startDate = null,
+            DateTime? endDate = null,
+            string? device = null
+        )
+        {
+            var school = await context.Schools.FindAsync(schoolId);
+            var customerId = school?.CustomerId;
+            var relationId = school?.RelationId;
+            var schoolIdStr = schoolId.ToString();
+
+            var schoolUserIds = await context.Users
+                .Where(u =>
+                    u.SchoolId == schoolId ||
+                    (school != null && u.Id == school.AdminUserId) ||
+                    (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr)) ||
+                    (!u.SchoolId.HasValue && (
+                        (!string.IsNullOrEmpty(customerId) && u.CustomerId == customerId) ||
+                        (!string.IsNullOrEmpty(relationId) && u.RelationId == relationId)
+                    ))
+                )
+                .Select(u => u.Id)
+                .Distinct()
+                .ToListAsync();
+
+            var query = context.AuditLogs.Where(l =>
+                l.SchoolId == schoolId ||
+                (l.SchoolId == null && schoolUserIds.Contains(l.UserId))
+            );
+
+            if (!string.IsNullOrWhiteSpace(device) && device.ToLowerInvariant() != "all")
+            {
+                var dev = device.Trim().ToLowerInvariant();
+                if (dev == "pc")
+                {
+                    query = query.Where(l =>
+                        (l.DetailsJson != null && (l.DetailsJson.Contains("\"device\":\"PC\"") || l.DetailsJson.Contains("\"device\": \"PC\"") || l.DetailsJson.Contains("\"device\":\"pc\""))) ||
+                        (l.Description != null && l.Description.Contains("[PC]"))
+                    );
+                }
+                else if (dev == "mobil" || dev == "mobile")
+                {
+                    query = query.Where(l =>
+                        (l.DetailsJson != null && (l.DetailsJson.Contains("\"device\":\"Mobil\"") || l.DetailsJson.Contains("\"device\": \"Mobil\"") || l.DetailsJson.Contains("\"device\":\"mobil\""))) ||
+                        (l.Description != null && (l.Description.Contains("[Mobil]") || l.Description.Contains("[Mobile]")))
+                    );
+                }
+            }
+
+            if (userId.HasValue && userId.Value != Guid.Empty)
+                query = query.Where(l => l.UserId == userId.Value);
+
+            if (!string.IsNullOrWhiteSpace(userRole) && userRole != "all")
+                query = query.Where(l => l.UserRole.ToLower() == userRole.Trim().ToLower());
+
+            if (!string.IsNullOrWhiteSpace(actionType) && actionType != "all")
+                query = query.Where(l => l.ActionType.ToLower() == actionType.Trim().ToLower());
+
+            if (startDate.HasValue)
+            {
+                var utcStart = startDate.Value.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(startDate.Value, DateTimeKind.Local).ToUniversalTime()
+                    : startDate.Value.ToUniversalTime();
+                query = query.Where(l => l.Timestamp >= utcStart);
+            }
+
+            if (endDate.HasValue)
+            {
+                var baseEnd = endDate.Value.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(endDate.Value, DateTimeKind.Local).ToUniversalTime()
+                    : endDate.Value.ToUniversalTime();
+                if (endDate.Value.TimeOfDay == TimeSpan.Zero)
+                {
+                    var utcEnd = baseEnd.AddDays(1);
+                    query = query.Where(l => l.Timestamp < utcEnd);
+                }
+                else
+                {
+                    query = query.Where(l => l.Timestamp <= baseEnd.AddSeconds(59));
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var s = search.Trim().ToLower();
+                query = query.Where(l =>
+                    (l.Description != null && l.Description.ToLower().Contains(s)) ||
+                    (l.UserName != null && l.UserName.ToLower().Contains(s)) ||
+                    (l.UserFullName != null && l.UserFullName.ToLower().Contains(s)) ||
+                    l.ActionType.ToLower().Contains(s) ||
+                    l.EntityName.ToLower().Contains(s) ||
+                    (l.IpAddress != null && l.IpAddress.ToLower().Contains(s))
+                );
+            }
+
+            var toDelete = await query.ToListAsync();
+            var count = toDelete.Count;
+            if (count > 0)
+            {
+                context.AuditLogs.RemoveRange(toDelete);
+                await context.SaveChangesAsync();
+            }
+            return count;
         }
     }
 }

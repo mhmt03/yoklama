@@ -90,6 +90,8 @@ export interface StudentNote {
   note: string;
   note_date: string; // YYYY-MM-DD HH:mm
   lesson_info?: string | null;
+  is_shared_with_parent?: number | boolean;
+  is_shared_with_student?: number | boolean;
   created_at?: string;
 }
 
@@ -100,6 +102,8 @@ export interface ClassNote {
   note: string;
   note_date: string; // YYYY-MM-DD HH:mm
   lesson_info?: string | null;
+  is_shared_with_parent?: number | boolean;
+  is_shared_with_student?: number | boolean;
   created_at?: string;
 }
 

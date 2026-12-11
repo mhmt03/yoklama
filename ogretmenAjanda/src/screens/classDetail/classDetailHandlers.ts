@@ -32,6 +32,7 @@ import {
 } from '../../database/operations/studentOperations';
 import { getClasses, deleteEntireClassWithAllData } from '../../database/operations/classOperations';
 import { syncClassStudentsFromServer } from '../../services/studentSyncService';
+import { pullClassicExamsFromServer } from '../../database/operations/classicExamOperations';
 import { getActiveSchool } from '../../database/operations/schoolOperations';
 import { getActiveUserRole } from '../../utils/roleService';
 import { getClassCounselorTeacher } from '../../utils/counselorService';
@@ -171,6 +172,14 @@ export function createClassDetailHandlers(ctx: ClassDetailCtx) {
     setDetailStudentIndex,
     setDetailModalVisible,
     setNewNoteText,
+    noteShareParent,
+    setNoteShareParent,
+    noteShareStudent,
+    setNoteShareStudent,
+    editNoteShareParent,
+    setEditNoteShareParent,
+    editNoteShareStudent,
+    setEditNoteShareStudent,
     setLoadingNotes,
     setStudentNotesList,
     setQuickNotesList,
@@ -398,6 +407,17 @@ export function createClassDetailHandlers(ctx: ClassDetailCtx) {
       setLoadingGradebook(true);
       const data = await getFullClassGradebook(classId, term);
       setGradebookData(data);
+
+      // Sunucuda kayıtlı klasik sınavlar varsa sessizce çekip çizelgeyi güncelle
+      getActiveSchool().then(async (actSchool) => {
+        try {
+          const synced = await pullClassicExamsFromServer(actSchool?.id, actSchool?.code || undefined);
+          if (synced > 0) {
+            const refreshed = await getFullClassGradebook(classId, term);
+            setGradebookData(refreshed);
+          }
+        } catch {}
+      }).catch(() => {});
     } catch (e) {
       console.error('Error loading gradebook:', e);
     } finally {
@@ -1208,8 +1228,10 @@ export function createClassDetailHandlers(ctx: ClassDetailCtx) {
       const lessonInfoToSave = activeLesson
         ? `${activeLesson.fullText} (${activeLesson.startTime} - ${activeLesson.endTime})`
         : null;
-      await createNote(detailStudent.id, classId, text, undefined, lessonInfoToSave);
+      await createNote(detailStudent.id, classId, text, undefined, lessonInfoToSave, Boolean(noteShareParent), Boolean(noteShareStudent));
       setNewNoteText('');
+      setNoteShareParent(false);
+      setNoteShareStudent(false);
       const updatedNotes = await getNotesByStudent(detailStudent.id);
       setStudentNotesList(updatedNotes);
       await loadNoteCounts();
@@ -1223,6 +1245,8 @@ export function createClassDetailHandlers(ctx: ClassDetailCtx) {
   const handleOpenEditNote = (n: StudentNote) => {
     setEditingNote(n);
     setEditingNoteText(n.note);
+    setEditNoteShareParent(Boolean(n.is_shared_with_parent));
+    setEditNoteShareStudent(Boolean(n.is_shared_with_student));
     setEditNoteModalVisible(true);
   };
 
@@ -1230,7 +1254,7 @@ export function createClassDetailHandlers(ctx: ClassDetailCtx) {
     if (!editingNote || !editingNoteText.trim() || !detailStudent) return;
     setSavingEditNote(true);
     try {
-      await updateNote(editingNote.id, editingNoteText.trim());
+      await updateNote(editingNote.id, editingNoteText.trim(), undefined, undefined, Boolean(editNoteShareParent), Boolean(editNoteShareStudent));
       setEditNoteModalVisible(false);
       setEditingNote(null);
       setEditingNoteText('');

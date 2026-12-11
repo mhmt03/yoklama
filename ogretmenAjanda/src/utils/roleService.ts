@@ -6,6 +6,56 @@ export type UserRole = 'superadmin' | 'admin' | 'teacher' | 'student' | 'staff' 
 
 export const ROLE_STORAGE_KEY = '@ogretmen_ajanda_active_role';
 
+const ADMIN_PANEL_PERM_KEYS = [
+  'ogretmen.view',
+  'sinif.view',
+  'ders.view',
+  'ogrenci.view',
+  'program.view',
+  'rapor.view',
+  'log.view',
+  'sistem.log_backup',
+  'ayar.yetki_yonetimi',
+  'nobet.view',
+  'optik.view',
+];
+
+/**
+ * Kullanıcının oturumunda Okul Admini / İdareci paneli yetkisi bulunup bulunmadığını döner.
+ */
+export const hasAdminOrStaffCapability = (session: any): boolean => {
+  if (!session) return false;
+  const role = String(session.role || '').toUpperCase();
+  if (['SUPERADMIN', 'ADMIN', 'SCHOOL_ADMIN', 'INSTITUTION_ADMIN', 'STAFF'].includes(role)) {
+    return true;
+  }
+  if (role === 'TEACHER') {
+    let pObj: any = session.permissions;
+    if (!pObj && session.permissionsJson) {
+      try {
+        pObj = JSON.parse(session.permissionsJson);
+      } catch {
+        pObj = null;
+      }
+    }
+    if (pObj && typeof pObj === 'object') {
+      if (pObj.presetName === 'Rehber Öğretmen (PDR)') return true;
+      return ADMIN_PANEL_PERM_KEYS.some((k) => pObj[k] === true);
+    }
+  }
+  return false;
+};
+
+/**
+ * Kullanıcının yönetici paneline geçerken kullanacağı hedef uygulama rolünü döner.
+ */
+export const resolveTargetAdminRole = (session: any): UserRole => {
+  const role = String(session?.role || '').toUpperCase();
+  if (role === 'SUPERADMIN') return 'superadmin';
+  if (['SCHOOL_ADMIN', 'INSTITUTION_ADMIN', 'ADMIN'].includes(role)) return 'admin';
+  return 'staff';
+};
+
 export interface StudentProfileData {
   studentId: number;
   studentNumber: string;

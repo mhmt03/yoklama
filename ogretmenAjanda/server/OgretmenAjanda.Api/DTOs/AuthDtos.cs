@@ -75,12 +75,14 @@ namespace OgretmenAjanda.Api.DTOs
         public Guid? SchoolId { get; set; }
         public string? SchoolCode { get; set; }
         public string? SchoolName { get; set; }
+        public string? SchoolLogoPath { get; set; }
         public string? CustomerId { get; set; } // Müşteri No
         public string? RelationId { get; set; } // İlişki ID
         public string? GeminiApiKey { get; set; }
         public DateTime? LicenseExpiresAt { get; set; }
         public string? AssignedClassesJson { get; set; }
         public string? AssignedLessonsJson { get; set; }
+        public string? PermissionsJson { get; set; }
         public bool IsInstitutionAdmin { get; set; } = false;
         public List<SchoolDto> AffiliatedSchools { get; set; } = new();
     }
@@ -95,6 +97,7 @@ namespace OgretmenAjanda.Api.DTOs
         public string? GeminiApiKey { get; set; }
         public string? GeminiModel { get; set; }
         public int DailyLessonHours { get; set; } = 8;
+        public string? LogoPath { get; set; }
     }
 
     public class CustomerResponse

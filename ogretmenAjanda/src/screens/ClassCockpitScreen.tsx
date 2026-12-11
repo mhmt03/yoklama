@@ -17,6 +17,9 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { Colors } from '../theme/colors';
 import { getStudentsByClass } from '../database/operations/studentOperations';
+import { getClasses } from '../database/operations/classOperations';
+import { getQuickNotes, QuickNoteItem } from '../database/operations/noteOperations';
+import { ClassItem } from '../types';
 import { getDB } from '../database/db';
 
 import { syncAssignmentToServer, syncEvaluationToServer } from '../services/syncService';
@@ -35,13 +38,22 @@ interface StudentCockpitItem {
 }
 
 export function ClassCockpitScreen({ route, navigation }: any) {
-  const { classId, className, lessonName, grade, section } = route.params || {
+  const initialParams = route.params || {
     classId: 1,
     className: '9-A',
     lessonName: 'Fizik',
     grade: '9',
     section: 'A',
   };
+
+  const [activeClassId, setActiveClassId] = useState<number>(initialParams.classId || 1);
+  const [activeClassName, setActiveClassName] = useState<string>(initialParams.className || '9-A');
+  const [activeGrade, setActiveGrade] = useState<string>(initialParams.grade || '');
+  const [activeSection, setActiveSection] = useState<string>(initialParams.section || '');
+  const lessonName = initialParams.lessonName || 'Ders';
+
+  const [availableClasses, setAvailableClasses] = useState<ClassItem[]>([]);
+  const [classPickerVisible, setClassPickerVisible] = useState(false);
 
   const [students, setStudents] = useState<StudentCockpitItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -70,6 +82,8 @@ export function ClassCockpitScreen({ route, navigation }: any) {
   const [selectedStudentForNote, setSelectedStudentForNote] = useState<StudentCockpitItem | null>(null);
   const [noteContent, setNoteContent] = useState('');
   const [shareWithParent, setShareWithParent] = useState(false);
+  const [shareWithStudent, setShareWithStudent] = useState(false);
+  const [quickTags, setQuickTags] = useState<QuickNoteItem[]>([]);
 
   // Dersi Bitir Onay Modalı
   const [finishModalVisible, setFinishModalVisible] = useState(false);
@@ -77,12 +91,18 @@ export function ClassCockpitScreen({ route, navigation }: any) {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    getClasses().then(setAvailableClasses).catch(() => { });
+    getQuickNotes().then(setQuickTags).catch(() => { });
+  }, []);
+
+  useEffect(() => {
     loadClassData();
-  }, [classId]);
+  }, [activeClassId]);
 
   const loadClassData = async () => {
+    setLoading(true);
     try {
-      const rawStudents = await getStudentsByClass(classId);
+      const rawStudents = await getStudentsByClass(activeClassId);
 
       const mapped: StudentCockpitItem[] = rawStudents.map((s: any) => ({
         id: s.id,
@@ -153,19 +173,20 @@ export function ClassCockpitScreen({ route, navigation }: any) {
       const noteDate = new Date().toISOString().split('T')[0];
 
       await db.runAsync(
-        `INSERT INTO student_notes (student_id, class_id, note, note_date, lesson_info, is_shared_with_parent, sync_status) 
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO student_notes (student_id, class_id, note, note_date, lesson_info, is_shared_with_parent, is_shared_with_student, sync_status) 
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         selectedStudentForNote.id,
-        classId,
+        activeClassId,
         noteContent.trim(),
         noteDate,
         lessonName,
         shareWithParent ? 1 : 0,
-        shareWithParent ? 'PENDING_UPDATE' : 'DRAFT'
+        shareWithStudent ? 1 : 0,
+        (shareWithParent || shareWithStudent) ? 'PENDING_UPDATE' : 'DRAFT'
       );
 
-      // Veliye paylaşılmışsa sunucuya da gönder
-      if (shareWithParent) {
+      // Veliye veya öğrenciye paylaşılmışsa sunucuya da gönder
+      if (shareWithParent || shareWithStudent) {
         const session = await getActiveUserSession();
         if (session?.schoolId) {
           syncEvaluationToServer({
@@ -175,7 +196,7 @@ export function ClassCockpitScreen({ route, navigation }: any) {
             type: 'NOTE',
             title: `${lessonName} Dersi Öğretmen Görüşü`,
             content: noteContent.trim(),
-            isSharedWithParent: true,
+            isSharedWithParent: shareWithParent,
           }).catch(console.warn);
         }
       }
@@ -184,6 +205,7 @@ export function ClassCockpitScreen({ route, navigation }: any) {
       setSelectedStudentForNote(null);
       setNoteContent('');
       setShareWithParent(false);
+      setShareWithStudent(false);
     } catch (e: any) {
       Alert.alert('Hata', e.message);
     }
@@ -199,13 +221,13 @@ export function ClassCockpitScreen({ route, navigation }: any) {
         const notDoneStudents = students.filter((s) => s.homework !== 'DONE');
         if (notDoneStudents.length > 0) {
           await syncAssignmentToServer({
-            id: `assign_${classId}_${Date.now()}`,
+            id: `assign_${activeClassId}_${Date.now()}`,
             schoolId: session.schoolId,
             lessonName,
             title: `${lessonName} Günlük Ödev Kontrolü`,
             dueDate: new Date().toISOString(),
-            targetGrade: grade || '',
-            targetSection: section || '',
+            targetGrade: activeGrade || '',
+            targetSection: activeSection || '',
             submissions: students.map((s) => ({
               id: `sub_${s.id}_${Date.now()}`,
               studentId: s.server_id || `std_${s.id}`,
@@ -232,10 +254,19 @@ export function ClassCockpitScreen({ route, navigation }: any) {
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
           <Ionicons name="arrow-back" size={24} color={Colors.text} />
         </TouchableOpacity>
-        <View style={styles.headerTitleContainer}>
+        <TouchableOpacity
+          style={styles.headerTitleContainer}
+          onPress={() => setClassPickerVisible(true)}
+          activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityLabel="Aktif Sınıfı Değiştir"
+        >
           <Text style={styles.headerTitle}>🕹️ Canlı Ders Kokpiti</Text>
-          <Text style={styles.headerSubtitle}>{className} • {lessonName}</Text>
-        </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Text style={styles.headerSubtitle}>{activeClassName} • {lessonName}</Text>
+            <Ionicons name="chevron-down-circle" size={14} color={Colors.primary} />
+          </View>
+        </TouchableOpacity>
         <TouchableOpacity style={styles.finishTopButton} onPress={() => setFinishModalVisible(true)}>
           <Ionicons name="checkmark-done" size={18} color="#fff" />
           <Text style={styles.finishTopText}>Dersi Bitir</Text>
@@ -376,6 +407,37 @@ export function ClassCockpitScreen({ route, navigation }: any) {
               </TouchableOpacity>
             </View>
 
+            {/* Hazır Görüş Şablonları */}
+            {quickTags.length > 0 && (
+              <View style={{ marginBottom: 10 }}>
+                <Text style={{ fontSize: 11, fontWeight: '700', color: Colors.textSecondary, marginBottom: 5 }}>
+                  ⚡ Hazır Görüş Şablonları (Eklemek için dokunun):
+                </Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                    {quickTags.map((tag) => (
+                      <TouchableOpacity
+                        key={tag.id}
+                        onPress={() =>
+                          setNoteContent((prev) => (prev.trim() ? `${prev.trim()} ${tag.text}` : tag.text))
+                        }
+                        style={{
+                          backgroundColor: '#EEF2FF',
+                          borderWidth: 1,
+                          borderColor: '#C7D2FE',
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 14,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, fontWeight: '600', color: '#3730A3' }}>{tag.text}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </ScrollView>
+              </View>
+            )}
+
             <TextInput
               style={styles.noteInput}
               placeholder="Öğrenci hakkındaki gözlem veya notunuzu girin..."
@@ -386,24 +448,117 @@ export function ClassCockpitScreen({ route, navigation }: any) {
               onChangeText={setNoteContent}
             />
 
-            {/* Veli ile Paylaş Kutusu */}
-            <TouchableOpacity
-              style={styles.shareCheckRow}
-              onPress={() => setShareWithParent(!shareWithParent)}
-            >
-              <Ionicons
-                name={shareWithParent ? 'checkbox' : 'square-outline'}
-                size={22}
-                color={shareWithParent ? '#4F46E5' : Colors.textMuted}
-              />
-              <Text style={styles.shareCheckText}>
-                Bu görüşü öğrenci ve veliye gönder (Bildirim olarak iletilir)
-              </Text>
-            </TouchableOpacity>
+            {/* Veli ve Öğrenci Görünürlük Seçenekleri (Varsayılan Kapalı) */}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+              <TouchableOpacity
+                onPress={() => setShareWithParent((v) => !v)}
+                activeOpacity={0.7}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 18,
+                  borderWidth: 1,
+                  borderColor: shareWithParent ? '#4F46E5' : '#CBD5E1',
+                  backgroundColor: shareWithParent ? '#EEF2FF' : '#F8FAFC',
+                }}
+              >
+                <Ionicons
+                  name={shareWithParent ? 'radio-button-on' : 'radio-button-off'}
+                  size={16}
+                  color={shareWithParent ? '#4F46E5' : '#94A3B8'}
+                />
+                <Text style={{ fontSize: 12, fontWeight: '700', color: shareWithParent ? '#3730A3' : '#475569' }}>
+                  Veli Görsün
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setShareWithStudent((v) => !v)}
+                activeOpacity={0.7}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 18,
+                  borderWidth: 1,
+                  borderColor: shareWithStudent ? '#059669' : '#CBD5E1',
+                  backgroundColor: shareWithStudent ? '#ECFDF5' : '#F8FAFC',
+                }}
+              >
+                <Ionicons
+                  name={shareWithStudent ? 'radio-button-on' : 'radio-button-off'}
+                  size={16}
+                  color={shareWithStudent ? '#059669' : '#94A3B8'}
+                />
+                <Text style={{ fontSize: 12, fontWeight: '700', color: shareWithStudent ? '#065F46' : '#475569' }}>
+                  Öğrenci Görsün
+                </Text>
+              </TouchableOpacity>
+            </View>
 
             <TouchableOpacity style={styles.saveNoteBtn} onPress={handleSaveStudentNote}>
               <Text style={styles.saveNoteBtnText}>Görüşü Kaydet</Text>
             </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* AKTİF SINIF DEĞİŞTİRME MODALI */}
+      <Modal visible={classPickerVisible} animationType="fade" transparent onRequestClose={() => setClassPickerVisible(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>🏫 Aktif Sınıfı Değiştir</Text>
+              <TouchableOpacity onPress={() => setClassPickerVisible(false)}>
+                <Ionicons name="close" size={24} color={Colors.text} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={{ maxHeight: 340 }}>
+              {availableClasses.length === 0 ? (
+                <Text style={{ fontSize: 13, color: Colors.textMuted, textAlign: 'center', paddingVertical: 16 }}>
+                  Kayıtlı sınıf bulunamadı.
+                </Text>
+              ) : (
+                availableClasses.map((cls) => {
+                  const isSel = cls.id === activeClassId;
+                  return (
+                    <TouchableOpacity
+                      key={cls.id}
+                      onPress={() => {
+                        const parts = (cls.name || '').split(/[-/]/);
+                        setActiveClassId(cls.id);
+                        setActiveClassName(cls.name);
+                        setActiveGrade(parts[0]?.trim() || '');
+                        setActiveSection(parts[1]?.trim() || '');
+                        setClassPickerVisible(false);
+                      }}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        paddingHorizontal: 12,
+                        paddingVertical: 11,
+                        borderRadius: 10,
+                        backgroundColor: isSel ? '#EEF2FF' : '#F8FAFC',
+                        borderWidth: 1,
+                        borderColor: isSel ? '#4F46E5' : '#E2E8F0',
+                        marginBottom: 8,
+                      }}
+                    >
+                      <Text style={{ fontSize: 14, fontWeight: '700', color: isSel ? '#3730A3' : '#1E293B' }}>
+                        {cls.name}
+                      </Text>
+                      {isSel && <Ionicons name="checkmark-circle" size={18} color="#4F46E5" />}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -420,7 +575,7 @@ export function ClassCockpitScreen({ route, navigation }: any) {
             </View>
 
             <Text style={styles.finishDesc}>
-              {className} sınıfı {lessonName} dersine ait yoklama ve ödev kontrolleri yerel hafızaya kaydedilecektir.
+              {activeClassName} sınıfı {lessonName} dersine ait yoklama ve ödev kontrolleri yerel hafızaya kaydedilecektir.
             </Text>
 
             {/* Onay Kutusu: Veliye Bildirim Gönder */}

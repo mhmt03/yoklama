@@ -52,12 +52,18 @@ import { pickSchedulePhoto, cropAndRotateSchedulePhoto } from '../utils/photoSer
 
 import { getActiveSchool, School } from '../database/operations/schoolOperations';
 import { getActiveUserRole } from '../utils/roleService';
-import { apiRequest } from '../services/apiClient';
+import { apiRequest, getActiveUserSession } from '../services/apiClient';
+import { resolveTeacherEffectivePermissions } from '../utils/permissionCatalog';
 
 import { ensureGradesAndClassesDefined } from '../utils/setupChecks';
 import { useDrawer } from '../context/DrawerContext';
 import { syncScheduleFromSchool } from '../services/scheduleSyncService';
 import { getOpaqueTint } from '../context/SchoolThemeContext';
+import {
+  fetchMyDutyDays,
+  loadCachedMyDutyDays,
+  MyDutyDayItem,
+} from '../services/dutySubstitutionService';
 
 export const ScheduleScreen: React.FC = () => {
   const navigation = useNavigation<any>();
@@ -74,7 +80,10 @@ export const ScheduleScreen: React.FC = () => {
   const [courses, setCourses] = useState<CourseName[]>([]);
   const [activeSchool, setActiveSchool] = useState<School | null>(null);
   const [isTeacher, setIsTeacher] = useState(false);
+  const [isIndependentTeacher, setIsIndependentTeacher] = useState(false);
+  const [canUploadSchedule, setCanUploadSchedule] = useState(true);
   const [syncingSchedule, setSyncingSchedule] = useState(false);
+  const [myDutyDays, setMyDutyDays] = useState<MyDutyDayItem[]>([]);
 
   // Schedule Photo State
   const [photoMenuVisible, setPhotoMenuVisible] = useState(false);
@@ -136,6 +145,11 @@ export const ScheduleScreen: React.FC = () => {
         getActiveUserRole(),
       ]);
       setIsTeacher(userRole === 'teacher');
+      const session = await getActiveUserSession();
+      const isTeach = userRole === 'teacher' || (session?.role || '').toLowerCase() === 'teacher';
+      const { isIndependent, permissions } = resolveTeacherEffectivePermissions(session, activeSch);
+      setIsIndependentTeacher(isIndependent);
+      setCanUploadSchedule(!isTeach || isIndependent || permissions['bireysel_program.upload'] !== false || permissions['program.manage'] === true);
       setSlots(daySlots);
       setClasses(cls);
       setCourses(crs);
@@ -143,6 +157,12 @@ export const ScheduleScreen: React.FC = () => {
       setDaySchedule(currentDayItems);
       setSchedulePhotoUriState(savedPhoto);
       setActiveSchool(activeSch);
+
+      const cachedDuties = await loadCachedMyDutyDays();
+      if (cachedDuties.length > 0) setMyDutyDays(cachedDuties);
+      const tName = session?.fullName || session?.username || '';
+      const serverDuties = await fetchMyDutyDays(tName || undefined, session?.schoolId);
+      if (serverDuties !== null) setMyDutyDays(serverDuties);
     } catch (e) {
       console.error(e);
     }
@@ -171,6 +191,13 @@ export const ScheduleScreen: React.FC = () => {
   }, [schedulePhotoUri]);
 
   const handleOpenSlotModal = (slot: DaySlotInfo) => {
+    if (!canUploadSchedule) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz bireysel ders programı değiştirme yetkisini kısıtlamıştır. Haftalık programınızı üstteki "Okuldan Çek" butonuyla güncelleyebilirsiniz.'
+      );
+      return;
+    }
     setActiveSlot(slot);
     const existing = daySchedule.find((item) => item.slot_id === slot.id);
     setSelectedClassId(existing?.class_id || null);
@@ -291,6 +318,13 @@ export const ScheduleScreen: React.FC = () => {
   };
 
   const handleClearEntireSchedule = () => {
+    if (!canUploadSchedule) {
+      Alert.alert(
+        'Yetki Kısıtlaması 🔒',
+        'Okul yönetiminiz ders programı silme ve değiştirme yetkisini kısıtlamıştır.'
+      );
+      return;
+    }
     Alert.alert(
       'Haftalık Ders Programını Temizle',
       'Haftalık programdaki tüm gün ve saatlere ait şube ve ders atamaları tamamen silinecektir.\n\nBu işlemi onaylıyor musunuz?',
@@ -662,12 +696,18 @@ export const ScheduleScreen: React.FC = () => {
           >
             <Ionicons name="menu" size={25} color={activeSchool?.color || Colors.primary} />
           </TouchableOpacity>
-          <View style={{ flex: 1 }}>
+          <TouchableOpacity
+            style={{ flex: 1 }}
+            onPress={() => navigation.navigate('HomeTab')}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Ana Sayfaya Dön"
+          >
             <Text style={styles.headerTitle}>Haftalık Ders Programı</Text>
             <Text style={styles.headerSub}>
               {activeSchool?.name ? `${activeSchool.name} • Ders Programı` : 'Şube ve ders saatleri yönetimi (7 Gün)'}
             </Text>
-          </View>
+          </TouchableOpacity>
         </View>
 
         <View style={styles.headerActionsBar}>
@@ -690,7 +730,16 @@ export const ScheduleScreen: React.FC = () => {
 
           <TouchableOpacity
             style={styles.photoHeaderBtn}
-            onPress={() => setPhotoMenuVisible(true)}
+            onPress={() => {
+              if (!canUploadSchedule) {
+                Alert.alert(
+                  'Yetki Kısıtlaması 🔒',
+                  'Okul yönetiminiz fotoğraftan ders programı yükleme yetkisini kısıtlamıştır. Programınızı "Okuldan Çek" butonuyla güncelleyebilirsiniz.'
+                );
+                return;
+              }
+              setPhotoMenuVisible(true);
+            }}
             activeOpacity={0.8}
             accessibilityLabel="Fotoğraftan Yükle"
           >
@@ -705,7 +754,7 @@ export const ScheduleScreen: React.FC = () => {
           </TouchableOpacity>
 
           <View style={styles.headerIconButtonsGroup}>
-            {!isTeacher && (
+            {(!isTeacher || isIndependentTeacher) && (
             <TouchableOpacity
               style={styles.actionBtnIcon}
               onPress={() => navigation.navigate('ScheduleManage', { initialTab: 'slots', initialDay: selectedDay })}
@@ -789,6 +838,34 @@ export const ScheduleScreen: React.FC = () => {
         </ScrollView>
       </View>
 
+      {(() => {
+        const dayDuties = myDutyDays.filter((d) => Number(d.dayOfWeek) === selectedDay);
+        if (dayDuties.length === 0) return null;
+        const places = Array.from(new Set(dayDuties.map((d) => (d.dutyPlace || '').trim()).filter(Boolean))).join(', ');
+        return (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              marginHorizontal: 16,
+              marginTop: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: '#FEF2F2',
+              borderWidth: 1,
+              borderColor: '#FCA5A5',
+            }}
+          >
+            <Ionicons name="shield-checkmark" size={14} color="#DC2626" />
+            <Text style={{ fontSize: 12, fontWeight: '800', color: '#DC2626' }}>
+              Nöbet Günü{places ? ` • ${places}` : ''}
+            </Text>
+          </View>
+        );
+      })()}
+
       {/* Custom Day Info Banner */}
       {isCurrentDayCustom && (
         <View style={styles.customBanner}>
@@ -811,6 +888,25 @@ export const ScheduleScreen: React.FC = () => {
       )}
 
       {/* Lesson Slots List for Day */}
+      {!canUploadSchedule && (
+        <View style={{
+          backgroundColor: '#FEF2F2',
+          borderWidth: 1,
+          borderColor: '#FECACA',
+          marginHorizontal: 14,
+          marginTop: 8,
+          borderRadius: 10,
+          padding: 10,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+        }}>
+          <Ionicons name="lock-closed" size={18} color="#DC2626" />
+          <Text style={{ flex: 1, fontSize: 11.5, color: '#991B1B', fontWeight: '700', lineHeight: 16 }}>
+            Okul yönetiminiz bireysel ders programı yükleme ve değiştirme yetkisini kısıtlamıştır. Programınızı "Okuldan Çek" butonuyla güncelleyebilirsiniz.
+          </Text>
+        </View>
+      )}
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {slots.length === 0 ? (
           <Card style={styles.emptySlotsCard}>
@@ -822,7 +918,7 @@ export const ScheduleScreen: React.FC = () => {
                 onPress={handleSyncScheduleFromSchool}
                 loading={syncingSchedule}
               />
-              {!isTeacher && (
+              {(!isTeacher || isIndependentTeacher) && (
               <Button
                 title="Saatleri Tanımla"
                 size="sm"
@@ -1175,6 +1271,7 @@ export const ScheduleScreen: React.FC = () => {
               ) : null}
 
               {/* Option 5: Yapay Zeka (Gemini API) Ayarları */}
+              {(!isTeacher || isIndependentTeacher) && (
               <TouchableOpacity
                 style={styles.photoOptionCard}
                 onPress={handleOpenApiKeySettings}
@@ -1196,9 +1293,10 @@ export const ScheduleScreen: React.FC = () => {
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
               </TouchableOpacity>
+              )}
 
               {/* Option 6: Ders Programını Düzenle & Saatleri Yönet */}
-              {!isTeacher && (
+              {(!isTeacher || isIndependentTeacher) && (
 <TouchableOpacity
                 style={styles.photoOptionCard}
                 onPress={() => {

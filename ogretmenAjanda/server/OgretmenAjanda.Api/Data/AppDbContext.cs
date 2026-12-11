@@ -11,6 +11,8 @@ namespace OgretmenAjanda.Api.Data
 
         public DbSet<Institution> Institutions => Set<Institution>();
         public DbSet<School> Schools => Set<School>();
+        public DbSet<AcademicYear> AcademicYears => Set<AcademicYear>();
+        public DbSet<StudentEnrollment> StudentEnrollments => Set<StudentEnrollment>();
         public DbSet<User> Users => Set<User>();
         public DbSet<Student> Students => Set<Student>();
         public DbSet<Assignment> Assignments => Set<Assignment>();
@@ -37,6 +39,8 @@ namespace OgretmenAjanda.Api.Data
         public DbSet<OptikSinavSonucKazanim> OptikSinavSonucKazanimlari => Set<OptikSinavSonucKazanim>();
         public DbSet<ClassAttendanceDefinition> ClassAttendanceDefinitions => Set<ClassAttendanceDefinition>();
         public DbSet<DailyClassAttendance> DailyClassAttendances => Set<DailyClassAttendance>();
+        public DbSet<ClassicExamConfigEntity> ClassicExamConfigs => Set<ClassicExamConfigEntity>();
+        public DbSet<ClassicExamScoreEntity> ClassicExamScores => Set<ClassicExamScoreEntity>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -117,6 +121,84 @@ namespace OgretmenAjanda.Api.Data
 
             modelBuilder.Entity<OptikSinavSonucKazanim>()
                 .HasIndex(k => new { k.OptikSinavId, k.OgrenciNo });
+
+            modelBuilder.Entity<ClassicExamConfigEntity>()
+                .HasIndex(c => new { c.TeacherId, c.ClassName, c.CourseName, c.ExamTitle });
+
+            modelBuilder.Entity<ClassicExamConfigEntity>()
+                .HasMany(c => c.Scores)
+                .WithOne()
+                .HasForeignKey(s => s.ClassicExamConfigId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<ClassicExamScoreEntity>()
+                .HasIndex(s => new { s.ClassicExamConfigId, s.StudentNumber });
+
+            // Eğitim Öğretim Yılı & Mezuniyet İndeksleri
+            modelBuilder.Entity<AcademicYear>()
+                .HasIndex(a => new { a.SchoolId, a.Code })
+                .IsUnique();
+
+            modelBuilder.Entity<StudentEnrollment>()
+                .HasIndex(e => new { e.SchoolId, e.AcademicYear, e.StudentId })
+                .IsUnique();
+
+            modelBuilder.Entity<StudentEnrollment>()
+                .HasIndex(e => new { e.SchoolId, e.AcademicYear, e.Grade, e.Section });
+
+            modelBuilder.Entity<Student>()
+                .HasIndex(s => new { s.SchoolId, s.Status });
+
+            modelBuilder.Entity<Student>()
+                .HasIndex(s => new { s.SchoolId, s.GraduationYear });
+
+            modelBuilder.Entity<SchoolClass>()
+                .HasIndex(c => new { c.SchoolId, c.AcademicYear });
+
+            modelBuilder.Entity<ScheduleItem>()
+                .HasIndex(s => new { s.SchoolId, s.AcademicYear });
+
+            modelBuilder.Entity<TeacherDuty>()
+                .HasIndex(d => new { d.SchoolId, d.AcademicYear });
+
+            modelBuilder.Entity<OptikSinav>()
+                .HasIndex(o => new { o.SchoolId, o.AcademicYear });
+        }
+
+        public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        {
+            var addedWithAcademicYear = ChangeTracker.Entries()
+                .Where(e => e.State == EntityState.Added && e.Metadata.FindProperty("AcademicYear") != null)
+                .ToList();
+
+            if (addedWithAcademicYear.Count > 0)
+            {
+                var schoolYearCache = new Dictionary<Guid, string>();
+                foreach (var entry in addedWithAcademicYear)
+                {
+                    var currentVal = entry.Property("AcademicYear").CurrentValue as string;
+                    if (!string.IsNullOrWhiteSpace(currentVal)) continue;
+
+                    string resolvedYear = "2026-2027";
+                    var schoolProp = entry.Metadata.FindProperty("SchoolId");
+                    if (schoolProp != null && entry.Property("SchoolId").CurrentValue is Guid sid && sid != Guid.Empty)
+                    {
+                        if (!schoolYearCache.TryGetValue(sid, out var cached))
+                        {
+                            cached = await Schools.AsNoTracking()
+                                .Where(s => s.Id == sid)
+                                .Select(s => s.ActiveAcademicYear)
+                                .FirstOrDefaultAsync(cancellationToken) ?? "2026-2027";
+                            schoolYearCache[sid] = string.IsNullOrWhiteSpace(cached) ? "2026-2027" : cached;
+                        }
+                        resolvedYear = schoolYearCache[sid];
+                    }
+
+                    entry.Property("AcademicYear").CurrentValue = resolvedYear;
+                }
+            }
+
+            return await base.SaveChangesAsync(cancellationToken);
         }
     }
 }

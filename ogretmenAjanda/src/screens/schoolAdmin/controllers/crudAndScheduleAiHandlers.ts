@@ -63,6 +63,8 @@ import {
   GeminiUsageStats,
 } from '../../../utils/geminiScheduleService';
 import { extractPhotosFromPdf, PdfExtractedStudentPhoto } from '../../../utils/pdfPhotoExtractor';
+import { extractPhotosFromDocx } from '../../../utils/docxPhotoExtractor';
+import { extractPhotosFromExcel } from '../../../utils/excelPhotoExtractor';
 import {
   SchoolSnapshotData,
   saveSchoolSnapshotToStorage,
@@ -134,10 +136,14 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
     setStudentLocalNotes,
     setStudentLocalGrades,
     setStudentLocalQuizzes,
+    setStudentClassicExams,
+    setClassClassicExams,
+    setLoadingClassClassicExams,
     cachedPdfPhotos,
     setSingleStudentPdfTarget,
     setSingleStudentPdfSearch,
     setSingleStudentPdfModalVisible,
+    setSingleStudentSourceModalVisible,
     setCachedPdfAsset,
     setCachedPdfPhotos,
     singleStudentPdfTarget,
@@ -723,9 +729,11 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
     setStudentLocalNotes([]);
     setStudentLocalGrades(null);
     setStudentLocalQuizzes([]);
+    setStudentClassicExams([]);
 
+    let serverClassicLoaded = false;
     try {
-      // 1. Sunucudan Öğrenci Akışı (Görüşler, Öğretmen değerlendirmeleri, Quizler)
+      // 1. Sunucudan Öğrenci Akışı (Görüşler, Öğretmen değerlendirmeleri, Quizler, Klasik Yazılılar)
       try {
         const feedRes = await apiRequest<any>(`sync/student-feed?studentId=${student.id}&role=ADMIN`);
         if (feedRes.success && feedRes.data) {
@@ -734,6 +742,10 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
           }
           if (Array.isArray(feedRes.data.assignments)) {
             setStudentAssignments(feedRes.data.assignments);
+          }
+          if (Array.isArray(feedRes.data.classicExams)) {
+            setStudentClassicExams(feedRes.data.classicExams);
+            serverClassicLoaded = feedRes.data.classicExams.length > 0;
           }
         }
       } catch (err) {
@@ -786,6 +798,26 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
               localStdId
             );
             setStudentLocalQuizzes(quizzes || []);
+
+            if (!serverClassicLoaded) {
+              try {
+                const localClassics = await db.getAllAsync<any>(
+                  `SELECT cfg.id, cfg.course_name as courseName, cfg.exam_title as examTitle,
+                          cfg.term, cfg.exam_type as examType, cfg.question_count as questionCount,
+                          cfg.question_max_scores as questionMaxScoresJson,
+                          sc.scores_json as scoresJson, sc.total_score as totalScore,
+                          sc.updated_at as updatedAt
+                   FROM classic_exam_scores sc
+                   JOIN classic_exam_configs cfg ON cfg.id = sc.exam_config_id
+                   WHERE sc.student_id = ?
+                   ORDER BY sc.updated_at DESC`,
+                  localStdId
+                );
+                if (Array.isArray(localClassics) && localClassics.length > 0) {
+                  setStudentClassicExams(localClassics);
+                }
+              } catch {}
+            }
           }
         } catch (sqliteErr) {
           // console.warn('[Admin Öğrenci Detay] SQLite verisi sorgulanamadı:', sqliteErr);
@@ -920,30 +952,152 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
   };
 
   const handlePickAndUploadPhoto = async (student: any) => {
-    const options: any[] = [
-      { text: 'Vazgeç', style: 'cancel' },
-      {
-        text: '📷 Kamera ile Çek',
-        onPress: () => processPhotoUpload(student, 'camera'),
-      },
-      {
-        text: '🖼️ Galeriden Seç',
-        onPress: () => processPhotoUpload(student, 'gallery'),
-      },
-    ];
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
+    setSingleStudentPdfTarget(student);
+    setSingleStudentSourceModalVisible(true);
+  };
 
-    options.push({
-      text: cachedPdfPhotos.length > 0
-        ? `📄 PDF Albümünden Seç (${cachedPdfPhotos.length} Fotoğraf)`
-        : '📄 PDF Dosyasından Seç',
-      onPress: () => handleOpenPdfPickerForStudent(student),
-    });
+  const extractPhotosFromPickedAsset = async (
+    asset: DocumentPicker.DocumentPickerAsset,
+    preferredKind: 'pdf' | 'word' | 'excel' | 'any'
+  ) => {
+    const fileName = String(asset.name || asset.uri || '').toLowerCase();
+    const mime = String(asset.mimeType || '').toLowerCase();
 
-    Alert.alert(
-      'Öğrenci Fotoğrafı',
-      `${student.fullName} için fotoğraf kaynağını seçin:`,
-      options
-    );
+    const isWord =
+      preferredKind === 'word' ||
+      fileName.endsWith('.docx') ||
+      mime.includes('wordprocessingml');
+    const isExcel =
+      preferredKind === 'excel' ||
+      fileName.endsWith('.xlsx') ||
+      fileName.endsWith('.xlsm') ||
+      mime.includes('spreadsheetml') ||
+      mime.includes('ms-excel');
+
+    if (isWord) {
+      return await extractPhotosFromDocx(students, asset);
+    }
+    if (isExcel) {
+      return await extractPhotosFromExcel(students, asset);
+    }
+    return await extractPhotosFromPdf(students, asset);
+  };
+
+  const handlePickSingleImageFile = async (student: any) => {
+    if (!student || !selectedSchool) return;
+    try {
+      const pick = await DocumentPicker.getDocumentAsync({
+        type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/*'],
+        copyToCacheDirectory: true,
+      });
+      if (pick.canceled || !pick.assets?.length) return;
+
+      const asset = pick.assets[0];
+      setSingleStudentSourceModalVisible(false);
+      setPhotoUploadingId(student.id);
+
+      const manip = await manipulateAsync(
+        asset.uri,
+        [{ resize: { width: 300, height: 300 } }],
+        { compress: 0.7, format: SaveFormat.JPEG, base64: true }
+      );
+
+      if (!manip.base64) {
+        Alert.alert('Hata', 'Seçilen resim işlenemedi.');
+        return;
+      }
+
+      const uploadRes = await apiRequest<any>('uploads/student-photo-base64', 'POST', {
+        schoolCode: selectedSchool.code,
+        studentNumber: student.studentNumber,
+        base64Data: manip.base64,
+      });
+
+      if (uploadRes.success && uploadRes.data?.photoPath) {
+        const newPath = uploadRes.data.photoPath;
+        const putRes = await apiRequest(`sync/students/${student.id}/photo`, 'PUT', {
+          photoPath: newPath,
+        });
+        if (!putRes.success) {
+          Alert.alert('Hata', putRes.error || 'Öğrenci fotoğraf kaydı güncellenemedi.');
+          return;
+        }
+        const updatedStudents = (students || []).map((st: any) =>
+          st.id === student.id ? { ...st, photoPath: newPath } : st
+        );
+        setStudents(updatedStudents);
+        setSelectedAdminStudent((prev: any) =>
+          prev && prev.id === student.id ? { ...prev, photoPath: newPath } : prev
+        );
+        patchLocalSchoolSnapshot(selectedSchool.id, { students: updatedStudents });
+        Alert.alert('Başarılı 📸', `${student.fullName} öğrencisinin fotoğrafı güncellendi.`);
+        if (selectedSchool) loadStudents(selectedSchool.id);
+      } else {
+        Alert.alert('Hata', uploadRes.error || 'Fotoğraf sunucuya kaydedilemedi.');
+      }
+    } catch (e: any) {
+      Alert.alert('Hata', e?.message || 'Resim dosyası yüklenemedi.');
+    } finally {
+      setPhotoUploadingId(null);
+    }
+  };
+
+  const handlePickDocumentAlbumForStudent = async (
+    student: any,
+    kind: 'pdf' | 'word' | 'excel' | 'any'
+  ) => {
+    setSingleStudentPdfTarget(student);
+    setSingleStudentPdfSearch('');
+
+    const typeMap: Record<'pdf' | 'word' | 'excel' | 'any', string[]> = {
+      pdf: ['application/pdf'],
+      word: [
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.docx',
+      ],
+      excel: [
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.ms-excel',
+        '.xlsx',
+        '.xlsm',
+      ],
+      any: [
+        'application/pdf',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        '.pdf',
+        '.docx',
+        '.xlsx',
+      ],
+    };
+
+    try {
+      const pick = await DocumentPicker.getDocumentAsync({
+        type: typeMap[kind],
+        copyToCacheDirectory: true,
+      });
+      if (pick.canceled || !pick.assets?.length) return;
+
+      const asset = pick.assets[0];
+      setSingleStudentSourceModalVisible(false);
+      setCachedPdfAsset(asset);
+      const res = await extractPhotosFromPickedAsset(asset, kind);
+      if (res.success && res.extractedPhotos.length > 0) {
+        setCachedPdfPhotos(res.extractedPhotos);
+        setSingleStudentPdfModalVisible(true);
+      } else {
+        Alert.alert(
+          'Fotoğraf Bulunamadı',
+          res.error || 'Seçilen dosyada öğrenci fotoğrafı tespit edilemedi.'
+        );
+      }
+    } catch (e: any) {
+      Alert.alert('Hata', e?.message || 'Dosya okunamadı.');
+    }
   };
 
   const handleOpenPdfPickerForStudent = async (student: any) => {
@@ -953,51 +1107,35 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
     if (cachedPdfPhotos.length > 0) {
       setSingleStudentPdfModalVisible(true);
     } else {
-      Alert.alert(
-        'PDF Belgesi Seçin',
-        'Öğrenci fotoğraflarını içeren e-Okul veya sınıf listesi PDF belgesini seçiniz.',
-        [
-          { text: 'Vazgeç', style: 'cancel' },
-          {
-            text: 'PDF Seç & Tara',
-            onPress: async () => {
-              try {
-                const pick = await DocumentPicker.getDocumentAsync({ type: ['application/pdf'], copyToCacheDirectory: true });
-                if (pick.canceled || !pick.assets?.length) return;
-                const asset = pick.assets[0];
-                setCachedPdfAsset(asset);
-                const res = await extractPhotosFromPdf(students, asset);
-                if (res.success && res.extractedPhotos.length > 0) {
-                  setCachedPdfPhotos(res.extractedPhotos);
-                  setSingleStudentPdfModalVisible(true);
-                } else {
-                  Alert.alert('Fotoğraf Bulunamadı', 'Seçilen PDF belgesinde vesikalık fotoğraf tespit edilemedi.');
-                }
-              } catch (e: any) {
-                Alert.alert('Hata', e.message || 'PDF okunamadı.');
-              }
-            },
-          },
-        ]
-      );
+      await handlePickDocumentAlbumForStudent(student, 'pdf');
     }
   };
 
   const handlePickNewPdfForSingleStudent = async () => {
     try {
-      const pick = await DocumentPicker.getDocumentAsync({ type: ['application/pdf'], copyToCacheDirectory: true });
+      const pick = await DocumentPicker.getDocumentAsync({
+        type: [
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          '.pdf',
+          '.docx',
+          '.xlsx',
+        ],
+        copyToCacheDirectory: true,
+      });
       if (pick.canceled || !pick.assets?.length) return;
       const asset = pick.assets[0];
       setCachedPdfAsset(asset);
-      const res = await extractPhotosFromPdf(students, asset);
+      const res = await extractPhotosFromPickedAsset(asset, 'any');
       if (res.success && res.extractedPhotos.length > 0) {
         setCachedPdfPhotos(res.extractedPhotos);
-        Alert.alert('PDF Güncellendi', `Yeni PDF'ten ${res.extractedPhotos.length} fotoğraf albüme yüklendi.`);
+        Alert.alert('Albüm Güncellendi', `Seçilen dosyadan ${res.extractedPhotos.length} fotoğraf albüme yüklendi.`);
       } else {
-        Alert.alert('Fotoğraf Bulunamadı', 'Seçilen PDF belgesinde vesikalık fotoğraf tespit edilemedi.');
+        Alert.alert('Fotoğraf Bulunamadı', res.error || 'Seçilen dosyada fotoğraf tespit edilemedi.');
       }
     } catch (e: any) {
-      Alert.alert('Hata', e.message || 'PDF okunamadı.');
+      Alert.alert('Hata', e?.message || 'Dosya okunamadı.');
     }
   };
 
@@ -1023,11 +1161,24 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
       });
 
       if (uploadRes.success && uploadRes.data?.photoPath) {
-        await apiRequest(`sync/students/${singleStudentPdfTarget.id}/photo`, 'PUT', {
-          photoPath: uploadRes.data.photoPath,
+        const newPath = uploadRes.data.photoPath;
+        const putRes = await apiRequest(`sync/students/${singleStudentPdfTarget.id}/photo`, 'PUT', {
+          photoPath: newPath,
         });
+        if (!putRes.success) {
+          Alert.alert('Hata', putRes.error || 'Öğrenci fotoğraf kaydı güncellenemedi.');
+          return;
+        }
+        const updatedStudents = (students || []).map((st: any) =>
+          st.id === singleStudentPdfTarget.id ? { ...st, photoPath: newPath } : st
+        );
+        setStudents(updatedStudents);
+        setSelectedAdminStudent((prev: any) =>
+          prev && prev.id === singleStudentPdfTarget.id ? { ...prev, photoPath: newPath } : prev
+        );
+        patchLocalSchoolSnapshot(selectedSchool.id, { students: updatedStudents });
 
-        Alert.alert('Başarılı 📸', `${singleStudentPdfTarget.fullName} öğrencisine fotoğraf PDF albümünden başarıyla atandı.`);
+        Alert.alert('Başarılı 📸', `${singleStudentPdfTarget.fullName} öğrencisine fotoğraf başarıyla atandı.`);
         setSingleStudentPdfModalVisible(false);
         setSingleStudentPdfTarget(null);
         if (selectedSchool) loadStudents(selectedSchool.id);
@@ -1042,6 +1193,10 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
   };
 
   const processPhotoUpload = async (student: any, source: 'camera' | 'gallery') => {
+    if (Platform.OS !== 'web') {
+      Alert.alert('Bilgi', 'Fotoğraf yükleme işlemleri yalnızca Web paneli üzerinden yapılmaktadır.');
+      return;
+    }
     try {
       const picked = await pickSinglePhotoFromSource(source);
       if (!picked) return;
@@ -1741,7 +1896,33 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
     setAdminCredentialsModalVisible(true);
   };
 
+  const handleLoadClassClassicExams = async (cls: any) => {
+    const className = cls?.className || (cls?.grade && cls?.section ? `${cls.grade}-${cls.section}` : '');
+    if (!className) {
+      setClassClassicExams([]);
+      return;
+    }
+    setLoadingClassClassicExams(true);
+    try {
+      const params = new URLSearchParams();
+      params.append('schoolAll', 'true');
+      if (selectedSchool?.code) params.append('schoolCode', selectedSchool.code);
+      params.append('className', className);
+      const res = await apiRequest<any[]>(`sync/classic-exams?${params.toString()}`, 'GET');
+      if (res.success && Array.isArray(res.data)) {
+        setClassClassicExams(res.data);
+      } else {
+        setClassClassicExams([]);
+      }
+    } catch {
+      setClassClassicExams([]);
+    } finally {
+      setLoadingClassClassicExams(false);
+    }
+  };
+
   return {
+    handleLoadClassClassicExams,
     handleCopyTeacherCredentials,
     handleCreateClass,
     handleDeleteClass,
@@ -1761,6 +1942,8 @@ export function createCrudAndScheduleAiHandlers(ctx: SchoolAdminCtx) {
     handleSendMessageToParent,
     handleSendMessageToStudent,
     handlePickAndUploadPhoto,
+    handlePickSingleImageFile,
+    handlePickDocumentAlbumForStudent,
     handleOpenPdfPickerForStudent,
     handlePickNewPdfForSingleStudent,
     handleSelectPdfPhotoForStudent,

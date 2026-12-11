@@ -16,7 +16,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../theme/colors';
-import { apiRequest } from '../services/apiClient';
+import { apiRequest, getActiveUserSession, saveAuthToken } from '../services/apiClient';
 import { BackupModuleView } from '../components/BackupModuleView';
 
 interface SchoolItem {
@@ -32,6 +32,8 @@ interface SchoolItem {
   dailyLessonHours?: number;
   teacherCount: number;
   studentCount: number;
+  adminCount?: number;
+  canUseMgtest?: boolean;
 }
 
 interface InstitutionItem {
@@ -118,6 +120,48 @@ export function SuperAdminScreen({ navigation }: any) {
   const [loadingDetailsId, setLoadingDetailsId] = useState<string | null>(null);
   const [instSubTab, setInstSubTab] = useState<'schools' | 'teachers' | 'students' | 'logs'>('schools');
   const [showAdminPassMap, setShowAdminPassMap] = useState<Record<string, boolean>>({});
+  const [selectedSuperStudentIds, setSelectedSuperStudentIds] = useState<string[]>([]);
+  const [clearingSuperInboxes, setClearingSuperInboxes] = useState(false);
+
+  const handleClearSuperStudentInboxes = (studentIdsToClear: string[], label: string) => {
+    if (!studentIdsToClear || studentIdsToClear.length === 0) return;
+    const title = '🧹 Öğrenci Mesaj Kutularını Temizle';
+    const desc = `${label} mesaj kutusundaki tüm mesaj ve duyuruları temizlemek istediğinize emin misiniz?`;
+
+    const runClear = async () => {
+      setClearingSuperInboxes(true);
+      try {
+        const res = await apiRequest<any>('messages/clear-student-inboxes', 'POST', {
+          clearAllStudents: false,
+          studentIds: studentIdsToClear,
+        });
+        if (res.success) {
+          const msg = res.data?.message || 'Seçilen öğrencilerin mesaj kutuları temizlendi.';
+          if (Platform.OS === 'web' && typeof window !== 'undefined') {
+            window.alert(msg);
+          } else {
+            Alert.alert('Başarılı ✅', msg);
+          }
+          setSelectedSuperStudentIds([]);
+        } else {
+          Alert.alert('Hata', res.error || 'İşlem başarısız oldu.');
+        }
+      } catch (e: any) {
+        Alert.alert('Hata', e?.message || 'Sunucu hatası.');
+      } finally {
+        setClearingSuperInboxes(false);
+      }
+    };
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm(`${title}\n\n${desc}`)) runClear();
+    } else {
+      Alert.alert(title, desc, [
+        { text: 'Vazgeç', style: 'cancel' },
+        { text: 'Evet, Temizle', style: 'destructive', onPress: runClear },
+      ]);
+    }
+  };
 
   // Yeni Kurum Modalı
   const [showAddModal, setShowAddModal] = useState(false);
@@ -147,6 +191,207 @@ export function SuperAdminScreen({ navigation }: any) {
   const [showEditAdminPass, setShowEditAdminPass] = useState(false);
   const [editIsActive, setEditIsActive] = useState(true);
   const [updatingInst, setUpdatingInst] = useState(false);
+
+  // Süper Admin Kendi Hesap & Şifre Ayarları Modalı
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [accountCurrentPass, setAccountCurrentPass] = useState('');
+  const [accountNewUsername, setAccountNewUsername] = useState('');
+  const [accountNewPass, setAccountNewPass] = useState('');
+  const [accountConfirmPass, setAccountConfirmPass] = useState('');
+  const [savingAccount, setSavingAccount] = useState(false);
+
+  // Okul Çoklu Admin Atama Modalı
+  const [showSchoolAdminsModal, setShowSchoolAdminsModal] = useState(false);
+  const [schoolAdminsTarget, setSchoolAdminsTarget] = useState<{ school: SchoolItem; instId: string } | null>(null);
+  const [schoolAdminsLoading, setSchoolAdminsLoading] = useState(false);
+  const [schoolAdminsSaving, setSchoolAdminsSaving] = useState(false);
+  const [schoolAdminsList, setSchoolAdminsList] = useState<any[]>([]);
+  const [schoolTeachersList, setSchoolTeachersList] = useState<any[]>([]);
+  const [selectedTeacherIdsForAdmin, setSelectedTeacherIdsForAdmin] = useState<string[]>([]);
+  const [teacherAdminSearch, setTeacherAdminSearch] = useState('');
+  const [schoolAdminModalTab, setSchoolAdminModalTab] = useState<'teachers' | 'create'>('teachers');
+  const [newSchoolAdminFullName, setNewSchoolAdminFullName] = useState('');
+  const [newSchoolAdminUsername, setNewSchoolAdminUsername] = useState('');
+  const [newSchoolAdminPassword, setNewSchoolAdminPassword] = useState('');
+  const [newSchoolAdminPhone, setNewSchoolAdminPhone] = useState('');
+
+  const loadSchoolAdminsData = async (schoolId: string) => {
+    setSchoolAdminsLoading(true);
+    try {
+      const res = await apiRequest<any>(`superadmin/schools/${schoolId}/admins`);
+      if (res.success && res.data) {
+        setSchoolAdminsList(res.data.admins || []);
+        setSchoolTeachersList(res.data.teachers || []);
+      } else {
+        Alert.alert('Hata', res.error || 'Okul adminleri yüklenemedi.');
+      }
+    } catch (err: any) {
+      Alert.alert('Hata', err?.message || 'Okul adminleri yüklenirken hata oluştu.');
+    } finally {
+      setSchoolAdminsLoading(false);
+    }
+  };
+
+  const openSchoolAdminsModal = async (school: SchoolItem, instId: string) => {
+    setSchoolAdminsTarget({ school, instId });
+    setSelectedTeacherIdsForAdmin([]);
+    setTeacherAdminSearch('');
+    setSchoolAdminModalTab('teachers');
+    setNewSchoolAdminFullName('');
+    setNewSchoolAdminUsername('');
+    setNewSchoolAdminPassword('');
+    setNewSchoolAdminPhone('');
+    setShowSchoolAdminsModal(true);
+    await loadSchoolAdminsData(school.id);
+  };
+
+  const toggleTeacherForAdmin = (teacherId: string) => {
+    setSelectedTeacherIdsForAdmin((prev) =>
+      prev.includes(teacherId) ? prev.filter((id) => id !== teacherId) : [...prev, teacherId]
+    );
+  };
+
+  const ADMIN_CAP_ITEMS: Array<{ key: string; label: string; icon: string }> = [
+    { key: 'manageAdmins', label: 'Başka Admin Atama', icon: '👑' },
+    { key: 'managePermissions', label: 'Yetki Yönetimi', icon: '🛡️' },
+    { key: 'backups', label: 'DB Yedekleme', icon: '💾' },
+    { key: 'auditLogs', label: 'Denetim Logları', icon: '📜' },
+    { key: 'impersonate', label: 'Kullanıcı Girişi', icon: '🎭' },
+    { key: 'yearTransition', label: 'Yıl Sonu Aktarımı', icon: '🔄' },
+  ];
+
+  const handleToggleAdminCapability = async (admin: any, capKey: string) => {
+    const currentCaps = admin.adminCapabilities || {
+      manageAdmins: true,
+      managePermissions: true,
+      backups: true,
+      auditLogs: true,
+      impersonate: true,
+      yearTransition: true,
+    };
+    const nextVal = currentCaps[capKey] === false ? true : false;
+    const nextCaps = { ...currentCaps, [capKey]: nextVal };
+
+    // Optimistic UI update
+    setSchoolAdminsList((prev) =>
+      prev.map((item) => (item.id === admin.id ? { ...item, adminCapabilities: nextCaps } : item))
+    );
+
+    try {
+      const res = await apiRequest<any>(`superadmin/admins/${admin.id}/capabilities`, 'PUT', {
+        [capKey]: nextVal,
+      });
+      if (res.success && res.data?.adminCapabilities) {
+        setSchoolAdminsList((prev) =>
+          prev.map((item) =>
+            item.id === admin.id ? { ...item, adminCapabilities: res.data.adminCapabilities } : item
+          )
+        );
+      } else if (!res.success) {
+        // Rollback
+        setSchoolAdminsList((prev) =>
+          prev.map((item) => (item.id === admin.id ? { ...item, adminCapabilities: currentCaps } : item))
+        );
+        Alert.alert('Hata', res.error || 'Admin yetkisi güncellenemedi.');
+      }
+    } catch (err: any) {
+      setSchoolAdminsList((prev) =>
+        prev.map((item) => (item.id === admin.id ? { ...item, adminCapabilities: currentCaps } : item))
+      );
+      Alert.alert('Hata', err?.message || 'Admin yetkisi güncellenirken hata oluştu.');
+    }
+  };
+
+  const handleAssignSelectedTeachersAsAdmins = async () => {
+    if (!schoolAdminsTarget || selectedTeacherIdsForAdmin.length === 0) {
+      Alert.alert('Uyarı', 'Lütfen en az bir öğretmen seçin.');
+      return;
+    }
+    setSchoolAdminsSaving(true);
+    try {
+      const res = await apiRequest<any>(`superadmin/schools/${schoolAdminsTarget.school.id}/admins`, 'POST', {
+        teacherUserIds: selectedTeacherIdsForAdmin,
+      });
+      if (res.success) {
+        Alert.alert('Başarılı', res.data?.message || 'Seçilen öğretmenler okul admini olarak atandı.');
+        setSelectedTeacherIdsForAdmin([]);
+        await loadSchoolAdminsData(schoolAdminsTarget.school.id);
+        fetchInstitutionDetails(schoolAdminsTarget.instId);
+      } else {
+        Alert.alert('Hata', res.error || 'Admin atama başarısız.');
+      }
+    } catch (err: any) {
+      Alert.alert('Hata', err?.message || 'Sunucuya ulaşılamadı.');
+    } finally {
+      setSchoolAdminsSaving(false);
+    }
+  };
+
+  const handleCreateNewSchoolAdmin = async () => {
+    if (!schoolAdminsTarget) return;
+    if (!newSchoolAdminFullName.trim() || !newSchoolAdminUsername.trim() || !newSchoolAdminPassword.trim()) {
+      Alert.alert('Uyarı', 'Ad Soyad, Kullanıcı Adı ve Şifre alanları zorunludur.');
+      return;
+    }
+    setSchoolAdminsSaving(true);
+    try {
+      const res = await apiRequest<any>(`superadmin/schools/${schoolAdminsTarget.school.id}/admins`, 'POST', {
+        fullName: newSchoolAdminFullName.trim(),
+        username: newSchoolAdminUsername.trim().toLowerCase(),
+        password: newSchoolAdminPassword.trim(),
+        phone: newSchoolAdminPhone.trim() || undefined,
+      });
+      if (res.success) {
+        Alert.alert('Başarılı', res.data?.message || 'Yeni okul admini oluşturuldu.');
+        setNewSchoolAdminFullName('');
+        setNewSchoolAdminUsername('');
+        setNewSchoolAdminPassword('');
+        setNewSchoolAdminPhone('');
+        await loadSchoolAdminsData(schoolAdminsTarget.school.id);
+        fetchInstitutionDetails(schoolAdminsTarget.instId);
+      } else {
+        Alert.alert('Hata', res.error || 'Admin oluşturulamadı.');
+      }
+    } catch (err: any) {
+      Alert.alert('Hata', err?.message || 'Sunucuya ulaşılamadı.');
+    } finally {
+      setSchoolAdminsSaving(false);
+    }
+  };
+
+  const handleRemoveSchoolAdmin = (adminUser: any) => {
+    if (!schoolAdminsTarget) return;
+    const msg = `${adminUser.fullName} (@${adminUser.username}) kullanıcısının bu okuldaki admin yetkisi kaldırılıp öğretmen rolüne döndürülsün mü?`;
+    const executeRemove = async () => {
+      setSchoolAdminsSaving(true);
+      try {
+        const res = await apiRequest<any>(
+          `superadmin/schools/${schoolAdminsTarget.school.id}/admins/${adminUser.id}?demoteToTeacher=true`,
+          'DELETE'
+        );
+        if (res.success) {
+          Alert.alert('Başarılı', res.data?.message || 'Admin yetkisi kaldırıldı.');
+          await loadSchoolAdminsData(schoolAdminsTarget.school.id);
+          fetchInstitutionDetails(schoolAdminsTarget.instId);
+        } else {
+          Alert.alert('Hata', res.error || 'İşlem başarısız.');
+        }
+      } catch (err: any) {
+        Alert.alert('Hata', err?.message || 'Sunucuya ulaşılamadı.');
+      } finally {
+        setSchoolAdminsSaving(false);
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      if (window.confirm(msg)) executeRemove();
+    } else {
+      Alert.alert('Admin Yetkisini Kaldır', msg, [
+        { text: 'Vazgeç', style: 'cancel' },
+        { text: 'Evet, Kaldır', style: 'destructive', onPress: executeRemove },
+      ]);
+    }
+  };
 
   const loadData = async () => {
     try {
@@ -461,6 +706,20 @@ export function SuperAdminScreen({ navigation }: any) {
           <Text style={styles.headerTitle}>Süper Admin Paneli</Text>
           <Text style={styles.headerSubtitle}>Kurum, Lisans & Kota Yönetimi</Text>
         </View>
+        <TouchableOpacity
+          onPress={async () => {
+            const currentUser = await getActiveUserSession();
+            setAccountNewUsername(currentUser?.username || 'mehmetsuper');
+            setAccountCurrentPass('');
+            setAccountNewPass('');
+            setAccountConfirmPass('');
+            setShowAccountModal(true);
+          }}
+          style={[styles.refreshButton, { marginRight: 4 }]}
+          accessibilityLabel="Süper Admin Hesap ve Şifre Ayarları"
+        >
+          <Ionicons name="key-outline" size={20} color="#4F46E5" />
+        </TouchableOpacity>
         <TouchableOpacity onPress={loadData} style={styles.refreshButton}>
           <Ionicons name="refresh" size={20} color={Colors.primary} />
         </TouchableOpacity>
@@ -885,6 +1144,7 @@ export function SuperAdminScreen({ navigation }: any) {
                                       </View>
 
                                       <View style={styles.schoolMetaRow}>
+                                        <Text style={styles.metaItem}>🛡️ {school.adminCount ?? 1} Admin</Text>
                                         <Text style={styles.metaItem}>👨‍🏫 {school.teacherCount} Öğretmen</Text>
                                         <Text style={styles.metaItem}>🎓 {school.studentCount} Öğrenci</Text>
                                         <Text style={styles.metaItem}>
@@ -892,7 +1152,49 @@ export function SuperAdminScreen({ navigation }: any) {
                                         </Text>
                                       </View>
 
-                                      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6, marginTop: 4 }}>
+                                      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                                        <TouchableOpacity
+                                          style={[
+                                            styles.smallBtn,
+                                            school.canUseMgtest === false
+                                              ? { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }
+                                              : { backgroundColor: '#ECFEFF', borderColor: '#A5F3FC' },
+                                          ]}
+                                          onPress={async () => {
+                                            const nextVal = school.canUseMgtest === false;
+                                            const r = await apiRequest<any>(
+                                              `superadmin/schools/${school.id}/mgtest-access`,
+                                              'PUT',
+                                              { canUseMgtest: nextVal }
+                                            );
+                                            if (r.success) {
+                                              fetchInstitutionDetails(inst.id);
+                                            }
+                                          }}
+                                        >
+                                          <Ionicons
+                                            name={school.canUseMgtest === false ? 'lock-closed-outline' : 'school-outline'}
+                                            size={14}
+                                            color={school.canUseMgtest === false ? '#DC2626' : '#0E7490'}
+                                          />
+                                          <Text
+                                            style={[
+                                              styles.smallBtnText,
+                                              { color: school.canUseMgtest === false ? '#DC2626' : '#0E7490' },
+                                            ]}
+                                          >
+                                            {school.canUseMgtest === false ? 'mgtest: Kapalı' : 'mgtest: Açık'}
+                                          </Text>
+                                        </TouchableOpacity>
+
+                                        <TouchableOpacity
+                                          style={[styles.smallBtn, { backgroundColor: '#EEF2FF', borderColor: '#C7D2FE' }]}
+                                          onPress={() => openSchoolAdminsModal(school, inst.id)}
+                                        >
+                                          <Ionicons name="shield-checkmark-outline" size={14} color="#4338CA" />
+                                          <Text style={[styles.smallBtnText, { color: '#4338CA' }]}>Adminler / Ata</Text>
+                                        </TouchableOpacity>
+
                                         <TouchableOpacity
                                           style={[styles.smallBtn, { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }]}
                                           onPress={async () => {
@@ -965,24 +1267,150 @@ export function SuperAdminScreen({ navigation }: any) {
                                   </Text>
                                 </View>
                               ) : (
-                                details.students.map((s) => (
-                                  <View key={s.id} style={styles.subListItem}>
-                                    <View style={[styles.subListIcon, { backgroundColor: '#FEF3C7' }]}>
-                                      <Ionicons name="school" size={16} color="#D97706" />
+                                <>
+                                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                                      <TouchableOpacity
+                                        style={{
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          gap: 5,
+                                          backgroundColor: '#EFF6FF',
+                                          borderWidth: 1,
+                                          borderColor: '#93C5FD',
+                                          paddingHorizontal: 10,
+                                          paddingVertical: 6,
+                                          borderRadius: 8,
+                                        }}
+                                        onPress={() => {
+                                          const allIds = details.students.map((st) => String(st.id));
+                                          const allSel = allIds.every((id) => selectedSuperStudentIds.includes(id));
+                                          if (allSel) {
+                                            setSelectedSuperStudentIds((prev) => prev.filter((id) => !allIds.includes(id)));
+                                          } else {
+                                            setSelectedSuperStudentIds((prev) => Array.from(new Set([...prev, ...allIds])));
+                                          }
+                                        }}
+                                      >
+                                        <Ionicons
+                                          name={details.students.every((st) => selectedSuperStudentIds.includes(String(st.id))) ? 'checkbox' : 'square-outline'}
+                                          size={15}
+                                          color="#1D4ED8"
+                                        />
+                                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>
+                                          {details.students.every((st) => selectedSuperStudentIds.includes(String(st.id)))
+                                            ? 'Seçimi Kaldır'
+                                            : `Tümünü Seç (${details.students.length})`}
+                                        </Text>
+                                      </TouchableOpacity>
+
+                                      {selectedSuperStudentIds.length > 0 && (
+                                        <TouchableOpacity
+                                          style={{
+                                            flexDirection: 'row',
+                                            alignItems: 'center',
+                                            gap: 5,
+                                            backgroundColor: '#D97706',
+                                            paddingHorizontal: 10,
+                                            paddingVertical: 6,
+                                            borderRadius: 8,
+                                          }}
+                                          disabled={clearingSuperInboxes}
+                                          onPress={() =>
+                                            handleClearSuperStudentInboxes(
+                                              selectedSuperStudentIds,
+                                              `Seçilen ${selectedSuperStudentIds.length} öğrencinin`
+                                            )
+                                          }
+                                        >
+                                          <Ionicons name="mail-open-outline" size={14} color="#FFFFFF" />
+                                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>
+                                            🧹 Seçilenlerin Mesaj Kutusunu Temizle ({selectedSuperStudentIds.length})
+                                          </Text>
+                                        </TouchableOpacity>
+                                      )}
                                     </View>
-                                    <View style={{ flex: 1 }}>
-                                      <Text style={styles.subListTitle}>{s.fullName}</Text>
-                                      <Text style={styles.subListSubtitle}>
-                                        No: {s.studentNumber || '-'} • Sınıf: {s.gradeSection || '-'}
+
+                                    <TouchableOpacity
+                                      style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        gap: 5,
+                                        backgroundColor: '#EA580C',
+                                        paddingHorizontal: 10,
+                                        paddingVertical: 6,
+                                        borderRadius: 8,
+                                      }}
+                                      disabled={clearingSuperInboxes}
+                                      onPress={() =>
+                                        handleClearSuperStudentInboxes(
+                                          details.students.map((st) => String(st.id)),
+                                          `Bu kurumdaki tüm öğrencilerin (${details.students.length} öğrenci)`
+                                        )
+                                      }
+                                    >
+                                      <Ionicons name="trash-bin-outline" size={14} color="#FFFFFF" />
+                                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>
+                                        🧹 Tüm Öğrencilerin Mesaj Kutularını Temizle
                                       </Text>
-                                    </View>
-                                    <View style={{ alignItems: 'flex-end' }}>
-                                      <Text style={[styles.subListTag, { backgroundColor: '#FEF3C7', color: '#92400E' }]}>
-                                        {s.schoolName || 'Okul'}
-                                      </Text>
-                                    </View>
+                                    </TouchableOpacity>
                                   </View>
-                                ))
+
+                                  {details.students.map((s) => {
+                                    const isSel = selectedSuperStudentIds.includes(String(s.id));
+                                    return (
+                                      <View key={s.id} style={[styles.subListItem, isSel && { backgroundColor: '#EFF6FF', borderColor: '#93C5FD' }]}>
+                                        <TouchableOpacity
+                                          onPress={() =>
+                                            setSelectedSuperStudentIds((prev) =>
+                                              prev.includes(String(s.id))
+                                                ? prev.filter((id) => id !== String(s.id))
+                                                : [...prev, String(s.id)]
+                                            )
+                                          }
+                                          style={{ paddingRight: 6 }}
+                                        >
+                                          <Ionicons
+                                            name={isSel ? 'checkbox' : 'square-outline'}
+                                            size={18}
+                                            color={isSel ? '#2563EB' : '#94A3B8'}
+                                          />
+                                        </TouchableOpacity>
+                                        <View style={[styles.subListIcon, { backgroundColor: '#FEF3C7' }]}>
+                                          <Ionicons name="school" size={16} color="#D97706" />
+                                        </View>
+                                        <View style={{ flex: 1 }}>
+                                          <Text style={styles.subListTitle}>{s.fullName}</Text>
+                                          <Text style={styles.subListSubtitle}>
+                                            No: {s.studentNumber || '-'} • Sınıf: {s.gradeSection || '-'}
+                                          </Text>
+                                        </View>
+                                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                          <TouchableOpacity
+                                            style={{
+                                              backgroundColor: '#FFF7ED',
+                                              borderWidth: 1,
+                                              borderColor: '#FDBA74',
+                                              paddingHorizontal: 7,
+                                              paddingVertical: 4,
+                                              borderRadius: 6,
+                                            }}
+                                            onPress={() =>
+                                              handleClearSuperStudentInboxes([String(s.id)], `'${s.fullName}' adlı öğrencinin`)
+                                            }
+                                          >
+                                            <Text style={{ fontSize: 10, fontWeight: '800', color: '#C2410C' }}>
+                                              🧹 Mesaj Temizle
+                                            </Text>
+                                          </TouchableOpacity>
+                                          <Text style={[styles.subListTag, { backgroundColor: '#FEF3C7', color: '#92400E' }]}>
+                                            {s.schoolName || 'Okul'}
+                                          </Text>
+                                        </View>
+                                      </View>
+                                    );
+                                  })}
+                                </>
                               )}
                             </View>
                           )}
@@ -1342,6 +1770,424 @@ export function SuperAdminScreen({ navigation }: any) {
                 )}
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Süper Admin Kendi Hesap & Şifre Ayarları Modalı */}
+      <Modal visible={showAccountModal} animationType="slide" transparent>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>🔑 Süper Admin Hesap & Şifre</Text>
+              <TouchableOpacity onPress={() => setShowAccountModal(false)}>
+                <Ionicons name="close" size={24} color={Colors.text} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <View style={{ backgroundColor: '#EEF2FF', padding: 10, borderRadius: 8, marginBottom: 12 }}>
+                <Text style={{ fontSize: 12, color: '#3730A3', fontWeight: '700' }}>
+                  Giriş Kurum Adı / Kodu: ogretmenajanda
+                </Text>
+                <Text style={{ fontSize: 11, color: '#4338CA', marginTop: 2 }}>
+                  Okul Admini girişinden önce kurum bağlama kısmına "ogretmenajanda" yazıp bağlandıktan sonra Süper Admin kullanıcı adı ve şifrenizle giriş yapabilirsiniz.
+                </Text>
+              </View>
+
+              <Text style={styles.inputLabel}>Kullanıcı Adı</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={accountNewUsername}
+                onChangeText={setAccountNewUsername}
+                autoCapitalize="none"
+                placeholder="mehmetsuper"
+              />
+
+              <Text style={styles.inputLabel}>Mevcut Şifre (Zorunlu)</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={accountCurrentPass}
+                onChangeText={setAccountCurrentPass}
+                secureTextEntry
+                placeholder="Mevcut şifrenizi girin"
+              />
+
+              <Text style={styles.inputLabel}>Yeni Şifre (Boş bırakılırsa değişmez)</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={accountNewPass}
+                onChangeText={setAccountNewPass}
+                secureTextEntry
+                placeholder="En az 4 karakter"
+              />
+
+              <Text style={styles.inputLabel}>Yeni Şifre (Tekrar)</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={accountConfirmPass}
+                onChangeText={setAccountConfirmPass}
+                secureTextEntry
+                placeholder="Yeni şifreyi tekrar girin"
+              />
+
+              <TouchableOpacity
+                style={[styles.submitModalBtn, savingAccount && { opacity: 0.7 }]}
+                disabled={savingAccount}
+                onPress={async () => {
+                  if (!accountCurrentPass.trim()) {
+                    Alert.alert('Uyarı', 'Lütfen mevcut şifrenizi girin.');
+                    return;
+                  }
+                  if (accountNewPass.trim() && accountNewPass.trim().length < 4) {
+                    Alert.alert('Uyarı', 'Yeni şifre en az 4 karakter olmalıdır.');
+                    return;
+                  }
+                  if (accountNewPass.trim() !== accountConfirmPass.trim()) {
+                    Alert.alert('Uyarı', 'Yeni şifre ve tekrarı eşleşmiyor.');
+                    return;
+                  }
+                  setSavingAccount(true);
+                  try {
+                    const res = await apiRequest<any>('auth/superadmin-account', 'POST', {
+                      currentPassword: accountCurrentPass.trim(),
+                      newUsername: accountNewUsername.trim() || undefined,
+                      newPassword: accountNewPass.trim() || undefined,
+                    });
+                    if (res.success && res.data) {
+                      if (res.data.token) {
+                        await saveAuthToken(res.data.token, res.data);
+                      }
+                      setShowAccountModal(false);
+                      Alert.alert('Başarılı', res.data.message || 'Süper Admin hesap bilgileri güncellendi.');
+                    } else {
+                      Alert.alert('Hata', res.error || 'Hesap güncellenemedi.');
+                    }
+                  } catch (err: any) {
+                    Alert.alert('Hata', err?.message || 'Sunucuya ulaşılamadı.');
+                  } finally {
+                    setSavingAccount(false);
+                  }
+                }}
+              >
+                {savingAccount ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={styles.submitModalBtnText}>Kaydet ve Güncelle</Text>
+                )}
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* OKUL ÇOKLU ADMİN YÖNETİMİ MODALI */}
+      <Modal visible={showSchoolAdminsModal} animationType="slide" transparent>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { maxHeight: '90%' }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>Okul Adminleri Yönetimi</Text>
+                <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                  {schoolAdminsTarget?.school.name} ({schoolAdminsTarget?.school.code})
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setShowSchoolAdminsModal(false)}>
+                <Ionicons name="close" size={24} color={Colors.text} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {schoolAdminsLoading ? (
+                <ActivityIndicator size="large" color={Colors.primary} style={{ marginVertical: 24 }} />
+              ) : (
+                <>
+                  {/* Mevcut Adminler */}
+                  <Text style={[styles.inputLabel, { marginTop: 4, marginBottom: 8 }]}>
+                    🛡️ Atanmış Okul Adminleri ({schoolAdminsList.length} / 5)
+                  </Text>
+                  {schoolAdminsList.length >= 5 && (
+                    <View style={{ backgroundColor: '#FEF3C7', borderColor: '#F59E0B', borderWidth: 1, borderRadius: 8, padding: 8, marginBottom: 10 }}>
+                      <Text style={{ fontSize: 11.5, color: '#92400E', fontWeight: '700' }}>
+                        ⚠️ Bu okul maksimum admin limitine (5/5) ulaştı. Yeni admin atamak için önce mevcut bir admini kaldırın.
+                      </Text>
+                    </View>
+                  )}
+                  {schoolAdminsList.length === 0 ? (
+                    <Text style={{ fontSize: 12, color: '#94A3B8', marginBottom: 12 }}>
+                      Bu okula henüz özel admin atanmamış.
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 10, marginBottom: 16 }}>
+                      {schoolAdminsList.map((adm) => {
+                        const caps = adm.adminCapabilities || {
+                          manageAdmins: true,
+                          managePermissions: true,
+                          backups: true,
+                          auditLogs: true,
+                          impersonate: true,
+                          yearTransition: true,
+                        };
+                        return (
+                        <View
+                          key={adm.id}
+                          style={{
+                            padding: 10,
+                            borderRadius: 10,
+                            backgroundColor: '#F8FAFC',
+                            borderWidth: 1,
+                            borderColor: '#E2E8F0',
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A' }}>
+                                {adm.fullName}{' '}
+                                <Text style={{ color: '#4F46E5', fontWeight: '600' }}>@{adm.username}</Text>
+                              </Text>
+                              <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>
+                                {adm.isPrimaryOwner ? '👑 Kurum Ana Yöneticisi' : '🛡️ Okul Admini'}
+                                {adm.branch ? ` • Branş: ${adm.branch}` : ''}
+                              </Text>
+                            </View>
+                            {!adm.isPrimaryOwner && (
+                              <TouchableOpacity
+                                onPress={() => handleRemoveSchoolAdmin(adm)}
+                                disabled={schoolAdminsSaving}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  borderRadius: 8,
+                                  backgroundColor: '#FEF2F2',
+                                  borderWidth: 1,
+                                  borderColor: '#FECACA',
+                                }}
+                              >
+                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>Kaldır</Text>
+                              </TouchableOpacity>
+                            )}
+                          </View>
+
+                          {/* Kritik Admin Yetkileri (Süper Admin Kontrolü) */}
+                          <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                            <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#475569', marginBottom: 6 }}>
+                              ⚙️ Kritik Admin Yetkileri (Açık / Kapalı):
+                            </Text>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                              {ADMIN_CAP_ITEMS.map((capItem) => {
+                                const enabled = caps[capItem.key] !== false;
+                                return (
+                                  <TouchableOpacity
+                                    key={capItem.key}
+                                    onPress={() => handleToggleAdminCapability(adm, capItem.key)}
+                                    style={{
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      paddingHorizontal: 8,
+                                      paddingVertical: 5,
+                                      borderRadius: 8,
+                                      borderWidth: 1,
+                                      backgroundColor: enabled ? '#ECFDF5' : '#FEF2F2',
+                                      borderColor: enabled ? '#6EE7B7' : '#FECACA',
+                                    }}
+                                  >
+                                    <Text style={{ fontSize: 11 }}>{capItem.icon}</Text>
+                                    <Text
+                                      style={{
+                                        fontSize: 11,
+                                        fontWeight: '700',
+                                        color: enabled ? '#065F46' : '#B91C1C',
+                                      }}
+                                    >
+                                      {capItem.label}: {enabled ? 'Açık' : 'Kapalı'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </View>
+                          </View>
+                        </View>
+                        );
+                      })}
+                    </View>
+                  )}
+
+                  {/* Yeni Admin Atama Sekmeleri */}
+                  <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+                    <TouchableOpacity
+                      style={[
+                        styles.instSubTabBtn,
+                        { flex: 1, alignItems: 'center' },
+                        schoolAdminModalTab === 'teachers' && styles.instSubTabBtnActive,
+                      ]}
+                      onPress={() => setSchoolAdminModalTab('teachers')}
+                    >
+                      <Text
+                        style={[
+                          styles.instSubTabText,
+                          schoolAdminModalTab === 'teachers' && styles.instSubTabTextActive,
+                        ]}
+                      >
+                        👨‍🏫 Kayıtlı Öğretmenlerden Seç ({schoolTeachersList.length})
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.instSubTabBtn,
+                        { flex: 1, alignItems: 'center' },
+                        schoolAdminModalTab === 'create' && styles.instSubTabBtnActive,
+                      ]}
+                      onPress={() => setSchoolAdminModalTab('create')}
+                    >
+                      <Text
+                        style={[
+                          styles.instSubTabText,
+                          schoolAdminModalTab === 'create' && styles.instSubTabTextActive,
+                        ]}
+                      >
+                        ➕ Yeni Admin Oluştur
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {schoolAdminModalTab === 'teachers' ? (
+                    <View>
+                      <TextInput
+                        style={[styles.modalInput, { marginBottom: 10 }]}
+                        placeholder="Öğretmen ara (ad, kullanıcı adı, branş)..."
+                        value={teacherAdminSearch}
+                        onChangeText={setTeacherAdminSearch}
+                      />
+                      {(() => {
+                        const q = teacherAdminSearch.trim().toLowerCase();
+                        const filtered = schoolTeachersList.filter(
+                          (t) =>
+                            !q ||
+                            (t.fullName || '').toLowerCase().includes(q) ||
+                            (t.username || '').toLowerCase().includes(q) ||
+                            (t.branch || '').toLowerCase().includes(q)
+                        );
+                        if (filtered.length === 0) {
+                          return (
+                            <Text style={{ fontSize: 12, color: '#94A3B8', textAlign: 'center', paddingVertical: 16 }}>
+                              Atanabilecek kayıtlı öğretmen bulunamadı.
+                            </Text>
+                          );
+                        }
+                        return (
+                          <View style={{ gap: 6, maxHeight: 240 }}>
+                            <ScrollView nestedScrollEnabled style={{ maxHeight: 230 }}>
+                              {filtered.map((t) => {
+                                const selected = selectedTeacherIdsForAdmin.includes(t.id);
+                                return (
+                                  <TouchableOpacity
+                                    key={t.id}
+                                    onPress={() => toggleTeacherForAdmin(t.id)}
+                                    style={{
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      padding: 10,
+                                      marginBottom: 6,
+                                      borderRadius: 10,
+                                      borderWidth: 1,
+                                      borderColor: selected ? '#4F46E5' : '#E2E8F0',
+                                      backgroundColor: selected ? '#EEF2FF' : '#FFFFFF',
+                                      gap: 10,
+                                    }}
+                                  >
+                                    <Ionicons
+                                      name={selected ? 'checkbox' : 'square-outline'}
+                                      size={20}
+                                      color={selected ? '#4F46E5' : '#94A3B8'}
+                                    />
+                                    <View style={{ flex: 1 }}>
+                                      <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A' }}>
+                                        {t.fullName}
+                                      </Text>
+                                      <Text style={{ fontSize: 11, color: '#64748B' }}>
+                                        @{t.username} {t.branch ? `• ${t.branch}` : ''}
+                                      </Text>
+                                    </View>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </ScrollView>
+                          </View>
+                        );
+                      })()}
+
+                      <TouchableOpacity
+                        style={[
+                          styles.submitModalBtn,
+                          {
+                            marginTop: 12,
+                            opacity: selectedTeacherIdsForAdmin.length === 0 || schoolAdminsSaving ? 0.6 : 1,
+                          },
+                        ]}
+                        disabled={selectedTeacherIdsForAdmin.length === 0 || schoolAdminsSaving}
+                        onPress={handleAssignSelectedTeachersAsAdmins}
+                      >
+                        {schoolAdminsSaving ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Text style={styles.submitModalBtnText}>
+                            Seçilenleri Okul Admini Olarak Ata ({selectedTeacherIdsForAdmin.length})
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <View>
+                      <Text style={styles.inputLabel}>Ad Soyad *</Text>
+                      <TextInput
+                        style={styles.modalInput}
+                        placeholder="Örn: Ahmet Yılmaz"
+                        value={newSchoolAdminFullName}
+                        onChangeText={setNewSchoolAdminFullName}
+                      />
+
+                      <Text style={styles.inputLabel}>Kullanıcı Adı *</Text>
+                      <TextInput
+                        style={styles.modalInput}
+                        placeholder="Örn: ahmet_admin"
+                        autoCapitalize="none"
+                        value={newSchoolAdminUsername}
+                        onChangeText={setNewSchoolAdminUsername}
+                      />
+
+                      <Text style={styles.inputLabel}>Şifre *</Text>
+                      <TextInput
+                        style={styles.modalInput}
+                        placeholder="Giriş şifresi"
+                        value={newSchoolAdminPassword}
+                        onChangeText={setNewSchoolAdminPassword}
+                      />
+
+                      <Text style={styles.inputLabel}>Telefon (Opsiyonel)</Text>
+                      <TextInput
+                        style={styles.modalInput}
+                        placeholder="05xx xxx xx xx"
+                        value={newSchoolAdminPhone}
+                        onChangeText={setNewSchoolAdminPhone}
+                      />
+
+                      <TouchableOpacity
+                        style={[styles.submitModalBtn, { marginTop: 12, opacity: schoolAdminsSaving ? 0.6 : 1 }]}
+                        disabled={schoolAdminsSaving}
+                        onPress={handleCreateNewSchoolAdmin}
+                      >
+                        {schoolAdminsSaving ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Text style={styles.submitModalBtnText}>Yeni Admin Oluştur & Okula Ata</Text>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </>
+              )}
+            </ScrollView>
           </View>
         </View>
       </Modal>

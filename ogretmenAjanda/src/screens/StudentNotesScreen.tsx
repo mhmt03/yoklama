@@ -72,6 +72,8 @@ export const StudentNotesScreen: React.FC = () => {
   const [noteInput, setNoteInput] = useState('');
   const [studentHistory, setStudentHistory] = useState<StudentNote[]>([]);
   const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
+  const [shareWithParent, setShareWithParent] = useState(false);
+  const [shareWithStudent, setShareWithStudent] = useState(false);
   const [activeLesson, setActiveLesson] = useState<CurrentLessonSummary | null>(null);
 
   const loadNoteCounts = async () => {
@@ -163,7 +165,7 @@ export const StudentNotesScreen: React.FC = () => {
 
     try {
       if (editingNoteId) {
-        await updateNote(editingNoteId, noteInput.trim());
+        await updateNote(editingNoteId, noteInput.trim(), undefined, undefined, shareWithParent, shareWithStudent);
       } else {
         const lessonInfoToSave = activeLesson
           ? `${activeLesson.fullText} (${activeLesson.startTime} - ${activeLesson.endTime})`
@@ -173,12 +175,16 @@ export const StudentNotesScreen: React.FC = () => {
           selectedClassId,
           noteInput.trim(),
           undefined,
-          lessonInfoToSave
+          lessonInfoToSave,
+          shareWithParent,
+          shareWithStudent
         );
       }
 
       setNoteInput('');
       setEditingNoteId(null);
+      setShareWithParent(false);
+      setShareWithStudent(false);
 
       // Refresh history & counts
       const history = await getNotesByStudent(selectedStudent.id);
@@ -214,6 +220,8 @@ export const StudentNotesScreen: React.FC = () => {
   const handleEditHistoryItem = (item: StudentNote) => {
     setEditingNoteId(item.id);
     setNoteInput(item.note);
+    setShareWithParent(Boolean(item.is_shared_with_parent));
+    setShareWithStudent(Boolean(item.is_shared_with_student));
   };
 
   // Quick Preset Tag Handlers
@@ -544,6 +552,59 @@ export const StudentNotesScreen: React.FC = () => {
                 style={{ minHeight: 70 }}
               />
 
+              {/* Veli & Öğrenci Görünürlük Seçenekleri (Varsayılan Kapalı) */}
+              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10, marginTop: 4 }}>
+                <TouchableOpacity
+                  onPress={() => setShareWithParent((v) => !v)}
+                  activeOpacity={0.7}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 18,
+                    borderWidth: 1,
+                    borderColor: shareWithParent ? '#4F46E5' : '#CBD5E1',
+                    backgroundColor: shareWithParent ? '#EEF2FF' : '#F8FAFC',
+                  }}
+                >
+                  <Ionicons
+                    name={shareWithParent ? 'radio-button-on' : 'radio-button-off'}
+                    size={16}
+                    color={shareWithParent ? '#4F46E5' : '#94A3B8'}
+                  />
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: shareWithParent ? '#3730A3' : '#475569' }}>
+                    Veli Görsün
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => setShareWithStudent((v) => !v)}
+                  activeOpacity={0.7}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 18,
+                    borderWidth: 1,
+                    borderColor: shareWithStudent ? '#059669' : '#CBD5E1',
+                    backgroundColor: shareWithStudent ? '#ECFDF5' : '#F8FAFC',
+                  }}
+                >
+                  <Ionicons
+                    name={shareWithStudent ? 'radio-button-on' : 'radio-button-off'}
+                    size={16}
+                    color={shareWithStudent ? '#059669' : '#94A3B8'}
+                  />
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: shareWithStudent ? '#065F46' : '#475569' }}>
+                    Öğrenci Görsün
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
               <View style={styles.saveBtnRow}>
                 {editingNoteId && (
                   <Button
@@ -553,6 +614,8 @@ export const StudentNotesScreen: React.FC = () => {
                     onPress={() => {
                       setEditingNoteId(null);
                       setNoteInput('');
+                      setShareWithParent(false);
+                      setShareWithStudent(false);
                     }}
                     style={{ flex: 1, marginRight: 8 }}
                   />

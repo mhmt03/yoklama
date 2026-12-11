@@ -1,0 +1,50 @@
+
+Kısayol	İşlev
+Ctrl + Shift + [	Seçili bölgeyi katla (collapse)
+Ctrl + Shift + ]	Seçili bölgeyi aç (expand)
+Ctrl + K Ctrl + [	Tüm alt bölümleri katla (recursively)
+Ctrl + K Ctrl + ]	Tüm alt bölümleri aç (recursively)
+Ctrl + K Ctrl + 0	TÜM KODU KATLA (level 0)
+Ctrl + K Ctrl + J	TÜM KODU AÇ (expand all)
+Ctrl + K Ctrl + 1	Level 1'e kadar katla
+Ctrl + K Ctrl + 2	Level 2'e kadar katla
+Ctrl + K Ctrl + 3	Level 3'e kadar katla
+
+
+
+Ctrl + K Ctrl + S	Kısayol tuşları listesi
+Shift + Alt + F	Tüm dosyayı formatla
+Ctrl + K Ctrl + F	Seçili kısmı formatla
+Ctrl + D	Sonraki eşleşmeyi seç
+Ctrl + Shift + L	Tüm eşleşmeleri seç
+Alt + ↑/↓	Satırı yukarı/aşağı taşı
+Shift + Alt + ↑/↓	Satırı yukarı/aşağı kopyala
+Ctrl + Shift + K	Satırı sil
+Ctrl + /	Satırı yorum satırı yap/aç
+Ctrl + Shift + /	Blok yorum yap/aç
+Ctrl + ]	Girintiyi artır
+Ctrl + [	Girintiyi azalt
+Tab	Seçili metni girintile
+Shift + Tab	Seçili metnin girintisini azalt
+Ctrl + Space	Önerileri göster
+Ctrl + Shift + Space	Parametre ipuçlarını göster
+Tab	Öneriyi kabul et
+Shift + Tab	Önceki öneri
+F2	Yeniden adlandır (refactor)
+Ctrl + .	Hızlı düzeltmeler
+Alt + F12	Tanımı peek (gözat) penceresinde göster
+Shift + F12	Referansları göster
+F5	Debug başlat
+F9	Breakpoint ekle/kaldır
+F10	Step over
+F11	Step into
+Shift + F11	Step out
+Shift + F5	Debug durdur
+Ctrl + Shift + F5	Yeniden başlat
+Alt + Click	Çoklu imleç ekle
+Ctrl + Alt + ↑/↓	Üstüne/altına imleç ekle
+Ctrl + Shift + Alt + ↑/↓	Üstüne/altına imleç ekle (klavye)
+Ctrl + U	Son imleç işlemini geri al
+Ctrl + L	Satırı seç
+Ctrl + Shift + L	Tüm eşleşmeleri seç
+Shift + Alt + I	Her satırın sonuna imleç ekle

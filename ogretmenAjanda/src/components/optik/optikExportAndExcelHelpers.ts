@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { showAlert } from '../../utils/webAlertPolyfill';
+import { DEFAULT_API_URL } from '../../services/apiClient';
 
 /**
  * Türkçe optik okuyucu dosyalarını (TXT, DAT, FMT vb.) hem UTF-8 hem de Windows-1254 (Türkçe ANSI)
@@ -212,6 +213,337 @@ export const downloadAnswerKeyExcelTemplate = async (editingExam: any) => {
     await saveWorkbookCrossPlatform(wb, `${safeExamName}_Cevap_Anahtari_Sablonu.xlsx`);
   } catch (err: any) {
     showAlert('Şablon İndirme Hatası', err?.message || 'Excel şablonu oluşturulamadı.');
+  }
+};
+
+export const printOptikAnswerKeyPdf = (exam: any) => {
+  try {
+    const dersler = [...(exam?.dersler || [])].sort(
+      (a: any, b: any) => (a.siraNo || 0) - (b.siraNo || 0)
+    );
+    if (dersler.length === 0) {
+      showAlert('Uyarı', 'Bu sınavda tanımlı ders veya cevap anahtarı bulunamadı.');
+      return;
+    }
+
+    const rawBooklets = String(exam?.kitapcikTurleri || 'A,B')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => ['A', 'B', 'C', 'D'].includes(s));
+
+    const hasBooklet = (b: 'A' | 'B' | 'C' | 'D') =>
+      rawBooklets.includes(b) ||
+      dersler.some((d: any) => String(d[`cevapAnahtari${b}`] || '').trim().length > 0);
+
+    const activeBooklets = (['A', 'B', 'C', 'D'] as const).filter(hasBooklet);
+    if (activeBooklets.length === 0) activeBooklets.push('A');
+
+    const totalQuestions = dersler.reduce((sum: number, d: any) => sum + (Number(d.soruSayisi) || 0), 0);
+    const examDateStr = exam?.uygulamaTarihi
+      ? new Date(exam.uygulamaTarihi).toLocaleDateString('tr-TR')
+      : '-';
+
+    const buildSliceTable = (d: any, startQ: number, endQ: number) => {
+      const thBooklets = activeBooklets
+        .map((b) => `<th class="b-col b-${b}">${b}</th>`)
+        .join('');
+      let rowsHtml = '';
+      for (let q = startQ; q <= endQ; q++) {
+        const idx = q - 1;
+        const cells = activeBooklets
+          .map((b) => {
+            const keyStr = String(d[`cevapAnahtari${b}`] || '');
+            const ch = (keyStr[idx] || '-').toUpperCase();
+            const isSpecial = ch === 'X' || ch === 'H';
+            return `<td class="ans-cell ${isSpecial ? 'special' : ''}">${escapeHtml(ch)}</td>`;
+          })
+          .join('');
+        rowsHtml += `<tr><td class="q-no">${q}</td>${cells}</tr>`;
+      }
+      return `
+        <table class="q-table">
+          <thead>
+            <tr>
+              <th class="q-col">#</th>
+              ${thBooklets}
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      `;
+    };
+
+    const lessonCardsHtml = dersler
+      .map((d: any, idx: number) => {
+        const qCount = Math.max(1, Number(d.soruSayisi) || 20);
+        const isWide = qCount > 20;
+        const mid = isWide ? Math.ceil(qCount / 2) : qCount;
+        const col1 = buildSliceTable(d, 1, mid);
+        const col2 = isWide ? buildSliceTable(d, mid + 1, qCount) : '';
+
+        return `
+          <div class="lesson-card ${isWide ? 'wide-card' : ''}">
+            <div class="lesson-header">
+              <span class="lesson-title">${idx + 1}. ${escapeHtml(d.dersAdi || 'Ders')}</span>
+              <span class="lesson-meta">${qCount} Soru</span>
+            </div>
+            <div class="lesson-tables-wrap">
+              <div class="sub-table">${col1}</div>
+              ${col2 ? `<div class="sub-table">${col2}</div>` : ''}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const groupInFives = (str: string, len: number) => {
+      const padded = String(str || '').padEnd(len, '-').slice(0, len);
+      const chunks: string[] = [];
+      for (let i = 0; i < padded.length; i += 5) {
+        chunks.push(padded.slice(i, i + 5));
+      }
+      return chunks.join(' ');
+    };
+
+    const summaryRowsHtml = dersler
+      .map((d: any, idx: number) => {
+        const qCount = Math.max(1, Number(d.soruSayisi) || 20);
+        const bCells = activeBooklets
+          .map((b) => {
+            const k = String(d[`cevapAnahtari${b}`] || '');
+            return `<td class="mono-key">${escapeHtml(groupInFives(k, qCount))}</td>`;
+          })
+          .join('');
+        return `
+          <tr>
+            <td style="font-weight:700;">${idx + 1}. ${escapeHtml(d.dersAdi)} (${qCount})</td>
+            ${bCells}
+          </tr>
+        `;
+      })
+      .join('');
+
+    const summaryHeadCols = activeBooklets
+      .map((b) => `<th>${b} Kitapçığı Cevap Anahtarı (5'li Gruplar)</th>`)
+      .join('');
+
+    const html = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>${escapeHtml(exam?.sinavAdi || 'Sınav')} - Cevap Anahtarı</title>
+  <style>
+    @page { size: A4 portrait; margin: 6mm; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      color: #0F172A;
+      background: #FFFFFF;
+      font-size: 9.5px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 2px solid #1E3A8A;
+      padding-bottom: 5px;
+      margin-bottom: 7px;
+    }
+    .header-title {
+      font-size: 14px;
+      font-weight: 900;
+      color: #1E3A8A;
+    }
+    .header-sub {
+      font-size: 9.5px;
+      color: #475569;
+      margin-top: 2px;
+      font-weight: 600;
+    }
+    .badge-box {
+      background: #EFF6FF;
+      border: 1px solid #93C5FD;
+      border-radius: 6px;
+      padding: 4px 8px;
+      text-align: right;
+    }
+    .badge-box .b-main {
+      font-size: 10.5px;
+      font-weight: 800;
+      color: #1D4ED8;
+    }
+    .badge-box .b-sub {
+      font-size: 8.5px;
+      color: #475569;
+    }
+    .lessons-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: flex-start;
+    }
+    .lesson-card {
+      border: 1px solid #CBD5E1;
+      border-radius: 5px;
+      overflow: hidden;
+      flex: 1 1 115px;
+      min-width: 110px;
+      page-break-inside: avoid;
+    }
+    .lesson-card.wide-card {
+      flex: 2 1 225px;
+      min-width: 215px;
+    }
+    .lesson-header {
+      background: #1E293B;
+      color: #FFFFFF;
+      padding: 3px 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .lesson-title {
+      font-size: 9.5px;
+      font-weight: 800;
+    }
+    .lesson-meta {
+      font-size: 8px;
+      background: rgba(255,255,255,0.2);
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-weight: 700;
+    }
+    .lesson-tables-wrap {
+      display: flex;
+      gap: 3px;
+      padding: 2px;
+      background: #F8FAFC;
+    }
+    .sub-table {
+      flex: 1;
+    }
+    .q-table {
+      width: 100%;
+      border-collapse: collapse;
+      background: #FFFFFF;
+    }
+    .q-table th, .q-table td {
+      border: 1px solid #E2E8F0;
+      text-align: center;
+      padding: 1.2px 2px;
+      font-size: 8.8px;
+      line-height: 1.15;
+    }
+    .q-table th {
+      background: #F1F5F9;
+      font-weight: 800;
+      color: #334155;
+      font-size: 8.5px;
+    }
+    .q-table th.b-A { background: #DBEAFE; color: #1E40AF; }
+    .q-table th.b-B { background: #FEF3C7; color: #92400E; }
+    .q-table th.b-C { background: #DCFCE7; color: #166534; }
+    .q-table th.b-D { background: #F3E8FF; color: #6B21A8; }
+    .q-table tr:nth-child(even) td {
+      background: #F8FAFC;
+    }
+    .q-table tr:nth-child(5n) td {
+      border-bottom: 1.5px solid #94A3B8;
+    }
+    .q-no {
+      font-weight: 800;
+      color: #475569;
+      width: 20px;
+      background: #F1F5F9 !important;
+    }
+    .ans-cell {
+      font-family: Consolas, "Courier New", monospace;
+      font-weight: 800;
+      color: #0F172A;
+    }
+    .ans-cell.special {
+      background: #FEE2E2 !important;
+      color: #DC2626;
+    }
+    .summary-section {
+      margin-top: 7px;
+      border: 1px solid #CBD5E1;
+      border-radius: 5px;
+      overflow: hidden;
+      page-break-inside: avoid;
+    }
+    .summary-title {
+      background: #F1F5F9;
+      padding: 3px 6px;
+      font-size: 9px;
+      font-weight: 800;
+      color: #334155;
+      border-bottom: 1px solid #CBD5E1;
+    }
+    .summary-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .summary-table th, .summary-table td {
+      border: 1px solid #E2E8F0;
+      padding: 2.5px 5px;
+      font-size: 8.5px;
+      text-align: left;
+    }
+    .summary-table th {
+      background: #F8FAFC;
+      font-weight: 800;
+      color: #475569;
+    }
+    .mono-key {
+      font-family: Consolas, "Courier New", monospace;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      color: #1E293B;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="header-title">🔑 ${escapeHtml(exam?.sinavAdi || 'Optik Sınav')} — CEVAP ANAHTARI</div>
+      <div class="header-sub">
+        📅 Sınav Tarihi: ${escapeHtml(examDateStr)} · 🎯 Tür: ${escapeHtml(exam?.sinavTuru || 'SERBEST')} ·
+        ${exam?.yanlisDogruyuGotururSayisi > 0 ? `${exam.yanlisDogruyuGotururSayisi} Yanlış 1 Doğruyu Götürür` : 'Yanlış Doğruyu Götürmez'}
+      </div>
+    </div>
+    <div class="badge-box">
+      <div class="b-main">Toplam ${dersler.length} Ders · ${totalQuestions} Soru</div>
+      <div class="b-sub">Kitapçıklar: ${activeBooklets.join(', ')}</div>
+    </div>
+  </div>
+
+  <div class="lessons-grid">
+    ${lessonCardsHtml}
+  </div>
+
+  <div class="summary-section">
+    <div class="summary-title">📋 Ders Bazlı Bitişik Cevap Anahtarı Özeti (5'li Gruplar)</div>
+    <table class="summary-table">
+      <thead>
+        <tr>
+          <th style="width:150px;">Ders Adı (Soru)</th>
+          ${summaryHeadCols}
+        </tr>
+      </thead>
+      <tbody>
+        ${summaryRowsHtml}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>`;
+
+    openPrintHtmlWindow(html, `${exam?.sinavAdi || 'Sınav'} - Cevap Anahtarı`);
+  } catch (err: any) {
+    showAlert('PDF Hatası', err?.message || 'Cevap anahtarı PDF oluşturulamadı.');
   }
 };
 
@@ -613,13 +945,22 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
     ? new Date(examInfo.uygulamaTarihi).toLocaleDateString('tr-TR')
     : '';
   const examTuru = examInfo?.sinavTuru && examInfo.sinavTuru !== 'SERBEST' ? examInfo.sinavTuru : 'Deneme Sınavı';
+  const serverOrigin = DEFAULT_API_URL.replace(/\/api\/?$/, '');
+  const rawLogoPath = examInfo?.schoolLogoPath || reportsList[0]?.exam?.schoolLogoPath || '';
+  const schoolLogoUrl = rawLogoPath
+    ? (rawLogoPath.startsWith('http') ? rawLogoPath : `${serverOrigin}${rawLogoPath}`)
+    : '';
+  const schoolNameText = examInfo?.schoolName || reportsList[0]?.exam?.schoolName || '';
 
   const pagesHtml = reportsList
     .map((rep, idx) => {
       const stu = rep.student || {};
       const lessons = [...(rep.lessons || [])].sort((a: any, b: any) => (a.siraNo || 0) - (b.siraNo || 0));
       const kazanimlar = rep.kazanimAnalizi || [];
-      const recentExamsList = Array.isArray(rep.recentExams) && rep.recentExams.length > 0 ? rep.recentExams : [];
+      const currentExamType = String(examInfo?.sinavTuru || 'SERBEST').trim().toUpperCase();
+      const recentExamsList = (Array.isArray(rep.recentExams) ? rep.recentExams : []).filter(
+        (re: any) => String(re?.sinavTuru || currentExamType).trim().toUpperCase() === currentExamType
+      );
 
       // 1. Ders Analiz Satırları ve Toplamı
       const lessonsRowsHtml = lessons
@@ -694,27 +1035,41 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
           `<th style="border:1px solid #CBD5E1;padding:4px;font-size:8.5px;">${escapeHtml(name)}</th>`
         ).join('');
 
+        const showFieldScores = currentExamType === 'TYT' || currentExamType === 'AYT';
         const rows = recentExamsList.map((re: any) => {
           const dMap: { [key: string]: any } = {};
-          (re.dersler || []).forEach((d: any) => { dMap[d.dersAdi] = d.net; });
-          const dCells = recentLessonNames.map((name: string) =>
-            `<td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:600;">${dMap[name] !== undefined ? dMap[name] : '-'}</td>`
-          ).join('');
+          (re.dersler || []).forEach((d: any) => {
+            if (d.dersAdi) {
+              dMap[d.dersAdi] = d.net;
+              dMap[normalizeLessonKeyFront(d.dersAdi)] = d.net;
+            }
+          });
+          const dCells = recentLessonNames.map((name: string) => {
+            const val = dMap[name] !== undefined ? dMap[name] : dMap[normalizeLessonKeyFront(name)];
+            return `<td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:600;">${val !== undefined ? val : '-'}</td>`;
+          }).join('');
 
           const tStr = re.uygulamaTarihi ? new Date(re.uygulamaTarihi).toLocaleDateString('tr-TR') : '-';
+          const fieldCells = showFieldScores
+            ? `<td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:#059669;">${re.sayPuan ?? '-'}</td>
+               <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:#0284C7;">${re.eaPuan ?? '-'}</td>
+               <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:#D97706;">${re.sozPuan ?? '-'}</td>`
+            : '';
+
           return `<tr>
             <td style="border:1px solid #E2E8F0;padding:4px 6px;">${tStr}</td>
             <td style="border:1px solid #E2E8F0;padding:4px 6px;font-weight:700;">${escapeHtml(re.sinavAdi)}</td>
             ${dCells}
             <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:#1D4ED8;background:#EFF6FF;">${re.toplamNet}</td>
             <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:#7C3AED;">${re.puan}</td>
+            ${fieldCells}
             <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:700;color:#B45309;">${re.okulSirasi ? `#${re.okulSirasi}` : '-'}</td>
           </tr>`;
         }).join('');
 
         recentExamsHtml = `
           <div style="margin:10px 0 8px 0;">
-            <div style="font-size:11px;font-weight:800;color:#1E3A8A;margin-bottom:4px;">📈 SON SINAVLARIN SONUÇLARI (GELİŞİM TAKİBİ)</div>
+            <div style="font-size:11px;font-weight:800;color:#1E3A8A;margin-bottom:4px;">📈 SON SINAVLARIN SONUÇLARI (${escapeHtml(currentExamType)} GELİŞİM TAKİBİ)</div>
             <table style="width:100%;border-collapse:collapse;font-size:9px;">
               <thead>
                 <tr style="background:#F1F5F9;">
@@ -723,6 +1078,7 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
                   ${headerCells}
                   <th style="border:1px solid #CBD5E1;padding:4px;color:#1D4ED8;">Toplam Net</th>
                   <th style="border:1px solid #CBD5E1;padding:4px;color:#7C3AED;">Puan</th>
+                  ${showFieldScores ? '<th style="border:1px solid #CBD5E1;padding:4px;color:#059669;">SAY</th><th style="border:1px solid #CBD5E1;padding:4px;color:#0284C7;">EA</th><th style="border:1px solid #CBD5E1;padding:4px;color:#D97706;">SÖZ</th>' : ''}
                   <th style="border:1px solid #CBD5E1;padding:4px;color:#B45309;">Kurum Sırası</th>
                 </tr>
               </thead>
@@ -734,7 +1090,7 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
         `;
       }
 
-      // 4. Optik Soru Cevap Şeridi
+      // 4. Optik Soru Cevap Şeridi (A4 Tek Sayfaya Sığacak Kompakt Tasarım)
       const opticalStripsHtml = lessons
         .map((l: any) => {
           const cells = (l.sorular || [])
@@ -743,22 +1099,131 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
                 q.durum === 'DOGRU' ? '#DCFCE7' : q.durum === 'YANLIS' ? '#FEE2E2' : '#F1F5F9';
               const fg =
                 q.durum === 'DOGRU' ? '#15803D' : q.durum === 'YANLIS' ? '#DC2626' : '#64748B';
-              return `<div style="display:inline-block;width:20px;text-align:center;border:1px solid #CBD5E1;border-radius:3px;margin:1px;background:${bg};font-size:8.5px;line-height:1.15;padding:2px 0;">
-                <div style="color:#64748B;font-size:7.5px;">${q.soruNo}</div>
+              return `<div style="display:inline-block;width:16.5px;text-align:center;border:1px solid #CBD5E1;border-radius:2px;margin:0.5px;background:${bg};font-size:7.5px;line-height:1.1;padding:1px 0;">
+                <div style="color:#64748B;font-size:6.5px;">${q.soruNo}</div>
                 <div style="color:${fg};font-weight:800;">${escapeHtml(q.ogrenciCevabi)}</div>
-                <div style="color:#94A3B8;font-size:7.5px;">${escapeHtml(q.dogruCevap)}</div>
+                <div style="color:#94A3B8;font-size:6.5px;">${escapeHtml(q.dogruCevap)}</div>
               </div>`;
             })
             .join('');
 
-          return `<div style="margin-bottom:6px;border:1px solid #E2E8F0;border-radius:6px;padding:5px 7px;background:#FAFAFA;">
-            <div style="font-size:10px;font-weight:700;color:#1E293B;margin-bottom:3px;">
-              ${escapeHtml(l.dersAdi)} (${l.dogruSayisi}D · ${l.yanlisSayisi}Y · ${l.bosSayisi}B = <b>${l.net} Net</b>)
+          return `<div style="margin-bottom:4px;border:1px solid #E2E8F0;border-radius:5px;padding:3px 6px;background:#FAFAFA;">
+            <div style="font-size:9px;font-weight:800;color:#1E293B;margin-bottom:2px;display:flex;justify-content:space-between;">
+              <span>${escapeHtml(l.dersAdi)}</span>
+              <span style="color:#475569;font-weight:700;">${l.dogruSayisi}D · ${l.yanlisSayisi}Y · ${l.bosSayisi}B = <b style="color:#1D4ED8;">${l.net} Net</b> (%${l.basariYuzdesi})</span>
             </div>
-            <div>${cells}</div>
+            <div style="line-height:1;">${cells}</div>
           </div>`;
         })
         .join('');
+
+      // 4b. GÖRSEL GRAFİKLER (1. Doğru/Yanlış/Boş SVG Halka & Genel Net Kıyas Grafiği + 2. Ders Bazlı Öğrenci/Sınıf/Okul Net Karşılaştırma Grafiği)
+      const safeTotalQ = Math.max(1, totalSoru);
+      const pctD = Math.round((totalD * 100) / safeTotalQ);
+      const pctY = Math.round((totalY * 100) / safeTotalQ);
+      const pctB = Math.max(0, 100 - pctD - pctY);
+      const dashD = (totalD * 100) / safeTotalQ;
+      const dashY = (totalY * 100) / safeTotalQ;
+      const offsetY = 100 - dashD;
+
+      const maxNetScale = Math.max(
+        10,
+        totalSoru,
+        Number(totalNet) || 0,
+        Number(totalAvgSinif) || 0,
+        Number(totalAvgOkul) || 0
+      );
+      const stuNetBarH = Math.min(100, Math.max(6, Math.round(((Number(totalNet) || 0) / maxNetScale) * 100)));
+      const clsNetBarH = Math.min(100, Math.max(6, Math.round(((Number(totalAvgSinif) || 0) / maxNetScale) * 100)));
+      const schNetBarH = Math.min(100, Math.max(6, Math.round(((Number(totalAvgOkul) || 0) / maxNetScale) * 100)));
+
+      const lessonBarsHtml = lessons
+        .map((l: any) => {
+          const qMax = Math.max(1, Number(l.soruSayisi) || 20);
+          const sPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.net) || 0) / qMax) * 100)));
+          const cPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.sinifOrtalamaNet) || 0) / qMax) * 100)));
+          const oPct = Math.min(100, Math.max(2, Math.round((Math.max(0, Number(l.okulOrtalamaNet) || 0) / qMax) * 100)));
+          return `
+            <div style="margin-bottom:4px;">
+              <div style="display:flex;justify-content:space-between;font-size:8.5px;font-weight:700;color:#1E293B;margin-bottom:1.5px;">
+                <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:135px;">${escapeHtml(l.dersAdi)}</span>
+                <span style="color:#475569;font-size:8px;">Öğr: <b style="color:#2563EB;">${l.net}</b> · Snf: <b style="color:#10B981;">${l.sinifOrtalamaNet}</b> · Okl: <b style="color:#F59E0B;">${l.okulOrtalamaNet}</b></span>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:1.5px;background:#F1F5F9;padding:2px 3px;border-radius:3px;">
+                <div style="height:4px;width:${sPct}%;background:#2563EB;border-radius:2px;"></div>
+                <div style="height:3.5px;width:${cPct}%;background:#10B981;border-radius:2px;"></div>
+                <div style="height:3.5px;width:${oPct}%;background:#F59E0B;border-radius:2px;"></div>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      const visualChartsRowHtml = `
+        <div style="display:flex;gap:8px;margin-bottom:7px;align-items:stretch;">
+          <!-- Grafik 1: Doğru/Yanlış/Boş SVG Halka + Genel Net Sütun Kıyaslama -->
+          <div style="flex:1;border:1px solid #CBD5E1;border-radius:8px;padding:7px 9px;background:#FFFFFF;display:flex;flex-direction:column;justify-content:space-between;">
+            <div style="font-size:9.5px;font-weight:800;color:#1E3A8A;margin-bottom:4px;border-bottom:1px solid #F1F5F9;padding-bottom:3px;">
+              🎯 SORU DAĞILIMI & GENEL NET KIYAS GRAFİĞİ
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1;">
+              <!-- SVG Donut -->
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div style="position:relative;width:68px;height:68px;">
+                  <svg viewBox="0 0 36 36" style="width:68px;height:68px;transform:rotate(-90deg);">
+                    <circle cx="18" cy="18" r="15.9155" fill="transparent" stroke="#E2E8F0" stroke-width="4.2"></circle>
+                    <circle cx="18" cy="18" r="15.9155" fill="transparent" stroke="#16A34A" stroke-width="4.2" stroke-dasharray="${dashD} ${100 - dashD}" stroke-dashoffset="0"></circle>
+                    <circle cx="18" cy="18" r="15.9155" fill="transparent" stroke="#DC2626" stroke-width="4.2" stroke-dasharray="${dashY} ${100 - dashY}" stroke-dashoffset="${offsetY}"></circle>
+                  </svg>
+                  <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;">
+                    <span style="font-size:10px;font-weight:900;color:#0F172A;">%${totalBasariPct}</span>
+                    <span style="font-size:6.5px;font-weight:700;color:#64748B;">BAŞARI</span>
+                  </div>
+                </div>
+                <div style="font-size:8.5px;line-height:1.45;">
+                  <div><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:#16A34A;margin-right:4px;"></span>Doğru: <b>${totalD}</b> (%${pctD})</div>
+                  <div><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:#DC2626;margin-right:4px;"></span>Yanlış: <b>${totalY}</b> (%${pctY})</div>
+                  <div><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:#CBD5E1;margin-right:4px;"></span>Boş: <b>${totalB}</b> (%${pctB})</div>
+                </div>
+              </div>
+
+              <!-- Dikey Sütun Kıyaslama (Öğrenci vs Sınıf vs Okul) -->
+              <div style="display:flex;align-items:flex-end;gap:10px;height:74px;padding:4px 8px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;">
+                <div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;width:34px;">
+                  <div style="font-size:8px;font-weight:900;color:#2563EB;margin-bottom:2px;">${totalNet}</div>
+                  <div style="width:20px;height:${Math.round(stuNetBarH * 0.45)}px;background:#2563EB;border-radius:3px 3px 0 0;"></div>
+                  <div style="font-size:7.5px;font-weight:800;color:#334155;margin-top:2px;">Öğrenci</div>
+                </div>
+                <div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;width:34px;">
+                  <div style="font-size:8px;font-weight:900;color:#10B981;margin-bottom:2px;">${totalAvgSinif}</div>
+                  <div style="width:20px;height:${Math.round(clsNetBarH * 0.45)}px;background:#10B981;border-radius:3px 3px 0 0;"></div>
+                  <div style="font-size:7.5px;font-weight:800;color:#334155;margin-top:2px;">Sınıf</div>
+                </div>
+                <div style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;width:34px;">
+                  <div style="font-size:8px;font-weight:900;color:#F59E0B;margin-bottom:2px;">${totalAvgOkul}</div>
+                  <div style="width:20px;height:${Math.round(schNetBarH * 0.45)}px;background:#F59E0B;border-radius:3px 3px 0 0;"></div>
+                  <div style="font-size:7.5px;font-weight:800;color:#334155;margin-top:2px;">Okul</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Grafik 2: Ders Bazlı Karşılaştırmalı Bar Grafiği -->
+          <div style="flex:1.25;border:1px solid #CBD5E1;border-radius:8px;padding:7px 9px;background:#FFFFFF;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;border-bottom:1px solid #F1F5F9;padding-bottom:3px;">
+              <span style="font-size:9.5px;font-weight:800;color:#1E3A8A;">📊 DERS BAZLI NET KARŞILAŞTIRMA GRAFİĞİ</span>
+              <span style="font-size:7.5px;font-weight:700;color:#475569;">
+                <span style="color:#2563EB;">■</span> Öğrenci &nbsp;
+                <span style="color:#10B981;">■</span> Sınıf &nbsp;
+                <span style="color:#F59E0B;">■</span> Okul
+              </span>
+            </div>
+            <div style="display:grid;grid-template-columns:${lessons.length > 4 ? '1fr 1fr' : '1fr'};column-gap:10px;">
+              ${lessonBarsHtml}
+            </div>
+          </div>
+        </div>
+      `;
 
       // 5. Konu ve Kazanım Analizi (karne örnek.pdf Sayfa 2)
       let questionKonuRows: any[] = [];
@@ -873,55 +1338,62 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
       }
 
       const isLast = idx === reportsList.length - 1;
-      return `<div style="${isLast ? '' : 'page-break-after: always;'}padding:4px 0;">
+      return `<div class="report-sheet" style="${isLast ? '' : 'page-break-after: always;'}padding:2px 0;">
         
-        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #1E3A8A;padding-bottom:6px;margin-bottom:8px;">
-          <div>
-            <div style="font-size:15px;font-weight:800;color:#1E3A8A;">🎓 ${escapeHtml(examName)} — Öğrenci Sınav Karnesi</div>
-            <div style="font-size:11px;color:#475569;margin-top:2px;">
-              Öğrenci: <b>${escapeHtml(stu.adSoyad)}</b> · Öğr. No: <b>${escapeHtml(stu.ogrenciNo)}</b> · Sınıf: <b>${escapeHtml(stu.sinif)}</b> · Kitapçık: <b>${escapeHtml(stu.kitapcikTuru)}</b> · Tarih: ${escapeHtml(examDate)} · Tür: ${escapeHtml(examTuru)}
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #1E3A8A;padding-bottom:5px;margin-bottom:6px;gap:10px;">
+          <div style="display:flex;align-items:center;gap:10px;flex:1;">
+            ${schoolLogoUrl ? `<img src="${escapeHtml(schoolLogoUrl)}" alt="Okul Logosu" style="width:46px;height:46px;object-fit:contain;border-radius:8px;border:1px solid #CBD5E1;background:#FFF;padding:2px;flex-shrink:0;" />` : ''}
+            <div>
+              ${schoolNameText ? `<div style="font-size:10px;font-weight:800;color:#475569;text-transform:uppercase;letter-spacing:0.3px;">${escapeHtml(schoolNameText)}</div>` : ''}
+              <div style="font-size:14px;font-weight:900;color:#1E3A8A;">🎓 ${escapeHtml(examName)} — Öğrenci Sınav & Analiz Karnesi</div>
+              <div style="font-size:10px;color:#475569;margin-top:2px;">
+                Öğrenci: <b style="color:#0F172A;">${escapeHtml(stu.adSoyad)}</b> · Öğr. No: <b>${escapeHtml(stu.ogrenciNo)}</b> · Sınıf: <b>${escapeHtml(stu.sinif)}</b> · Kitapçık: <b>${escapeHtml(stu.kitapcikTuru)}</b> · Tarih: ${escapeHtml(examDate)} · Tür: <b>${escapeHtml(examTuru)}</b>
+              </div>
             </div>
           </div>
-          <div style="background:#6D28D9;color:#FFF;padding:6px 14px;border-radius:8px;text-align:center;">
-            <div style="font-size:9px;font-weight:700;opacity:0.9;">SINAV PUANI</div>
-            <div style="font-size:18px;font-weight:900;">${stu.puan}</div>
+          <div style="background:linear-gradient(135deg,#6D28D9,#4F46E5);color:#FFF;padding:5px 14px;border-radius:8px;text-align:center;min-width:85px;">
+            <div style="font-size:8px;font-weight:800;letter-spacing:0.4px;opacity:0.9;">SINAV PUANI</div>
+            <div style="font-size:17px;font-weight:900;line-height:1.15;">${stu.puan}</div>
           </div>
         </div>
 
-        Puan ve Dereceler Özeti
-        <div style="display:flex;gap:8px;margin-bottom:10px;">
-          <div style="flex:1;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:8px;padding:6px;text-align:center;">
-            <div style="font-size:15px;font-weight:800;color:#1D4ED8;">${stu.toplamNet} Net</div>
-            <div style="font-size:9.5px;color:#1E40AF;">${stu.toplamDogru}D · ${stu.toplamYanlis}Y · ${stu.toplamBos}B</div>
+        <!-- Puan ve Dereceler Özeti -->
+        <div style="display:flex;gap:6px;margin-bottom:7px;">
+          <div style="flex:1;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:7px;padding:5px;text-align:center;">
+            <div style="font-size:14px;font-weight:900;color:#1D4ED8;">${stu.toplamNet} Net</div>
+            <div style="font-size:9px;font-weight:700;color:#1E40AF;">${stu.toplamDogru}D · ${stu.toplamYanlis}Y · ${stu.toplamBos}B (%${totalBasariPct})</div>
           </div>
-          <div style="flex:1;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;padding:6px;text-align:center;">
-            <div style="font-size:14px;font-weight:800;color:#0F172A;">${stu.sinifOrtalamaNet} / ${stu.okulOrtalamaNet}</div>
-            <div style="font-size:9.5px;color:#475569;">Sınıf Ort. / Okul Ort. Net</div>
+          <div style="flex:1;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:7px;padding:5px;text-align:center;">
+            <div style="font-size:13px;font-weight:800;color:#0F172A;">${stu.sinifOrtalamaNet} / ${stu.okulOrtalamaNet}</div>
+            <div style="font-size:9px;font-weight:600;color:#475569;">Sınıf Ort. / Okul Ort. Net</div>
           </div>
-          <div style="flex:1;background:#FEF3C7;border:1px solid #FDE68A;border-radius:8px;padding:6px;text-align:center;">
-            <div style="font-size:14px;font-weight:800;color:#B45309;">${stu.okulSirasi ? `#${stu.okulSirasi} / ${stu.toplamKatilimci}` : '-'}</div>
-            <div style="font-size:9.5px;color:#92400E;">Okul Derecesi</div>
+          <div style="flex:1;background:#FEF3C7;border:1px solid #FDE68A;border-radius:7px;padding:5px;text-align:center;">
+            <div style="font-size:13px;font-weight:900;color:#B45309;">${stu.okulSirasi ? `#${stu.okulSirasi} / ${stu.toplamKatilimci}` : '-'}</div>
+            <div style="font-size:9px;font-weight:700;color:#92400E;">🏆 Okul Derecesi</div>
           </div>
-          <div style="flex:1;background:#DCFCE7;border:1px solid #86EFAC;border-radius:8px;padding:6px;text-align:center;">
-            <div style="font-size:14px;font-weight:800;color:#15803D;">${stu.sinifSirasi ? `#${stu.sinifSirasi} / ${stu.sinifKatilimci}` : '-'}</div>
-            <div style="font-size:9.5px;color:#166534;">Sınıf (${escapeHtml(stu.sinif)}) Derecesi</div>
+          <div style="flex:1;background:#DCFCE7;border:1px solid #86EFAC;border-radius:7px;padding:5px;text-align:center;">
+            <div style="font-size:13px;font-weight:900;color:#15803D;">${stu.sinifSirasi ? `#${stu.sinifSirasi} / ${stu.sinifKatilimci}` : '-'}</div>
+            <div style="font-size:9px;font-weight:700;color:#166534;">🥇 Sınıf (${escapeHtml(stu.sinif)}) Derecesi</div>
           </div>
         </div>
 
-        Ders Bazlı Performans Tablosu 
-        <div style="font-size:11px;font-weight:800;color:#1E3A8A;margin-bottom:4px;">📚 DERS BAZLI PERFORMANS TABLOSU</div>
-        <table style="width:100%;border-collapse:collapse;font-size:10px;margin-bottom:8px;">
+        <!-- Görsel Grafikler Satırı -->
+        ${visualChartsRowHtml}
+
+        <!-- Ders Bazlı Performans Tablosu -->
+        <div style="font-size:10px;font-weight:800;color:#1E3A8A;margin-bottom:3px;">📚 DERS BAZLI PERFORMANS TABLOSU</div>
+        <table style="width:100%;border-collapse:collapse;font-size:9.5px;margin-bottom:6px;">
           <thead>
             <tr style="background:#F1F5F9;">
-              <th style="border:1px solid #CBD5E1;padding:4px 6px;text-align:left;">Ders Adı</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;">Soru</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;color:#15803D;">Doğru</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;color:#DC2626;">Yanlış</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;">Boş</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;color:#1D4ED8;">Öğrenci Net</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;">Sınıf Ort.</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;">Okul Ort.</th>
-              <th style="border:1px solid #CBD5E1;padding:4px;">Başarı %</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px 6px;text-align:left;">Ders Adı</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;">Soru</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;color:#15803D;">Doğru</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;color:#DC2626;">Yanlış</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;">Boş</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;color:#1D4ED8;">Öğrenci Net</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;">Sınıf Ort.</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;">Okul Ort.</th>
+              <th style="border:1px solid #CBD5E1;padding:3.5px;">Başarı %</th>
             </tr>
           </thead>
           <tbody>
@@ -932,14 +1404,14 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
 
         ${grupOzetleriHtml}
 
-        Son Sınavların Karşılaştırmalı Sonuçları 
+        <!-- Son Sınavların Karşılaştırmalı Sonuçları -->
         ${recentExamsHtml}
 
-        Soru ve Cevap Anahtarı
-        <div style="font-size:11px;font-weight:800;color:#1E3A8A;margin-bottom:4px;margin-top:6px;">🔍 SORU VE CEVAP ANAHTARI ŞERİDİ (Üst: Soru No · Orta: Öğrenci Cevabı · Alt: Doğru Cevap)</div>
+        <!-- Soru ve Cevap Anahtarı -->
+        <div style="font-size:10px;font-weight:800;color:#1E3A8A;margin-bottom:3px;margin-top:4px;">🔍 SORU VE CEVAP ANAHTARI ŞERİDİ (Üst: Soru No · Orta: Öğrenci Cevabı · Alt: Doğru Cevap)</div>
         ${opticalStripsHtml}
 
-        Konu ve Kazanım Analizi (varsa)
+        <!-- Konu ve Kazanım Analizi (varsa) -->
         ${page2Html}
       </div>`;
     })
@@ -951,15 +1423,17 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
 <meta charset="UTF-8" />
 <title>${escapeHtml(examName)} - Öğrenci Karneleri (${reportsList.length})</title>
 <style>
-  @page { size: A4 portrait; margin: 10mm; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0F172A; margin: 0; padding: 0; }
+  @page { size: A4 portrait; margin: 6mm 8mm; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0F172A; margin: 0; padding: 0; background: #FFF; }
+  .report-sheet { width: 100%; max-width: 194mm; margin: 0 auto; }
   @media print { .no-print { display: none !important; } }
 </style>
 </head>
 <body>
-  <div class="no-print" style="background:#1E3A8A;color:#FFF;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-radius:6px;">
-    <span>📑 <b>${escapeHtml(examName)}</b> — Toplam <b>${reportsList.length} Öğrenci Karnesi</b> hazırlandı. Her öğrenci ayrı sayfaya basılır.</span>
-    <button onclick="window.print()" style="background:#FFF;color:#1E3A8A;border:none;padding:6px 14px;border-radius:6px;font-weight:800;cursor:pointer;">🖨️ Tüm Karneleri Yazdır / PDF Kaydet</button>
+  <div class="no-print" style="background:#1E3A8A;color:#FFF;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;border-radius:6px;">
+    <span>📑 <b>${escapeHtml(examName)}</b> — Toplam <b>${reportsList.length} Öğrenci Karnesi</b> (A4 Baskı Formatında) hazırlandı.</span>
+    <button onclick="window.print()" style="background:#FFF;color:#1E3A8A;border:none;padding:6px 14px;border-radius:6px;font-weight:800;cursor:pointer;">🖨️ A4 Yazdır / PDF Kaydet</button>
   </div>
   ${pagesHtml}
 </body>
@@ -967,4 +1441,463 @@ export const printOptikStudentReportsPdf = (examInfo: any, reportsList: any[]) =
 
   openPrintHtmlWindow(html, `${examName} - Karneler (${reportsList.length})`);
 };
+
+export const printOptikChartsPdf = (exam: any, examStats: any) => {
+  if (!examStats) {
+    showAlert('Uyarı', 'Yazdırılacak başarı grafiği verisi henüz yüklenmedi.');
+    return;
+  }
+
+  const examName = exam?.sinavAdi || examStats?.exam?.sinavAdi || 'Optik Sınav';
+  const examType = String(exam?.sinavTuru || examStats?.exam?.sinavTuru || 'SERBEST').toUpperCase();
+  const dateStr = exam?.uygulamaTarihi
+    ? new Date(exam.uygulamaTarihi).toLocaleDateString('tr-TR')
+    : new Date().toLocaleDateString('tr-TR');
+
+  const summary = examStats.schoolSummary || {};
+  const lessonAverages: any[] = Array.isArray(examStats.lessonAverages) ? examStats.lessonAverages : [];
+  const classComparisons: any[] = Array.isArray(examStats.classComparisons) ? examStats.classComparisons : [];
+  const recentSameTypeExams: any[] = Array.isArray(examStats.recentSameTypeExams) ? examStats.recentSameTypeExams : [];
+
+  const recentExamsSectionHtml = (() => {
+    if (recentSameTypeExams.length === 0) return '';
+    const maxNet = Math.max(1, ...recentSameTypeExams.map((x) => Number(x.averageNet || 0)));
+    const rowH = 24;
+    const svgH = recentSameTypeExams.length * rowH + 14;
+    const svgRows = recentSameTypeExams
+      .map((se, idx) => {
+        const y = 8 + idx * rowH;
+        const net = Number(se.averageNet || 0);
+        const w = Math.max(8, Math.round((net / maxNet) * 300));
+        const fill = se.isCurrentExam ? '#4F46E5' : '#3B82F6';
+        const label = String(se.sinavAdi || '').slice(0, 22);
+        return `
+          <text x="8" y="${y + 13}" font-size="9.5" font-weight="${se.isCurrentExam ? '800' : '700'}" fill="${se.isCurrentExam ? '#3730A3' : '#0F172A'}">${se.isCurrentExam ? '★ ' : ''}${escapeHtml(label)}</text>
+          <rect x="175" y="${y + 3}" width="${w}" height="13" rx="4" fill="${fill}" />
+          <text x="${182 + w}" y="${y + 13}" font-size="9.5" font-weight="800" fill="#1E293B">${net} Net · ${se.averageScore ?? 0} Puan</text>
+        `;
+      })
+      .join('');
+
+    const tblRows = recentSameTypeExams
+      .map((se, idx) => {
+        const dStr = se.uygulamaTarihi ? new Date(se.uygulamaTarihi).toLocaleDateString('tr-TR') : '-';
+        return `
+          <tr style="background:${se.isCurrentExam ? '#EEF2FF' : idx % 2 === 0 ? '#FFFFFF' : '#F8FAFC'};">
+            <td style="border:1px solid #CBD5E1;padding:4px 6px;">${dStr}</td>
+            <td style="border:1px solid #CBD5E1;padding:4px 6px;font-weight:${se.isCurrentExam ? '800' : '700'};color:${se.isCurrentExam ? '#3730A3' : '#0F172A'};">${se.isCurrentExam ? '★ ' : ''}${escapeHtml(se.sinavAdi)}</td>
+            <td style="border:1px solid #CBD5E1;padding:4px;text-align:center;">${se.participantCount ?? 0}</td>
+            <td style="border:1px solid #CBD5E1;padding:4px;text-align:center;font-weight:800;color:#1D4ED8;background:#EFF6FF;">${se.averageNet ?? 0}</td>
+            <td style="border:1px solid #CBD5E1;padding:4px;text-align:center;font-weight:800;color:#7C3AED;">${se.averageScore ?? 0}</td>
+            <td style="border:1px solid #CBD5E1;padding:4px;text-align:center;font-weight:700;color:#059669;">${se.maxScore ?? 0}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    return `
+      <div style="margin-top:14px;page-break-inside:avoid;">
+        <div style="font-size:12px;font-weight:800;color:#1E3A8A;margin-bottom:6px;">📈 SON ${escapeHtml(examType)} SINAVLARI KARŞILAŞTIRMALI KIYASLAMASI</div>
+        <svg viewBox="0 0 640 ${svgH}" style="width:100%;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:4px;">
+          ${svgRows}
+        </svg>
+        <table style="width:100%;border-collapse:collapse;font-size:10px;margin-top:8px;">
+          <thead>
+            <tr style="background:#F1F5F9;">
+              <th style="border:1px solid #CBD5E1;padding:5px 6px;text-align:left;">Tarih</th>
+              <th style="border:1px solid #CBD5E1;padding:5px 6px;text-align:left;">Sınav Adı</th>
+              <th style="border:1px solid #CBD5E1;padding:5px;">Katılım</th>
+              <th style="border:1px solid #CBD5E1;padding:5px;color:#1D4ED8;">Ort. Net</th>
+              <th style="border:1px solid #CBD5E1;padding:5px;color:#7C3AED;">Ort. Puan</th>
+              <th style="border:1px solid #CBD5E1;padding:5px;color:#059669;">En Yüksek Puan</th>
+            </tr>
+          </thead>
+          <tbody>${tblRows}</tbody>
+        </table>
+      </div>
+    `;
+  })();
+
+  // SVG Ders Bazlı Başarı Bar Grafiği
+  const lessonBarChartSvg = (() => {
+    if (lessonAverages.length === 0) return '';
+    const barW = 46;
+    const gap = 18;
+    const chartW = Math.max(520, lessonAverages.length * (barW + gap) + 50);
+    const chartH = 190;
+    const baseLineY = 148;
+    const maxH = 115;
+
+    const bars = lessonAverages
+      .map((l, idx) => {
+        const pct = Math.max(0, Math.min(100, Number(l.basariYuzdesi || 0)));
+        const h = Math.round((pct / 100) * maxH);
+        const x = 36 + idx * (barW + gap);
+        const y = baseLineY - h;
+        const fill = pct >= 75 ? '#10B981' : pct >= 50 ? '#3B82F6' : '#F59E0B';
+        const shortLabel = String(l.dersAdi || '').slice(0, 9);
+        return `
+          <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="5" fill="${fill}" />
+          <text x="${x + barW / 2}" y="${y - 5}" text-anchor="middle" font-size="10" font-weight="800" fill="#0F172A">%${pct}</text>
+          <text x="${x + barW / 2}" y="${baseLineY + 13}" text-anchor="middle" font-size="9" font-weight="700" fill="#334155">${escapeHtml(shortLabel)}</text>
+          <text x="${x + barW / 2}" y="${baseLineY + 25}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#1D4ED8">${l.ortalamaNet ?? 0} Net</text>
+        `;
+      })
+      .join('');
+
+    return `
+      <svg viewBox="0 0 ${chartW} ${chartH}" style="width:100%;max-height:190px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:4px;">
+        <line x1="28" y1="${baseLineY}" x2="${chartW - 16}" y2="${baseLineY}" stroke="#CBD5E1" stroke-width="1.5" />
+        <line x1="28" y1="${baseLineY - maxH}" x2="${chartW - 16}" y2="${baseLineY - maxH}" stroke="#E2E8F0" stroke-dasharray="3,3" />
+        <line x1="28" y1="${baseLineY - maxH / 2}" x2="${chartW - 16}" y2="${baseLineY - maxH / 2}" stroke="#E2E8F0" stroke-dasharray="3,3" />
+        ${bars}
+      </svg>
+    `;
+  })();
+
+  // SVG Şube Karşılaştırmalı Yatay Bar Grafiği
+  const classBarChartSvg = (() => {
+    if (classComparisons.length === 0) return '';
+    const maxNet = Math.max(1, ...classComparisons.map((c) => Number(c.ortalamaNet || 0)));
+    const rowH = 26;
+    const svgH = classComparisons.length * rowH + 18;
+    const palette = ['#2563EB', '#059669', '#7C3AED', '#D97706', '#0284C7', '#DC2626'];
+
+    const rowsSvg = classComparisons
+      .map((c, idx) => {
+        const y = 10 + idx * rowH;
+        const net = Number(c.ortalamaNet || 0);
+        const barLen = Math.max(8, Math.round((net / maxNet) * 340));
+        const fill = palette[idx % palette.length];
+        return `
+          <text x="8" y="${y + 14}" font-size="10.5" font-weight="800" fill="#0F172A">${idx + 1}. ${escapeHtml(c.sinif)}</text>
+          <rect x="115" y="${y + 3}" width="${barLen}" height="15" rx="4" fill="${fill}" />
+          <text x="${122 + barLen}" y="${y + 14}" font-size="10" font-weight="800" fill="#1E293B">${net} Net · ${c.ortalamaPuan ?? 0} Puan (${c.katilimciSayisi ?? 0} öğr.)</text>
+        `;
+      })
+      .join('');
+
+    return `
+      <svg viewBox="0 0 640 ${svgH}" style="width:100%;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:4px;">
+        ${rowsSvg}
+      </svg>
+    `;
+  })();
+
+  const lessonRowsHtml = lessonAverages
+    .map((l) => {
+      const pct = Number(l.basariYuzdesi || 0);
+      const barColor = pct >= 75 ? '#10B981' : pct >= 50 ? '#3B82F6' : '#EF4444';
+      return `
+        <tr>
+          <td style="border:1px solid #CBD5E1;padding:5px 8px;font-weight:700;">${escapeHtml(l.dersAdi)}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;">${l.soruSayisi ?? 0}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;color:#15803D;font-weight:700;">${l.ortalamaDogru ?? 0}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;color:#DC2626;font-weight:700;">${l.ortalamaYanlis ?? 0}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;color:#64748B;">${l.ortalamaBos ?? 0}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;color:#1D4ED8;font-weight:800;background:#EFF6FF;">${l.ortalamaNet ?? 0}</td>
+          <td style="border:1px solid #CBD5E1;padding:5px;min-width:110px;">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <div style="flex:1;height:8px;background:#E2E8F0;border-radius:4px;overflow:hidden;">
+                <div style="width:${Math.min(100, pct)}%;height:100%;background:${barColor};"></div>
+              </div>
+              <span style="font-size:9.5px;font-weight:800;color:${barColor};">%${pct}</span>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const classRowsHtml = classComparisons
+    .map(
+      (c, idx) => `
+      <tr style="background:${idx % 2 === 0 ? '#FFFFFF' : '#F8FAFC'};">
+        <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;font-weight:800;">#${idx + 1}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px 8px;font-weight:800;color:#1E3A8A;">${escapeHtml(c.sinif)}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;">${c.katilimciSayisi ?? 0}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;font-weight:800;color:#1D4ED8;background:#EFF6FF;">${c.ortalamaNet ?? 0}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;font-weight:800;color:#7C3AED;">${c.ortalamaPuan ?? 0}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px;text-align:center;font-weight:700;color:#059669;">${c.enYuksekNet ?? 0}</td>
+        <td style="border:1px solid #CBD5E1;padding:5px 8px;font-size:9.5px;">${escapeHtml(c.birinciOgrenci || '-')}</td>
+      </tr>
+    `
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(examName)} - Okul ve Şube Başarı Grafikleri</title>
+<style>
+  @page { size: A4 portrait; margin: 10mm; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0F172A; margin: 0; padding: 0; background: #FFF; }
+  @media print { .no-print { display: none !important; } }
+</style>
+</head>
+<body>
+  <div class="no-print" style="background:#1E3A8A;color:#FFF;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-radius:6px;">
+    <span>📊 <b>${escapeHtml(examName)}</b> — Okul ve Şube Başarı Grafikleri PDF Önizlemesi</span>
+    <button onclick="window.print()" style="background:#FFF;color:#1E3A8A;border:none;padding:6px 14px;border-radius:6px;font-weight:800;cursor:pointer;">🖨️ Yazdır / PDF Kaydet</button>
+  </div>
+
+  <div style="background:linear-gradient(135deg,#1E3A8A,#2563EB);color:#FFF;padding:12px 16px;border-radius:10px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <div style="font-size:15px;font-weight:900;">📊 OKUL VE ŞUBE BAŞARI GRAFİKLERİ RAPORU</div>
+      <div style="font-size:11px;opacity:0.92;margin-top:2px;"><b>${escapeHtml(examName)}</b> · Tür: ${escapeHtml(examType)} · Tarih: ${escapeHtml(dateStr)}</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.18);padding:6px 10px;border-radius:8px;font-size:11px;font-weight:800;">
+      👥 ${summary.participantCount ?? 0} Katılımcı (%${summary.participationRate ?? 0})
+    </div>
+  </div>
+
+  <div style="display:flex;gap:8px;margin-bottom:14px;">
+    <div style="flex:1;background:#F0F9FF;border:1px solid #BAE6FD;border-radius:8px;padding:8px;text-align:center;">
+      <div style="font-size:16px;font-weight:900;color:#0284C7;">${summary.participantCount ?? 0}</div>
+      <div style="font-size:9.5px;font-weight:700;color:#0369A1;">Sınava Katılım (%${summary.participationRate ?? 0})</div>
+    </div>
+    <div style="flex:1;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:8px;padding:8px;text-align:center;">
+      <div style="font-size:16px;font-weight:900;color:#2563EB;">${summary.averageNet ?? 0}</div>
+      <div style="font-size:9.5px;font-weight:700;color:#1D4ED8;">Okul Ortalama Net</div>
+    </div>
+    <div style="flex:1;background:#F5F3FF;border:1px solid #DDD6FE;border-radius:8px;padding:8px;text-align:center;">
+      <div style="font-size:16px;font-weight:900;color:#7C3AED;">${summary.averageScore ?? 0}</div>
+      <div style="font-size:9.5px;font-weight:700;color:#6D28D9;">Ortalama Puan (Min: ${summary.minScore ?? '-'})</div>
+    </div>
+    <div style="flex:1;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:8px;padding:8px;text-align:center;">
+      <div style="font-size:16px;font-weight:900;color:#059669;">${summary.maxScore ?? 0}</div>
+      <div style="font-size:9.5px;font-weight:700;color:#047857;">En Yüksek Puan</div>
+    </div>
+  </div>
+
+  <div style="margin-bottom:14px;">
+    <div style="font-size:12px;font-weight:800;color:#1E3A8A;margin-bottom:6px;">📚 DERS BAZLI BAŞARI YÜZDESİ VE ORTALAMA NET GRAFİĞİ</div>
+    ${lessonBarChartSvg}
+    <table style="width:100%;border-collapse:collapse;font-size:10px;margin-top:8px;">
+      <thead>
+        <tr style="background:#F1F5F9;">
+          <th style="border:1px solid #CBD5E1;padding:5px 8px;text-align:left;">Ders Adı</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;">Soru</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#15803D;">Ort. D</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#DC2626;">Ort. Y</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;">Ort. B</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#1D4ED8;">Ort. Net</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;">Başarı %</th>
+        </tr>
+      </thead>
+      <tbody>${lessonRowsHtml}</tbody>
+    </table>
+  </div>
+
+  <div style="page-break-inside:avoid;">
+    <div style="font-size:12px;font-weight:800;color:#1E3A8A;margin-bottom:6px;">🏫 SINIF / ŞUBE KARŞILAŞTIRMALI BAŞARI SIRALAMASI</div>
+    ${classBarChartSvg}
+    <table style="width:100%;border-collapse:collapse;font-size:10px;margin-top:8px;">
+      <thead>
+        <tr style="background:#F1F5F9;">
+          <th style="border:1px solid #CBD5E1;padding:5px;">Sıra</th>
+          <th style="border:1px solid #CBD5E1;padding:5px 8px;text-align:left;">Sınıf / Şube</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;">Katılım</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#1D4ED8;">Ort. Net</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#7C3AED;">Ort. Puan</th>
+          <th style="border:1px solid #CBD5E1;padding:5px;color:#059669;">En Yüksek Net</th>
+          <th style="border:1px solid #CBD5E1;padding:5px 8px;text-align:left;">Şube Birincisi</th>
+        </tr>
+      </thead>
+      <tbody>${classRowsHtml}</tbody>
+    </table>
+  </div>
+
+  ${recentExamsSectionHtml}
+</body>
+</html>`;
+
+  openPrintHtmlWindow(html, `${examName} - Başarı Grafikleri`);
+};
+
+export const printOptikQuestionsPdf = (exam: any, examStats: any, classFilter: string = 'ALL') => {
+  if (!examStats) {
+    showAlert('Uyarı', 'Yazdırılacak soru ve çeldirici analizi verisi henüz yüklenmedi.');
+    return;
+  }
+
+  const examName = exam?.sinavAdi || examStats?.exam?.sinavAdi || 'Optik Sınav';
+  const examType = String(exam?.sinavTuru || examStats?.exam?.sinavTuru || 'SERBEST').toUpperCase();
+  const scopeLabel = classFilter === 'ALL' ? 'Tüm Şubeler' : `${classFilter} Şubesi`;
+  const participantCount = examStats?.schoolSummary?.participantCount ?? 0;
+
+  const topicSummaries: any[] = Array.isArray(examStats.topicSummaries) ? examStats.topicSummaries : [];
+  const lessonItemAnalyses: any[] = Array.isArray(examStats.lessonItemAnalyses) ? examStats.lessonItemAnalyses : [];
+
+  const topicHtml =
+    topicSummaries.length > 0
+      ? `
+      <div style="margin-bottom:14px;">
+        <div style="font-size:12px;font-weight:800;color:#1E3A8A;margin-bottom:6px;">🎯 KONU & KAZANIM BAŞARI ÖZETİ (${escapeHtml(scopeLabel)})</div>
+        <table style="width:100%;border-collapse:collapse;font-size:9.5px;">
+          <thead>
+            <tr style="background:#F1F5F9;">
+              <th style="border:1px solid #CBD5E1;padding:4px 6px;text-align:left;">Ders</th>
+              <th style="border:1px solid #CBD5E1;padding:4px 6px;text-align:left;">Konu / Kazanım</th>
+              <th style="border:1px solid #CBD5E1;padding:4px;">D / Y / B</th>
+              <th style="border:1px solid #CBD5E1;padding:4px;">Başarı %</th>
+              <th style="border:1px solid #CBD5E1;padding:4px;">Durum</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${topicSummaries
+              .map((t) => {
+                const pct = Number(t.basariYuzdesi || 0);
+                const c = pct >= 75 ? '#10B981' : pct >= 50 ? '#3B82F6' : '#EF4444';
+                return `
+                  <tr>
+                    <td style="border:1px solid #E2E8F0;padding:4px 6px;font-weight:700;">${escapeHtml(t.dersAdi)}</td>
+                    <td style="border:1px solid #E2E8F0;padding:4px 6px;">${escapeHtml(t.konuAdi)}${t.kazanimAciklamasi ? `<div style="font-size:8.5px;color:#64748B;">${escapeHtml(t.kazanimAciklamasi)}</div>` : ''}</td>
+                    <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;">${t.toplamDogru}/${t.toplamYanlis}/${t.toplamBos}</td>
+                    <td style="border:1px solid #E2E8F0;padding:4px;min-width:95px;">
+                      <div style="display:flex;align-items:center;gap:4px;">
+                        <div style="flex:1;height:7px;background:#E2E8F0;border-radius:4px;overflow:hidden;">
+                          <div style="width:${Math.min(100, pct)}%;height:100%;background:${c};"></div>
+                        </div>
+                        <span style="font-weight:800;color:${c};">%${pct}</span>
+                      </div>
+                    </td>
+                    <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:${c};">${escapeHtml(t.durum)}</td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `
+      : '';
+
+  const lessonsHtml = lessonItemAnalyses
+    .map((la) => {
+      const sorular: any[] = Array.isArray(la.sorular) ? la.sorular : [];
+      const rows = sorular
+        .map((q) => {
+          const dist = q.secenekDagilimi || {};
+          const opts = ['A', 'B', 'C', 'D', 'E'];
+          const total = Math.max(
+            1,
+            Number(q.dogruSayisi || 0) + Number(q.yanlisSayisi || 0) + Number(q.bosSayisi || 0)
+          );
+          const correctKey = String(q.dogruCevapA || '').toUpperCase();
+
+          let topDistKey = '';
+          let topDistVal = 0;
+          opts.forEach((o) => {
+            const v = Number(dist[o] || 0);
+            if (o !== correctKey && v > topDistVal) {
+              topDistVal = v;
+              topDistKey = o;
+            }
+          });
+
+          const pct = Number(q.dogruYuzdesi || 0);
+          const diffColor = pct >= 75 ? '#15803D' : pct >= 45 ? '#1D4ED8' : '#DC2626';
+          const diffBg = pct >= 75 ? '#DCFCE7' : pct >= 45 ? '#DBEAFE' : '#FEE2E2';
+
+          const distBadges = [...opts, 'Bos']
+            .map((o) => {
+              const cnt = Number(dist[o] || 0);
+              const oPct = Math.round((cnt * 100) / total);
+              const isCorr = o === correctKey;
+              const isTopDist = o === topDistKey && cnt > 0;
+              const bg = isCorr ? '#DCFCE7' : isTopDist ? '#FEE2E2' : '#F8FAFC';
+              const fg = isCorr ? '#15803D' : isTopDist ? '#DC2626' : '#475569';
+              const border = isCorr ? '#86EFAC' : isTopDist ? '#FCA5A5' : '#E2E8F0';
+              return `<span style="display:inline-block;padding:1px 4px;margin:1px;border-radius:4px;border:1px solid ${border};background:${bg};color:${fg};font-size:8.5px;font-weight:${isCorr || isTopDist ? '800' : '600'};">${o === 'Bos' ? 'Boş' : o}:${cnt}(%${oPct})</span>`;
+            })
+            .join('');
+
+          return `
+            <tr>
+              <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;">${q.soruNo}</td>
+              <td style="border:1px solid #E2E8F0;padding:4px 6px;font-size:9px;">${escapeHtml(q.konuAdi || `Soru #${q.soruNo}`)}</td>
+              <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:900;color:#15803D;background:#F0FDF4;">${escapeHtml(correctKey || '-')}</td>
+              <td style="border:1px solid #E2E8F0;padding:4px;min-width:80px;">
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <div style="flex:1;height:7px;background:#E2E8F0;border-radius:4px;overflow:hidden;">
+                    <div style="width:${Math.min(100, pct)}%;height:100%;background:${diffColor};"></div>
+                  </div>
+                  <span style="font-size:9px;font-weight:800;color:${diffColor};">%${pct}</span>
+                </div>
+              </td>
+              <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;">
+                <span style="background:${diffBg};color:${diffColor};padding:2px 6px;border-radius:10px;font-size:8.5px;font-weight:800;">${escapeHtml(q.zorlukDuzeyi || '-')}</span>
+              </td>
+              <td style="border:1px solid #E2E8F0;padding:4px;text-align:center;font-weight:800;color:${topDistVal > 0 ? '#DC2626' : '#64748B'};">
+                ${topDistVal > 0 ? `⚠️ ${topDistKey} (%${Math.round((topDistVal * 1000) / total) / 10})` : '-'}
+              </td>
+              <td style="border:1px solid #E2E8F0;padding:3px 4px;">${distBadges}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      return `
+        <div style="margin-bottom:14px;page-break-inside:avoid;">
+          <div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:6px 6px 0 0;padding:6px 10px;font-size:11px;font-weight:800;color:#1E3A8A;">
+            📘 ${escapeHtml(la.dersAdi)} (${la.soruSayisi ?? sorular.length} Soru)
+          </div>
+          <table style="width:100%;border-collapse:collapse;font-size:9px;">
+            <thead>
+              <tr style="background:#F8FAFC;">
+                <th style="border:1px solid #CBD5E1;padding:4px;width:34px;">No</th>
+                <th style="border:1px solid #CBD5E1;padding:4px 6px;text-align:left;">Konu / Kazanım</th>
+                <th style="border:1px solid #CBD5E1;padding:4px;width:44px;">Cevap</th>
+                <th style="border:1px solid #CBD5E1;padding:4px;width:88px;">Doğru %</th>
+                <th style="border:1px solid #CBD5E1;padding:4px;width:88px;">Zorluk</th>
+                <th style="border:1px solid #CBD5E1;padding:4px;width:78px;">Çeldirici</th>
+                <th style="border:1px solid #CBD5E1;padding:4px 6px;text-align:left;">Şık İşaretlenme Dağılımı</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      `;
+    })
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(examName)} - Soru ve Çeldirici Analizi</title>
+<style>
+  @page { size: A4 landscape; margin: 8mm; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0F172A; margin: 0; padding: 0; background: #FFF; }
+  @media print { .no-print { display: none !important; } }
+</style>
+</head>
+<body>
+  <div class="no-print" style="background:#1E3A8A;color:#FFF;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;border-radius:6px;">
+    <span>🔬 <b>${escapeHtml(examName)}</b> (${escapeHtml(scopeLabel)}) — Soru, Çeldirici & Kazanım Analizi PDF Önizlemesi</span>
+    <button onclick="window.print()" style="background:#FFF;color:#1E3A8A;border:none;padding:6px 14px;border-radius:6px;font-weight:800;cursor:pointer;">🖨️ Yazdır / PDF Kaydet</button>
+  </div>
+
+  <div style="background:linear-gradient(135deg,#312E81,#4F46E5);color:#FFF;padding:10px 14px;border-radius:8px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <div style="font-size:14px;font-weight:900;">🔬 SORU ZORLUK İNDEKSİ, ÇELDİRİCİ & KAZANIM ANALİZİ</div>
+      <div style="font-size:10.5px;opacity:0.92;margin-top:2px;"><b>${escapeHtml(examName)}</b> · Tür: ${escapeHtml(examType)} · Kapsam: ${escapeHtml(scopeLabel)}</div>
+    </div>
+    <div style="background:rgba(255,255,255,0.18);padding:5px 10px;border-radius:8px;font-size:10.5px;font-weight:800;">
+      👥 ${participantCount} Öğrenci · <span style="color:#86EFAC;">Yeşil: Doğru</span> · <span style="color:#FCA5A5;">Kırmızı: En Güçlü Çeldirici</span>
+    </div>
+  </div>
+
+  ${topicHtml}
+  ${lessonsHtml}
+</body>
+</html>`;
+
+  openPrintHtmlWindow(html, `${examName} - Soru ve Çeldirici Analizi (${scopeLabel})`);
+};
+
 

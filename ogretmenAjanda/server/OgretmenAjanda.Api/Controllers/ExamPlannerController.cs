@@ -651,28 +651,21 @@ namespace OgretmenAjanda.Api.Controllers
             var exam = await _context.WrittenExams.FindAsync(id);
             if (exam == null) return NotFound(new { success = false, message = "Sınav bulunamadı." });
 
-            if (req.SelectedRoomIds == null || !req.SelectedRoomIds.Any())
-            {
-                return BadRequest(new { success = false, message = "En az bir salon seçmelisiniz." });
-            }
-
             if (req.SelectedBranches == null || !req.SelectedBranches.Any())
             {
                 return BadRequest(new { success = false, message = "En az bir şube seçmelisiniz." });
             }
 
-            var rooms = await _context.ExamHalls
-                .Where(r => req.SelectedRoomIds.Contains(r.Id) && r.SchoolId == exam.SchoolId)
-                .OrderBy(r => r.OrderIndex)
-                .ThenBy(r => r.RoomName)
-                .ToListAsync();
+            var mode = !string.IsNullOrWhiteSpace(req.DistributionMode)
+                ? req.DistributionMode.Trim().ToLowerInvariant()
+                : (req.IsButterfly ? "butterfly" : "homogeneous");
 
-            if (!rooms.Any())
+            var isBranchInClass = mode == "branch_inclass";
+
+            if (!isBranchInClass && (req.SelectedRoomIds == null || !req.SelectedRoomIds.Any()))
             {
-                return BadRequest(new { success = false, message = "Seçilen salonlar bulunamadı." });
+                return BadRequest(new { success = false, message = "En az bir salon seçmelisiniz." });
             }
-
-            var totalCapacity = rooms.Sum(r => r.Capacity);
 
             // Şubelerdeki öğrencileri çek
             var allStudents = await _context.Students
@@ -694,6 +687,112 @@ namespace OgretmenAjanda.Api.Controllers
                 return BadRequest(new { success = false, message = "Seçilen şubelerde kayıtlı öğrenci bulunamadı." });
             }
 
+            // Şube-Ders eşleme tablosu
+            var lessonMap = req.BranchLessons ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // O günün haftanın günü numarası (Pazartesi=1, Salı=2, Çarşamba=3, Perşembe=4, Cuma=5, Cmt=6, Paz=7)
+            int dayOfWeekNum = exam.ExamDate.DayOfWeek switch
+            {
+                DayOfWeek.Monday => 1,
+                DayOfWeek.Tuesday => 2,
+                DayOfWeek.Wednesday => 3,
+                DayOfWeek.Thursday => 4,
+                DayOfWeek.Friday => 5,
+                DayOfWeek.Saturday => 6,
+                _ => 1
+            };
+
+            // Programdan o saatteki öğretmenleri çek (Gözetmen tespiti için)
+            var scheduleAtExamHour = await _context.ScheduleItems
+                .Where(si => si.SchoolId == exam.SchoolId && si.DayOfWeek == dayOfWeekNum && si.LessonHour == exam.LessonHour)
+                .ToListAsync();
+
+            // Eski oturma planını temizle
+            var oldSeatings = await _context.ExamSeatings.Where(s => s.WrittenExamId == id).ToListAsync();
+            _context.ExamSeatings.RemoveRange(oldSeatings);
+
+            var rnd = new Random();
+
+            // =========================================================================
+            // SEÇENEK 2: KENDİ ŞUBESİ İÇİNDE KAR VE KENDİ ŞUBESİNE OTURT (branch_inclass)
+            // =========================================================================
+            if (isBranchInClass)
+            {
+                var newSeatingsBranch = new List<ExamSeating>();
+                foreach (var branchKey in req.SelectedBranches)
+                {
+                    var branchStudents = candidateStudents
+                        .Where(s => {
+                            var (g, sec) = GradeSectionNormalizer.Normalize(s.Grade, s.Section);
+                            var k1 = $"{g}-{sec}".Trim();
+                            var k2 = $"{s.Grade}-{s.Section}".Trim();
+                            return string.Equals(k1, branchKey.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(k2, branchKey.Trim(), StringComparison.OrdinalIgnoreCase);
+                        })
+                        .OrderBy(_ => rnd.Next()) // Kendi şubesi içinde karıştır
+                        .ToList();
+
+                    if (!branchStudents.Any()) continue;
+
+                    var lessonName = lessonMap.GetValueOrDefault(branchKey, "Yazılı Sınav");
+
+                    // Bu şubeye o gün ve ders saatinde dersi olan öğretmen (Gözetmen)
+                    var matchedSchedule = scheduleAtExamHour.FirstOrDefault(si =>
+                        string.Equals($"{si.Grade}-{si.Section}".Trim(), branchKey.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrEmpty(si.Classroom) && string.Equals(si.Classroom.Trim(), branchKey.Trim(), StringComparison.OrdinalIgnoreCase))
+                    );
+
+                    string? proctorName = matchedSchedule?.TeacherName;
+                    Guid? proctorId = matchedSchedule?.TeacherId;
+
+                    int seatNum = 1;
+                    foreach (var st in branchStudents)
+                    {
+                        newSeatingsBranch.Add(new ExamSeating
+                        {
+                            WrittenExamId = id,
+                            SchoolId = exam.SchoolId,
+                            StudentId = st.Id,
+                            StudentNumber = st.StudentNumber,
+                            FullName = st.FullName,
+                            Grade = st.Grade,
+                            Section = st.Section,
+                            LessonName = lessonName,
+                            RoomName = branchKey, // Kendi şubesine oturt
+                            SeatNumber = seatNum++,
+                            ProctorTeacherName = proctorName,
+                            ProctorTeacherId = proctorId
+                        });
+                    }
+                }
+
+                _context.ExamSeatings.AddRange(newSeatingsBranch);
+                await _context.SaveChangesAsync();
+                await LogActionAsync(exam.SchoolId, "PLACE_STUDENTS", "WrittenExam", exam.Id.ToString(), $"'{exam.Name}' sınavı için {newSeatingsBranch.Count} öğrenci kendi şubelerinde karıştırılarak yerleştirildi.");
+
+                return Ok(new
+                {
+                    success = true,
+                    message = $"{newSeatingsBranch.Count} öğrenci kendi şubesinde sıraları karıştırılarak başarıyla yerleştirildi.",
+                    placedCount = newSeatingsBranch.Count
+                });
+            }
+
+            // =========================================================================
+            // SALONLARA DAĞITIM (butterfly, homogeneous, grade_level)
+            // =========================================================================
+            var rooms = await _context.ExamHalls
+                .Where(r => req.SelectedRoomIds!.Contains(r.Id) && r.SchoolId == exam.SchoolId)
+                .OrderBy(r => r.OrderIndex)
+                .ThenBy(r => r.RoomName)
+                .ToListAsync();
+
+            if (!rooms.Any())
+            {
+                return BadRequest(new { success = false, message = "Seçilen salonlar bulunamadı." });
+            }
+
+            var totalCapacity = rooms.Sum(r => r.Capacity);
             if (candidateStudents.Count > totalCapacity)
             {
                 return BadRequest(new
@@ -703,17 +802,11 @@ namespace OgretmenAjanda.Api.Controllers
                 });
             }
 
-            // Şube-Ders eşleme tablosu
-            var lessonMap = req.BranchLessons ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            // Rastgele karıştır
-            var rnd = new Random();
-            var shuffled = candidateStudents.OrderBy(x => rnd.Next()).ToList();
-
-            // Kelebek yerleşim (Kelebek modunda farklı ders/kademe gruplarını çapraz sırayla diz)
             List<Student> arrangedStudents;
-            if (req.IsButterfly)
+
+            if (mode == "butterfly")
             {
+                var shuffled = candidateStudents.OrderBy(x => rnd.Next()).ToList();
                 var groups = shuffled
                     .GroupBy(s => {
                         var (g, sec) = GradeSectionNormalizer.Normalize(s.Grade, s.Section);
@@ -736,31 +829,29 @@ namespace OgretmenAjanda.Api.Controllers
                     }
                 }
             }
-            else
+            else if (mode == "grade_level")
             {
-                arrangedStudents = shuffled;
+                // SEÇENEK 1: Öğrencileri kendi sınıf düzeyi içinde kar ve seçilen salonlara rastgele oturt
+                var gradeGroups = candidateStudents
+                    .GroupBy(s => {
+                        var (g, _) = GradeSectionNormalizer.Normalize(s.Grade, s.Section);
+                        return g;
+                    })
+                    .OrderBy(g => int.TryParse(g.Key, out var val) ? val : 99)
+                    .ToList();
+
+                arrangedStudents = new List<Student>();
+                foreach (var gGroup in gradeGroups)
+                {
+                    // Her sınıf düzeyi kendi içinde rastgele karıştırılır
+                    var shuffledGrade = gGroup.OrderBy(_ => rnd.Next()).ToList();
+                    arrangedStudents.AddRange(shuffledGrade);
+                }
             }
-
-            // O günün haftanın günü numarası (Pazartesi=1, Salı=2, Çarşamba=3, Perşembe=4, Cuma=5, Cmt=6, Paz=7)
-            int dayOfWeekNum = exam.ExamDate.DayOfWeek switch
+            else // homogeneous
             {
-                DayOfWeek.Monday => 1,
-                DayOfWeek.Tuesday => 2,
-                DayOfWeek.Wednesday => 3,
-                DayOfWeek.Thursday => 4,
-                DayOfWeek.Friday => 5,
-                DayOfWeek.Saturday => 6,
-                _ => 1
-            };
-
-            // Programdan o saatteki öğretmenleri çek (Gözetmen tespiti için)
-            var scheduleAtExamHour = await _context.ScheduleItems
-                .Where(si => si.SchoolId == exam.SchoolId && si.DayOfWeek == dayOfWeekNum && si.LessonHour == exam.LessonHour)
-                .ToListAsync();
-
-            // Eski oturma planını temizle
-            var oldSeatings = await _context.ExamSeatings.Where(s => s.WrittenExamId == id).ToListAsync();
-            _context.ExamSeatings.RemoveRange(oldSeatings);
+                arrangedStudents = candidateStudents.OrderBy(x => rnd.Next()).ToList();
+            }
 
             var newSeatings = new List<ExamSeating>();
             int studentIdx = 0;
@@ -807,7 +898,7 @@ namespace OgretmenAjanda.Api.Controllers
 
             _context.ExamSeatings.AddRange(newSeatings);
             await _context.SaveChangesAsync();
-            await LogActionAsync(exam.SchoolId, "PLACE_STUDENTS", "WrittenExam", exam.Id.ToString(), $"'{exam.Name}' sınavı için {newSeatings.Count} öğrenci {rooms.Count} salona {(req.IsButterfly ? "kelebek sistemiyle" : "normal")} yerleştirildi.");
+            await LogActionAsync(exam.SchoolId, "PLACE_STUDENTS", "WrittenExam", exam.Id.ToString(), $"'{exam.Name}' sınavı için {newSeatings.Count} öğrenci {rooms.Count} salona '{mode}' moduyla yerleştirildi.");
 
             return Ok(new
             {
@@ -2457,10 +2548,11 @@ namespace OgretmenAjanda.Api.Controllers
 
     public class PlaceStudentsRequest
     {
-        public List<Guid> SelectedRoomIds { get; set; } = new();
+        public List<Guid>? SelectedRoomIds { get; set; } = new();
         public List<string> SelectedBranches { get; set; } = new();
         public Dictionary<string, string> BranchLessons { get; set; } = new();
         public bool IsButterfly { get; set; } = true;
+        public string? DistributionMode { get; set; } // "butterfly", "homogeneous", "grade_level", "branch_inclass"
     }
 
     public class UpdateProctorDto

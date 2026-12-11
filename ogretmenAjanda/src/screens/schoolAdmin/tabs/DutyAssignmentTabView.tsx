@@ -31,6 +31,9 @@ import {
   deleteSubstitution,
   updateSubstitutionReason,
   getDutyDateForWeekday,
+  getTodayDateStr,
+  getSavedDutyStatsStartDate,
+  fetchSubstitutionStatsRange,
 } from '../../../services/dutySubstitutionService';
 
 export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
@@ -61,14 +64,90 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     return getDutyDateForWeekday(dutyAssignDay);
   }, [dutyAssignDay]);
 
-  // Seçili okul ve gün değiştikçe sunucudaki görevlendirmeleri yükle
+  // Seçilen günde/tarihte her öğretmenin kaç kez ikame/nöbetçi olarak görevlendirildiği (ekranda minik rozet için)
+  const teacherAssignmentCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    (dutySubstitutions || []).forEach((sub: any) => {
+      const subName = String(sub.substituteTeacherName || '').trim();
+      if (!subName) return;
+      const key = normalizeTeacherName(subName);
+      counts[key] = (counts[key] || 0) + 1;
+    });
+    return counts;
+  }, [dutySubstitutions]);
+
+  const getTeacherAssignedCount = (teacherName: string): number => {
+    const key = normalizeTeacherName(teacherName);
+    return teacherAssignmentCounts[key] || 0;
+  };
+
+  // Seçili istatistik tarih aralığındaki (başlangıç -> bugün) toplam nöbetçi ders doldurma sayıları
+  const [periodSubCounts, setPeriodSubCounts] = useState<Record<string, number>>({});
+  // Seçili Günde Atanan Nöbetçiler kartı aç/kapa (varsayılan kapalı)
+  const [assignedSummaryExpanded, setAssignedSummaryExpanded] = useState<boolean>(false);
+
+  const dutySubstitutionsSignature = useMemo(() => {
+    return (dutySubstitutions || [])
+      .map((s: any) => `${s.id || ''}:${s.lessonHour}:${s.className || ''}:${s.substituteTeacherName || ''}:${s.absentTeacherName || ''}`)
+      .join('|');
+  }, [dutySubstitutions]);
+
+  useEffect(() => {
+    let mounted = true;
+    if (!selectedSchool?.id) return;
+    const today = getTodayDateStr();
+    getSavedDutyStatsStartDate(selectedSchool.id)
+      .then((startStr) => fetchSubstitutionStatsRange(selectedSchool.id, startStr, today))
+      .then((res) => {
+        if (!mounted || !res) return;
+        const map: Record<string, number> = {};
+        (res.substituteStats || []).forEach((st) => {
+          const key = normalizeTeacherName(st.teacherName);
+          if (key) map[key] = st.filledLessonsCount || 0;
+        });
+        setPeriodSubCounts(map);
+      })
+      .catch(() => { });
+    return () => {
+      mounted = false;
+    };
+  }, [selectedSchool?.id, dutySubstitutionsSignature]);
+
+  const getTeacherPeriodCount = (teacherName: string): number => {
+    const key = normalizeTeacherName(teacherName);
+    return periodSubCounts[key] || 0;
+  };
+
+  // Aynı ders saatinde 2 veya daha fazla farklı sınıfa atanmış nöbetçileri tespit et (Turuncu vurgu için)
+  const doubleBookedTeacherHours = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    (dutySubstitutions || []).forEach((sub: any) => {
+      const subName = String(sub.substituteTeacherName || '').trim();
+      if (!subName) return;
+      const hour = Number(sub.lessonHour);
+      const key = `${hour}_${normalizeTeacherName(subName)}`;
+      if (!map.has(key)) map.set(key, new Set<string>());
+      map.get(key)!.add(String(sub.className || sub.id || '').trim().toUpperCase());
+    });
+    return map;
+  }, [dutySubstitutions]);
+
+  const isDoubleBookedAtHour = (lessonHour: number, teacherName?: string): boolean => {
+    if (!teacherName) return false;
+    const set = doubleBookedTeacherHours.get(`${Number(lessonHour)}_${normalizeTeacherName(teacherName)}`);
+    return !!set && set.size >= 2;
+  };
+
+  // Seçili okul ve gün değiştikçe sunucudaki görevlendirmeleri yükle + 30 saniyede bir otomatik yenile
   useEffect(() => {
     let isMounted = true;
-    if (selectedSchool?.id) {
-      fetchSchoolSubstitutions(selectedSchool.id, targetDateStr).then((list) => {
-        if (isMounted) {
+    const refreshSubstitutions = (isInitial: boolean) => {
+      if (!selectedSchool?.id) return;
+      fetchSchoolSubstitutions(selectedSchool.id, targetDateStr)
+        .then((list) => {
+          if (!isMounted || !list) return;
           setDutySubstitutions(list || []);
-          if (list && list.length > 0) {
+          if (isInitial && list.length > 0) {
             setAbsentReasons((prev: any) => {
               const updated = { ...prev };
               list.forEach((sub: any) => {
@@ -78,12 +157,31 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
               });
               return updated;
             });
+
+            // Admin ekranına girildiğinde sunucuda atanmış görevler varsa ilgili gelmeyen öğretmenleri otomatik seçili getir
+            setAbsentTeachers((prev: string[]) => {
+              const next = [...prev];
+              list.forEach((sub: any) => {
+                const absName = String(sub.absentTeacherName || '').trim();
+                if (!absName) return;
+                const matchedTeacher = (sortedTeachers || []).find((t: any) => isSameTeacher(t.fullName, absName));
+                const canonical = matchedTeacher?.fullName || absName;
+                if (!next.some((existing) => isSameTeacher(existing, canonical))) {
+                  next.push(canonical);
+                }
+              });
+              return next;
+            });
           }
-        }
-      });
-    }
+        })
+        .catch(() => { });
+    };
+
+    refreshSubstitutions(true);
+    const intervalId = setInterval(() => refreshSubstitutions(false), 30000);
     return () => {
       isMounted = false;
+      clearInterval(intervalId);
     };
   }, [selectedSchool?.id, targetDateStr]);
 
@@ -256,6 +354,98 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                     })}
                   </View>
                 </View>
+
+                {/* Atanmış Nöbetçiler Özeti (Sunucudan Yüklenen Son Atamalar) */}
+                {dutySubstitutions && dutySubstitutions.length > 0 && (
+                  <View style={{
+                    backgroundColor: '#FFFBEB',
+                    borderRadius: 14,
+                    padding: 14,
+                    borderWidth: 1.5,
+                    borderColor: '#FCD34D',
+                    marginBottom: 12,
+                  }}>
+                    <TouchableOpacity
+                      onPress={() => setAssignedSummaryExpanded((prev) => !prev)}
+                      activeOpacity={0.75}
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: assignedSummaryExpanded ? 8 : 0 }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Ionicons name="shield-checkmark" size={17} color="#D97706" />
+                        <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#92400E' }}>
+                          Seçili Günde Atanan Nöbetçiler ({dutySubstitutions.length})
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#B45309' }}>
+                          {targetDateStr}
+                        </Text>
+                        <Ionicons
+                          name={assignedSummaryExpanded ? 'chevron-up' : 'chevron-down'}
+                          size={18}
+                          color="#92400E"
+                        />
+                      </View>
+                    </TouchableOpacity>
+                    {assignedSummaryExpanded && (
+                    <View style={{ gap: 6 }}>
+                      {dutySubstitutions.map((sub: any) => {
+                        const isConflict = isDoubleBookedAtHour(Number(sub.lessonHour), sub.substituteTeacherName);
+                        return (
+                        <View
+                          key={sub.id}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            backgroundColor: isConflict ? '#FFF7ED' : '#FFFFFF',
+                            borderRadius: 10,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            borderWidth: isConflict ? 2 : 1,
+                            borderColor: isConflict ? '#F97316' : '#FDE68A',
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flex: 1 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                              <Text style={{ fontSize: 12.5, fontWeight: '800', color: isConflict ? '#9A3412' : '#78350F' }}>
+                                {sub.lessonHour}. Ders • {sub.className || 'Şube'} ({sub.lessonName || 'Ders'})
+                              </Text>
+                              {isConflict && (
+                                <View style={{ backgroundColor: '#FFEDD5', borderColor: '#F97316', borderWidth: 1, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 1 }}>
+                                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#C2410C' }}>
+                                    ⚠️ Çift Sınıf (Aynı Saat)
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                            <Text style={{ fontSize: 11.5, fontWeight: '700', color: isConflict ? '#C2410C' : '#047857', marginTop: 1 }}>
+                              Nöbetçi: {sub.substituteTeacherName}{sub.dutyPlace ? ` • ${sub.dutyPlace}` : ''}
+                            </Text>
+                            <Text style={{ fontSize: 11, color: '#B91C1C', marginTop: 1 }}>
+                              Gelmeyen: {sub.absentTeacherName}{sub.absenceReason ? ` (${sub.absenceReason})` : ''}
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            onPress={async () => {
+                              if (!selectedSchool?.id) return;
+                              const ok = await deleteSubstitution(selectedSchool.id, sub.id);
+                              if (ok) {
+                                setDutySubstitutions((prev: any[]) => prev.filter((s) => s.id !== sub.id));
+                              }
+                            }}
+                            style={{ padding: 6, backgroundColor: '#FEE2E2', borderRadius: 8 }}
+                          >
+                            <Ionicons name="trash-outline" size={15} color="#DC2626" />
+                          </TouchableOpacity>
+                        </View>
+                        );
+                      })}
+                    </View>
+                    )}
+                  </View>
+                )}
 
                 {/* 3. Gelmeyen Öğretmenleri Seçin Kartı (Checkbox Listesi) */}
                 <View style={{
@@ -578,10 +768,18 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                                         String(sub.className || '') === String(classNameText || '')
                                       );
                                       if (!slotAssigned) return null;
+                                      const isSlotConflict = isDoubleBookedAtHour(lHour, slotAssigned.substituteTeacherName);
                                       return (
-                                        <View style={{ backgroundColor: '#DCFCE7', borderWidth: 1, borderColor: '#86EFAC', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
-                                          <Text style={{ fontSize: 10, fontWeight: '800', color: '#15803D' }}>
-                                            ✓ Atandı: {slotAssigned.substituteTeacherName}
+                                        <View style={{
+                                          backgroundColor: isSlotConflict ? '#FFEDD5' : '#DCFCE7',
+                                          borderWidth: isSlotConflict ? 1.5 : 1,
+                                          borderColor: isSlotConflict ? '#F97316' : '#86EFAC',
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 2,
+                                          borderRadius: 6,
+                                        }}>
+                                          <Text style={{ fontSize: 10, fontWeight: '800', color: isSlotConflict ? '#C2410C' : '#15803D' }}>
+                                            {isSlotConflict ? '⚠️ Çift Sınıf: ' : '✓ Atandı: '}{slotAssigned.substituteTeacherName}
                                           </Text>
                                         </View>
                                       );
@@ -707,9 +905,54 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                                           >
                                             {/* Üst Satır: Öğretmen Adı ve Minik Göz Simgesi */}
                                             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                                              <Text style={{ fontSize: 12, fontWeight: '800', color: isAssigned ? '#065F46' : '#0F172A', flex: 1 }} numberOfLines={1}>
-                                                {d.teacherName}
-                                              </Text>
+                                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flex: 1 }}>
+                                                <Text style={{ fontSize: 12, fontWeight: '800', color: isAssigned ? '#065F46' : '#0F172A' }} numberOfLines={1}>
+                                                  {d.teacherName}
+                                                </Text>
+                                                {(() => {
+                                                  const count = getTeacherAssignedCount(d.teacherName);
+                                                  const periodCount = getTeacherPeriodCount(d.teacherName);
+                                                  return (
+                                                    <>
+                                                      {count > 0 && (
+                                                        <View
+                                                          style={{
+                                                            backgroundColor: isAssigned ? '#059669' : '#4F46E5',
+                                                            paddingHorizontal: 5,
+                                                            paddingVertical: 1,
+                                                            borderRadius: 10,
+                                                            minWidth: 16,
+                                                            alignItems: 'center',
+                                                            justifyContent: 'center',
+                                                          }}
+                                                          accessibilityLabel={`Bugün ${count} defa görevlendirildi`}
+                                                        >
+                                                          <Text style={{ fontSize: 9.5, fontWeight: '900', color: '#FFFFFF' }}>
+                                                            {count}
+                                                          </Text>
+                                                        </View>
+                                                      )}
+                                                      {periodCount > 0 && (
+                                                        <View
+                                                          style={{
+                                                            backgroundColor: '#EDE9FE',
+                                                            borderWidth: 1,
+                                                            borderColor: '#C4B5FD',
+                                                            paddingHorizontal: 5,
+                                                            paddingVertical: 1,
+                                                            borderRadius: 8,
+                                                          }}
+                                                          accessibilityLabel={`Seçili aralıkta toplam ${periodCount} ders doldurdu`}
+                                                        >
+                                                          <Text style={{ fontSize: 9, fontWeight: '800', color: '#6D28D9' }}>
+                                                            Σ {periodCount}
+                                                          </Text>
+                                                        </View>
+                                                      )}
+                                                    </>
+                                                  );
+                                                })()}
+                                              </View>
                                               {/* 👁️ Minik Göz Simgesi (Tıklayınca Gizle / Sağa At) */}
                                               <TouchableOpacity
                                                 onPress={() => {
@@ -922,6 +1165,49 @@ export function DutyAssignmentTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                                                       <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#0F172A' }}>
                                                         {tName} {t.branch ? `(${t.branch})` : ''}
                                                       </Text>
+                                                      {(() => {
+                                                        const count = getTeacherAssignedCount(tName);
+                                                        const periodCount = getTeacherPeriodCount(tName);
+                                                        return (
+                                                          <>
+                                                            {count > 0 && (
+                                                              <View
+                                                                style={{
+                                                                  backgroundColor: isAssigned ? '#059669' : '#4F46E5',
+                                                                  paddingHorizontal: 5,
+                                                                  paddingVertical: 1,
+                                                                  borderRadius: 10,
+                                                                  minWidth: 16,
+                                                                  alignItems: 'center',
+                                                                  justifyContent: 'center',
+                                                                }}
+                                                                accessibilityLabel={`Bugün ${count} defa görevlendirildi`}
+                                                              >
+                                                                <Text style={{ fontSize: 9.5, fontWeight: '900', color: '#FFFFFF' }}>
+                                                                  {count}
+                                                                </Text>
+                                                              </View>
+                                                            )}
+                                                            {periodCount > 0 && (
+                                                              <View
+                                                                style={{
+                                                                  backgroundColor: '#EDE9FE',
+                                                                  borderWidth: 1,
+                                                                  borderColor: '#C4B5FD',
+                                                                  paddingHorizontal: 5,
+                                                                  paddingVertical: 1,
+                                                                  borderRadius: 8,
+                                                                }}
+                                                                accessibilityLabel={`Seçili aralıkta toplam ${periodCount} ders doldurdu`}
+                                                              >
+                                                                <Text style={{ fontSize: 9, fontWeight: '800', color: '#6D28D9' }}>
+                                                                  Σ {periodCount}
+                                                                </Text>
+                                                              </View>
+                                                            )}
+                                                          </>
+                                                        );
+                                                      })()}
                                                       {dayDuty ? (
                                                         <View style={{ backgroundColor: '#DCFCE7', borderColor: '#86EFAC', borderWidth: 1, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
                                                           <Text style={{ fontSize: 9.5, fontWeight: '800', color: '#15803D' }}>

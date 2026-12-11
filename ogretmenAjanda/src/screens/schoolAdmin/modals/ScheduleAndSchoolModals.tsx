@@ -42,6 +42,7 @@ import {
   ExcelInspectionResult,
 } from '../../../services/excelScheduleParser';
 import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
+import { DEFAULT_API_URL } from '../../../services/apiClient';
 
 export function ScheduleAndSchoolModals({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -80,6 +81,8 @@ export function ScheduleAndSchoolModals({ ctx }: { ctx: SchoolAdminCtx }) {
     setSchoolSelectModalVisible,
     handleSelectSchool,
     handleOpenEditSchool,
+    handleUploadSchoolLogo,
+    handleRemoveSchoolLogo,
     excelPreviewModalVisible,
     setExcelPreviewModalVisible,
     excelInspection,
@@ -239,6 +242,94 @@ export function ScheduleAndSchoolModals({ ctx }: { ctx: SchoolAdminCtx }) {
                 </View>
               )}
 
+              {/* Okul Logosu Yükleme & Önizleme */}
+              {(() => {
+                const targetSch = editingSchoolObj || selectedSchool;
+                const serverBase = DEFAULT_API_URL.replace(/\/api\/?$/, '');
+                const logoUrl = targetSch?.logoPath ? `${serverBase}${targetSch.logoPath}` : null;
+                return (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 12,
+                      backgroundColor: '#F8FAFC',
+                      borderWidth: 1,
+                      borderColor: '#E2E8F0',
+                      borderRadius: 10,
+                      padding: 10,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 56,
+                        height: 56,
+                        borderRadius: 12,
+                        backgroundColor: '#FFFFFF',
+                        borderWidth: 1,
+                        borderColor: '#CBD5E1',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {logoUrl ? (
+                        <Image source={{ uri: logoUrl }} style={{ width: 54, height: 54, resizeMode: 'contain' }} />
+                      ) : (
+                        <Ionicons name="school" size={26} color="#94A3B8" />
+                      )}
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }}>🏫 Okul Logosu</Text>
+                      <Text style={{ fontSize: 10.5, color: '#64748B', marginTop: 1, marginBottom: 6 }}>
+                        Öğretmen, öğrenci, veli ekranlarında ve PDF karnelerde görünür.
+                      </Text>
+                      <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+                        <TouchableOpacity
+                          onPress={() => handleUploadSchoolLogo?.(targetSch)}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            backgroundColor: '#4F46E5',
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 7,
+                          }}
+                          disabled={updatingSchool}
+                        >
+                          <Ionicons name="cloud-upload-outline" size={13} color="#fff" />
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#fff' }}>
+                            {logoUrl ? 'Logoyu Değiştir' : 'Okul Logosu Ekle'}
+                          </Text>
+                        </TouchableOpacity>
+                        {logoUrl && (
+                          <TouchableOpacity
+                            onPress={() => handleRemoveSchoolLogo?.(targetSch)}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              backgroundColor: '#FEF2F2',
+                              borderWidth: 1,
+                              borderColor: '#FECACA',
+                              paddingHorizontal: 8,
+                              paddingVertical: 6,
+                              borderRadius: 7,
+                            }}
+                            disabled={updatingSchool}
+                          >
+                            <Ionicons name="trash-outline" size={13} color="#DC2626" />
+                            <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>Kaldır</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+                  </View>
+                );
+              })()}
+
               <Text style={{ fontSize: 12, fontWeight: '700', color: '#475569', marginBottom: 4 }}>
                 Okul / Kurum Adı *
               </Text>
@@ -309,7 +400,7 @@ export function ScheduleAndSchoolModals({ ctx }: { ctx: SchoolAdminCtx }) {
 
               {!isStaff && (
                 <>
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#475569', marginBottom: 4 }}>
+              <Text style={{ fontSize: 12, fontWeight: '700', color: '#475569', marginBottom: 4 }}>
                     Kurumsal Gemini API Anahtarı
                   </Text>
                   <TextInput

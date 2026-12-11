@@ -16,6 +16,8 @@ export const getNotesByStudent = async (studentId: number): Promise<StudentNote[
       sn.note,
       sn.note_date,
       sn.lesson_info,
+      COALESCE(sn.is_shared_with_parent, 0) as is_shared_with_parent,
+      COALESCE(sn.is_shared_with_student, 0) as is_shared_with_student,
       sn.created_at
     FROM student_notes sn
     JOIN students s ON s.id = sn.student_id
@@ -39,6 +41,8 @@ export const getNotesByClass = async (classId: number): Promise<StudentNote[]> =
       sn.note,
       sn.note_date,
       sn.lesson_info,
+      COALESCE(sn.is_shared_with_parent, 0) as is_shared_with_parent,
+      COALESCE(sn.is_shared_with_student, 0) as is_shared_with_student,
       sn.created_at
     FROM student_notes sn
     JOIN students s ON s.id = sn.student_id
@@ -62,6 +66,8 @@ export const getAllNotes = async (): Promise<StudentNote[]> => {
       sn.note,
       sn.note_date,
       sn.lesson_info,
+      COALESCE(sn.is_shared_with_parent, 0) as is_shared_with_parent,
+      COALESCE(sn.is_shared_with_student, 0) as is_shared_with_student,
       sn.created_at
     FROM student_notes sn
     JOIN students s ON s.id = sn.student_id
@@ -88,7 +94,9 @@ export const createNote = async (
   classId: number,
   note: string,
   noteDate?: string,
-  lessonInfo?: string | null
+  lessonInfo?: string | null,
+  isSharedWithParent: boolean = false,
+  isSharedWithStudent: boolean = false
 ): Promise<number> => {
   const db = await getDB();
   const dateToUse = noteDate || getCurrentDateTimeString();
@@ -106,12 +114,14 @@ export const createNote = async (
   }
 
   const res = await db.runAsync(
-    'INSERT INTO student_notes (student_id, class_id, note, note_date, lesson_info, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO student_notes (student_id, class_id, note, note_date, lesson_info, is_shared_with_parent, is_shared_with_student, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     studentId,
     classId,
     note.trim(),
     dateToUse,
     finalLessonInfo || null,
+    isSharedWithParent ? 1 : 0,
+    isSharedWithStudent ? 1 : 0,
     dateToUse
   );
   return res.lastInsertRowId;
@@ -121,9 +131,44 @@ export const updateNote = async (
   id: number,
   note: string,
   noteDate?: string,
-  lessonInfo?: string | null
+  lessonInfo?: string | null,
+  isSharedWithParent?: boolean,
+  isSharedWithStudent?: boolean
 ): Promise<void> => {
   const db = await getDB();
+  if (isSharedWithParent !== undefined || isSharedWithStudent !== undefined) {
+    const pVal = isSharedWithParent ? 1 : 0;
+    const sVal = isSharedWithStudent ? 1 : 0;
+    if (noteDate !== undefined && lessonInfo !== undefined) {
+      await db.runAsync(
+        'UPDATE student_notes SET note = ?, note_date = ?, lesson_info = ?, is_shared_with_parent = ?, is_shared_with_student = ? WHERE id = ?',
+        note.trim(),
+        noteDate,
+        lessonInfo,
+        pVal,
+        sVal,
+        id
+      );
+    } else if (noteDate !== undefined) {
+      await db.runAsync(
+        'UPDATE student_notes SET note = ?, note_date = ?, is_shared_with_parent = ?, is_shared_with_student = ? WHERE id = ?',
+        note.trim(),
+        noteDate,
+        pVal,
+        sVal,
+        id
+      );
+    } else {
+      await db.runAsync(
+        'UPDATE student_notes SET note = ?, is_shared_with_parent = ?, is_shared_with_student = ? WHERE id = ?',
+        note.trim(),
+        pVal,
+        sVal,
+        id
+      );
+    }
+    return;
+  }
   if (noteDate !== undefined && lessonInfo !== undefined) {
     await db.runAsync(
       'UPDATE student_notes SET note = ?, note_date = ?, lesson_info = ? WHERE id = ?',

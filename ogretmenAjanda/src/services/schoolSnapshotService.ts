@@ -67,6 +67,10 @@ export interface SchoolSnapshotData {
   success?: boolean;
   schoolId: string;
   schoolName: string;
+  activeAcademicYear?: string;
+  selectedAcademicYear?: string;
+  isArchive?: boolean;
+  academicYears?: { code: string; name: string; isActive: boolean; isLocked: boolean }[];
   dailyLessonHours: number;
   teachers: SchoolSnapshotTeacher[];
   classes: SchoolSnapshotClass[];
@@ -126,11 +130,18 @@ export async function getSchoolSnapshotLastSyncTime(schoolId: string): Promise<s
   }
 }
 
-export async function fetchAndCacheSchoolSnapshot(schoolId: string): Promise<SchoolSnapshotData | null> {
+export async function fetchAndCacheSchoolSnapshot(
+  schoolId: string,
+  academicYear?: string
+): Promise<SchoolSnapshotData | null> {
   try {
-    const res = await apiRequest<SchoolSnapshotData>(`schools/${schoolId}/snapshot`);
+    const qs = academicYear ? `?academicYear=${encodeURIComponent(academicYear)}` : '';
+    const res = await apiRequest<SchoolSnapshotData>(`schools/${schoolId}/snapshot${qs}`);
     if (res.success && res.data) {
-      await saveSchoolSnapshotToStorage(schoolId, res.data);
+      // Sadece aktif dönemi yerel önbelleğe yaz (arşiv yılları cihazı şişirmesin)
+      if (!res.data.isArchive) {
+        await saveSchoolSnapshotToStorage(schoolId, res.data);
+      }
       return res.data;
     }
     return null;

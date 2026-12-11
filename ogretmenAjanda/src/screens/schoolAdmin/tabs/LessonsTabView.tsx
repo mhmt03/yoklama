@@ -18,6 +18,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../../theme/colors';
 import { SchoolAdminCtx, styles } from '../schoolAdminStyles';
+import { apiRequest } from '../../../services/apiClient';
 
 export function LessonsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
   const {
@@ -35,8 +36,99 @@ export function LessonsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     handleOpenViewYearlyPlan,
     handlePickYearlyPlanFile,
     handleOpenEditLesson,
-    handleDeleteLesson
+    handleDeleteLesson,
+    selectedSchool,
+    loadSchoolData,
+    loadAllSchedules,
   } = ctx;
+
+  // Ders Birleştirme Modal State
+  const [mergeModalVisible, setMergeModalVisible] = useState(false);
+  const [mergeSearch, setMergeSearch] = useState('');
+  const [selectedMergeIds, setSelectedMergeIds] = useState<string[]>([]);
+  const [targetMergeId, setTargetMergeId] = useState<string>('');
+  const [mergeTargetName, setMergeTargetName] = useState('');
+  const [mergeTargetCode, setMergeTargetCode] = useState('');
+  const [mergingLessons, setMergingLessons] = useState(false);
+
+  const openMergeModal = () => {
+    setMergeSearch('');
+    setSelectedMergeIds([]);
+    setTargetMergeId('');
+    setMergeTargetName('');
+    setMergeTargetCode('');
+    setMergeModalVisible(true);
+  };
+
+  const toggleMergeSelect = (lesson: any) => {
+    const id = String(lesson.id);
+    if (selectedMergeIds.includes(id)) {
+      const next = selectedMergeIds.filter((x) => x !== id);
+      setSelectedMergeIds(next);
+      if (targetMergeId === id) {
+        const nextTargetId = next[0] || '';
+        setTargetMergeId(nextTargetId);
+        const nextObj = lessons.find((l: any) => String(l.id) === nextTargetId);
+        setMergeTargetName(nextObj?.name || '');
+        setMergeTargetCode(nextObj?.shortCode || '');
+      }
+    } else {
+      const next = [...selectedMergeIds, id];
+      setSelectedMergeIds(next);
+      if (!targetMergeId) {
+        setTargetMergeId(id);
+        setMergeTargetName(lesson.name || '');
+        setMergeTargetCode(lesson.shortCode || '');
+      }
+    }
+  };
+
+  const selectTargetMerge = (lesson: any) => {
+    const id = String(lesson.id);
+    setTargetMergeId(id);
+    setMergeTargetName(lesson.name || '');
+    setMergeTargetCode(lesson.shortCode || '');
+  };
+
+  const handleConfirmMergeLessons = async () => {
+    if (!selectedSchool?.id) return;
+    if (selectedMergeIds.length < 2 || !targetMergeId) {
+      Alert.alert('Uyarı', 'Birleştirmek için en az 2 ders seçin ve ana (hedef) dersi belirleyin.');
+      return;
+    }
+    const sourceLessonIds = selectedMergeIds.filter((id) => id !== targetMergeId);
+    if (sourceLessonIds.length === 0) {
+      Alert.alert('Uyarı', 'En az 1 kaynak ders seçilmelidir.');
+      return;
+    }
+
+    setMergingLessons(true);
+    try {
+      const res = await apiRequest<any>(`schools/${selectedSchool.id}/lessons/merge`, 'POST', {
+        targetLessonId: targetMergeId,
+        sourceLessonIds,
+        targetName: mergeTargetName.trim() || undefined,
+        targetShortCode: mergeTargetCode.trim() || undefined,
+      });
+
+      if (res.success && res.data) {
+        const d = res.data;
+        setMergeModalVisible(false);
+        Alert.alert(
+          'Dersler Birleştirildi ✅',
+          `${d.message}\n\n• Güncellenen Program Slotu: ${d.updatedSchedules ?? 0}\n• Güncellenen Öğretmen Ataması: ${d.updatedTeachers ?? 0}\n• Güncellenen Yıllık Plan: ${d.updatedPlans ?? 0}`
+        );
+        if (loadSchoolData) await loadSchoolData(selectedSchool.id);
+        if (loadAllSchedules) await loadAllSchedules();
+      } else {
+        Alert.alert('Hata', res.error || 'Ders birleştirme başarısız oldu.');
+      }
+    } catch (e: any) {
+      Alert.alert('Hata', e?.message || 'Sunucuya ulaşılamadı.');
+    } finally {
+      setMergingLessons(false);
+    }
+  };
 
   return (
     <View>
@@ -53,6 +145,16 @@ export function LessonsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                         >
                           <Ionicons name="trash-outline" size={13} color="#DC2626" />
                           <Text style={styles.dangerHeaderBtnText}>Tümünü Sil</Text>
+                        </TouchableOpacity>
+                      )}
+                      {lessons.length > 1 && (
+                        <TouchableOpacity
+                          style={[styles.primaryAddBtn, { backgroundColor: '#7C3AED' }]}
+                          onPress={openMergeModal}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons name="git-merge-outline" size={14} color="#fff" />
+                          <Text style={styles.primaryAddBtnText}>Dersleri Birleştir</Text>
                         </TouchableOpacity>
                       )}
                       <TouchableOpacity
@@ -260,6 +362,175 @@ export function LessonsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                     );
                   })
                 )}
+
+      {/* 🔗 DERSLERİ BİRLEŞTİRME MODALI */}
+      <Modal visible={mergeModalVisible} transparent animationType="slide" onRequestClose={() => setMergeModalVisible(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.55)', justifyContent: 'center', padding: 16 }}>
+          <View style={{ backgroundColor: '#FFFFFF', borderRadius: 16, padding: 16, maxHeight: '90%', maxWidth: 620, width: '100%', alignSelf: 'center' }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 16, fontWeight: '800', color: '#0F172A' }}>🔗 Bölünmüş Dersleri Birleştir</Text>
+                <Text style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
+                  Birleştirmek istediğiniz 2 veya daha fazla dersi seçin, ardından ana dersi belirleyin.
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setMergeModalVisible(false)} style={{ padding: 4 }}>
+                <Ionicons name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ backgroundColor: '#EEF2FF', borderRadius: 10, padding: 10, marginBottom: 10, borderWidth: 1, borderColor: '#C7D2FE' }}>
+              <Text style={{ fontSize: 11.5, color: '#3730A3', fontWeight: '600' }}>
+                ℹ️ Birleştirme yapıldığında seçilen diğer dersler silinir; öğretmen ders programları, sınıf ders programları, öğretmen ders atamaları, yıllık planlar ve sınav/ödev kayıtları otomatik olarak ana derse aktarılır.
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 10, paddingHorizontal: 10, marginBottom: 10 }}>
+              <Ionicons name="search" size={16} color="#94A3B8" />
+              <TextInput
+                style={{ flex: 1, paddingVertical: 8, paddingHorizontal: 8, fontSize: 13, color: '#0F172A' }}
+                placeholder="Ders adı, kısa kod veya sınıf düzeyi ara..."
+                placeholderTextColor="#94A3B8"
+                value={mergeSearch}
+                onChangeText={setMergeSearch}
+              />
+              {mergeSearch.length > 0 && (
+                <TouchableOpacity onPress={() => setMergeSearch('')}>
+                  <Ionicons name="close-circle" size={16} color="#94A3B8" />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <ScrollView style={{ maxHeight: 260, marginBottom: 12 }} showsVerticalScrollIndicator>
+              {(() => {
+                const q = mergeSearch.trim().toLocaleLowerCase('tr');
+                const list = lessons.filter((l: any) => {
+                  if (!q) return true;
+                  return (
+                    String(l.name || '').toLocaleLowerCase('tr').includes(q) ||
+                    String(l.shortCode || '').toLocaleLowerCase('tr').includes(q) ||
+                    String(l.grade || '').toLocaleLowerCase('tr').includes(q)
+                  );
+                });
+                if (list.length === 0) {
+                  return (
+                    <Text style={{ fontSize: 12, color: '#94A3B8', textAlign: 'center', paddingVertical: 20 }}>
+                      Eşleşen ders bulunamadı.
+                    </Text>
+                  );
+                }
+                return list.map((l: any) => {
+                  const id = String(l.id);
+                  const isChecked = selectedMergeIds.includes(id);
+                  const isTarget = targetMergeId === id;
+                  return (
+                    <View
+                      key={id}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: 10,
+                        marginBottom: 6,
+                        borderRadius: 10,
+                        borderWidth: 1.5,
+                        borderColor: isTarget ? '#7C3AED' : isChecked ? '#4F46E5' : '#E2E8F0',
+                        backgroundColor: isTarget ? '#F5F3FF' : isChecked ? '#EEF2FF' : '#FFFFFF',
+                        gap: 8,
+                      }}
+                    >
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
+                        onPress={() => toggleMergeSelect(l)}
+                      >
+                        <Ionicons
+                          name={isChecked ? 'checkbox' : 'square-outline'}
+                          size={20}
+                          color={isChecked ? '#4F46E5' : '#94A3B8'}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '800', color: '#0F172A' }}>
+                            {l.name}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: '#64748B', marginTop: 1 }}>
+                            {l.grade ? `${l.grade}. Sınıf` : 'Tüm Kademeler'} • Kod: {l.shortCode || '-'} • {l.weeklyHours || 2} Saat
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+
+                      {isChecked && (
+                        <TouchableOpacity
+                          onPress={() => selectTargetMerge(l)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 5,
+                            borderRadius: 8,
+                            backgroundColor: isTarget ? '#7C3AED' : '#E2E8F0',
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: isTarget ? '#FFFFFF' : '#334155' }}>
+                            {isTarget ? '★ Ana Ders' : 'Ana Yap'}
+                          </Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  );
+                });
+              })()}
+            </ScrollView>
+
+            {selectedMergeIds.length >= 2 && (
+              <View style={{ backgroundColor: '#F8FAFC', borderRadius: 10, padding: 10, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 12 }}>
+                <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
+                  Birleşecek Derslerin Yeni Adı & Kodu ({selectedMergeIds.length} ders seçili)
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <TextInput
+                    style={{ flex: 2, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13, color: '#0F172A' }}
+                    placeholder="Sonuç ders adı"
+                    value={mergeTargetName}
+                    onChangeText={setMergeTargetName}
+                  />
+                  <TextInput
+                    style={{ flex: 1, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13, color: '#0F172A' }}
+                    placeholder="Kısa kod"
+                    value={mergeTargetCode}
+                    onChangeText={setMergeTargetCode}
+                  />
+                </View>
+              </View>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => setMergeModalVisible(false)}
+                style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: '#F1F5F9', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: '#475569' }}>İptal</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleConfirmMergeLessons}
+                disabled={selectedMergeIds.length < 2 || mergingLessons}
+                style={{
+                  flex: 2,
+                  paddingVertical: 11,
+                  borderRadius: 10,
+                  backgroundColor: selectedMergeIds.length < 2 || mergingLessons ? '#CBD5E1' : '#7C3AED',
+                  alignItems: 'center',
+                }}
+              >
+                {mergingLessons ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF' }}>
+                    Seçili Dersleri Birleştir ({selectedMergeIds.length})
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
               </View>
   );
 }

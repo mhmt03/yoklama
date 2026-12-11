@@ -33,6 +33,11 @@ export function LogsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     selectedLogDevice,
     setSelectedLogDevice,
     setSelectedLogTime,
+    logCustomStartDate,
+    setLogCustomStartDate,
+    logCustomEndDate,
+    setLogCustomEndDate,
+    handleDeleteFilteredLogs,
     selectedLogRole,
     setSelectedLogRole,
     selectedLogUser,
@@ -71,6 +76,15 @@ export function LogsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                     >
                       <Ionicons name="stats-chart-outline" size={13} color="#059669" />
                       <Text style={styles.logReportExportExcelBtnText}>Excel / CSV</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.logReportExportBtn, { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5' }]}
+                      onPress={() => handleDeleteFilteredLogs?.()}
+                    >
+                      <Ionicons name="filter-outline" size={13} color="#B91C1C" />
+                      <Text style={[styles.logReportExportBtnText, { color: '#B91C1C' }]}>
+                        Filtreli Logları Sil ({logs.length})
+                      </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       style={[styles.logReportExportBtn, { backgroundColor: '#FEE2E2', borderColor: '#FECACA' }]}
@@ -143,6 +157,7 @@ export function LogsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                       { id: 'today', label: 'Bugün' },
                       { id: 'last7', label: 'Son 7 Gün' },
                       { id: 'month', label: 'Bu Ay' },
+                      { id: 'custom', label: '📅 Serbest Aralık' },
                     ].map((f: any) => {
                       const isSel = selectedLogTime === f.id;
                       return (
@@ -151,7 +166,9 @@ export function LogsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                           style={[styles.logFilterChip, isSel && styles.logFilterChipActive]}
                           onPress={() => {
                             setSelectedLogTime(f.id as any);
-                            loadAuditLogs(undefined, { time: f.id });
+                            if (f.id !== 'custom') {
+                              loadAuditLogs(undefined, { time: f.id });
+                            }
                           }}
                         >
                           <Text style={[styles.logFilterChipText, isSel && styles.logFilterChipTextActive]}>{f.label}</Text>
@@ -159,6 +176,84 @@ export function LogsTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                       );
                     })}
                   </ScrollView>
+
+                  {selectedLogTime === 'custom' && (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 8,
+                        marginTop: 8,
+                        backgroundColor: '#F8FAFC',
+                        padding: 10,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: '#CBD5E1',
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 150 }}>
+                        <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#475569', marginBottom: 3 }}>
+                          Başlangıç (YYYY-AA-GG veya SS:DD)
+                        </Text>
+                        <TextInput
+                          value={logCustomStartDate || ''}
+                          onChangeText={(t) => setLogCustomStartDate?.(t)}
+                          placeholder="2026-12-01 08:00"
+                          placeholderTextColor="#94A3B8"
+                          style={{
+                            backgroundColor: '#FFFFFF',
+                            borderWidth: 1,
+                            borderColor: '#CBD5E1',
+                            borderRadius: 8,
+                            paddingHorizontal: 9,
+                            paddingVertical: 6,
+                            fontSize: 12,
+                            color: '#0F172A',
+                          }}
+                        />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 150 }}>
+                        <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#475569', marginBottom: 3 }}>
+                          Bitiş (YYYY-AA-GG veya SS:DD)
+                        </Text>
+                        <TextInput
+                          value={logCustomEndDate || ''}
+                          onChangeText={(t) => setLogCustomEndDate?.(t)}
+                          placeholder="2026-12-06 18:00"
+                          placeholderTextColor="#94A3B8"
+                          style={{
+                            backgroundColor: '#FFFFFF',
+                            borderWidth: 1,
+                            borderColor: '#CBD5E1',
+                            borderRadius: 8,
+                            paddingHorizontal: 9,
+                            paddingVertical: 6,
+                            fontSize: 12,
+                            color: '#0F172A',
+                          }}
+                        />
+                      </View>
+                      <TouchableOpacity
+                        onPress={() =>
+                          loadAuditLogs(undefined, {
+                            time: 'custom',
+                            startDate: logCustomStartDate,
+                            endDate: logCustomEndDate,
+                          })
+                        }
+                        style={{
+                          backgroundColor: '#4F46E5',
+                          borderRadius: 8,
+                          paddingHorizontal: 14,
+                          paddingVertical: 9,
+                          marginTop: 15,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>Uygula</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
 
                 {/* Filtre: Cihaz Türü (PC / Mobil) */}

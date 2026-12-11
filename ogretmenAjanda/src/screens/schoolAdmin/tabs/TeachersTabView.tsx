@@ -47,8 +47,13 @@ export function TeachersTabView({ ctx }: { ctx: SchoolAdminCtx }) {
     setEditingTeacher,
     setEditTeacherModalVisible,
     handleResetTeacherPassword,
-    handleDeleteTeacher
+    handleDeleteTeacher,
+    effectivePermissions,
+    setPermissionsModalVisible,
+    setPermissionsModalInitialTab
   } = ctx;
+
+  const canManageTeachers = effectivePermissions?.['ogretmen.manage'] !== false;
 
   return (
     <View>
@@ -117,6 +122,7 @@ export function TeachersTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                   <Text style={styles.sectionTitle}>
                     Bağlı Öğretmen Kadrosu ({filteredTeachers.length}{filteredTeachers.length !== teachers.length ? ` / ${teachers.length}` : ''})
                   </Text>
+                  {canManageTeachers ? (
                   <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                     {teachers.length > 0 && (
                       <TouchableOpacity
@@ -127,6 +133,17 @@ export function TeachersTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                         <Text style={styles.dangerHeaderBtnText}>Tümünü Sil</Text>
                       </TouchableOpacity>
                     )}
+                    <TouchableOpacity
+                      style={[styles.primaryAddBtn, { backgroundColor: '#7C3AED' }]}
+                      onPress={() => {
+                        if (setPermissionsModalInitialTab) setPermissionsModalInitialTab('templates');
+                        if (setPermissionsModalVisible) setPermissionsModalVisible(true);
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="options-outline" size={13} color="#fff" />
+                      <Text style={styles.primaryAddBtnText}>Yetki Şablonları</Text>
+                    </TouchableOpacity>
                     <TouchableOpacity
                       style={[styles.primaryAddBtn, { backgroundColor: '#475569' }]}
                       onPress={handleDownloadTeacherTemplate}
@@ -151,6 +168,11 @@ export function TeachersTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                       <Text style={styles.primaryAddBtnText}>+ Ekle</Text>
                     </TouchableOpacity>
                   </View>
+                  ) : (
+                    <View style={{ backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}>
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#1D4ED8' }}>👁️ Salt Görüntüleme Modu (Ekleme/Düzenleme/Silme Kapalı)</Text>
+                    </View>
+                  )}
                 </View>
 
                 {/* Öğretmen Arama & Ada Göre Sıralama Çubuğu */}
@@ -338,52 +360,74 @@ export function TeachersTabView({ ctx }: { ctx: SchoolAdminCtx }) {
                           <Text style={[styles.cardActionBtnText, { color: '#4F46E5' }]}>Ders Programı</Text>
                         </TouchableOpacity>
 
-                        <TouchableOpacity
-                          style={styles.cardActionBtn}
-                          onPress={() => {
-                            let perms = {
-                              canMessageStudents: true,
-                              canMessageTeachers: true,
-                              canMessageParents: true,
-                              canViewAllClasses: true,
-                              canUseAiAssistant: true,
-                              canExportReports: true,
-                              canManageAttendance: true,
-                              canEditStudents: false,
-                            };
-                            if (teacher.permissionsJson) {
-                              try {
-                                perms = { ...perms, ...JSON.parse(teacher.permissionsJson) };
-                              } catch (e) { }
+                        {ctx?.canImpersonate && (
+                          <TouchableOpacity
+                            style={[styles.cardActionBtn, { borderColor: '#A7F3D0', backgroundColor: '#ECFDF5' }]}
+                            onPress={() =>
+                              ctx?.handleImpersonateUser?.(
+                                teacher.role === 'STAFF' ? 'STAFF' : 'TEACHER',
+                                teacher.id,
+                                teacher.fullName
+                              )
                             }
-                            setEditingTeacher({
-                              ...teacher,
-                              username: teacher.username || teacher.userName || generateDefaultTeacherUsername(teacher.fullName),
-                              role: teacher.role || 'TEACHER',
-                              permissions: perms,
-                            });
-                            setEditTeacherModalVisible(true);
-                          }}
-                        >
-                          <Ionicons name="pencil" size={14} color="#4F46E5" />
-                          <Text style={styles.cardActionBtnText}>Düzenle</Text>
-                        </TouchableOpacity>
+                          >
+                            <Ionicons name="log-in-outline" size={14} color="#059669" />
+                            <Text style={[styles.cardActionBtnText, { color: '#047857', fontWeight: '700' }]}>
+                              Bu Kullanıcı Olarak Giriş Yap
+                            </Text>
+                          </TouchableOpacity>
+                        )}
 
-                        <TouchableOpacity
-                          style={[styles.cardActionBtn, { borderColor: '#FDE68A', backgroundColor: '#FEF3C7' }]}
-                          onPress={() => handleResetTeacherPassword(teacher.id, teacher.fullName, teacher.username || teacher.userName)}
-                        >
-                          <Ionicons name="key-outline" size={14} color="#D97706" />
-                          <Text style={[styles.cardActionBtnText, { color: '#D97706' }]}>Şifre (1234)</Text>
-                        </TouchableOpacity>
+                        {canManageTeachers && (
+                          <>
+                            <TouchableOpacity
+                              style={styles.cardActionBtn}
+                              onPress={() => {
+                                let perms = {
+                                  canMessageStudents: true,
+                                  canMessageTeachers: true,
+                                  canMessageParents: true,
+                                  canViewAllClasses: true,
+                                  canUseAiAssistant: true,
+                                  canExportReports: true,
+                                  canManageAttendance: true,
+                                  canEditStudents: false,
+                                };
+                                if (teacher.permissionsJson) {
+                                  try {
+                                    perms = { ...perms, ...JSON.parse(teacher.permissionsJson) };
+                                  } catch (e) { }
+                                }
+                                setEditingTeacher({
+                                  ...teacher,
+                                  username: teacher.username || teacher.userName || generateDefaultTeacherUsername(teacher.fullName),
+                                  role: teacher.role || 'TEACHER',
+                                  permissions: perms,
+                                });
+                                setEditTeacherModalVisible(true);
+                              }}
+                            >
+                              <Ionicons name="pencil" size={14} color="#4F46E5" />
+                              <Text style={styles.cardActionBtnText}>Düzenle</Text>
+                            </TouchableOpacity>
 
-                        <TouchableOpacity
-                          style={[styles.cardActionBtn, { borderColor: '#FECACA', backgroundColor: '#FEE2E2' }]}
-                          onPress={() => handleDeleteTeacher(teacher.id, teacher.fullName)}
-                        >
-                          <Ionicons name="trash-outline" size={14} color="#DC2626" />
-                          <Text style={[styles.cardActionBtnText, { color: '#DC2626' }]}>Sil</Text>
-                        </TouchableOpacity>
+                            <TouchableOpacity
+                              style={[styles.cardActionBtn, { borderColor: '#FDE68A', backgroundColor: '#FEF3C7' }]}
+                              onPress={() => handleResetTeacherPassword(teacher.id, teacher.fullName, teacher.username || teacher.userName)}
+                            >
+                              <Ionicons name="key-outline" size={14} color="#D97706" />
+                              <Text style={[styles.cardActionBtnText, { color: '#D97706' }]}>Şifre (1234)</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                              style={[styles.cardActionBtn, { borderColor: '#FECACA', backgroundColor: '#FEE2E2' }]}
+                              onPress={() => handleDeleteTeacher(teacher.id, teacher.fullName)}
+                            >
+                              <Ionicons name="trash-outline" size={14} color="#DC2626" />
+                              <Text style={[styles.cardActionBtnText, { color: '#DC2626' }]}>Sil</Text>
+                            </TouchableOpacity>
+                          </>
+                        )}
                       </View>
                     </View>
                   ))

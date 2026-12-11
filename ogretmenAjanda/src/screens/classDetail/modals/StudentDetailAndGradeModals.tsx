@@ -41,6 +41,14 @@ export function StudentDetailAndGradeModals({ ctx }: { ctx: ClassDetailCtx }) {
     activeLesson,
     newNoteText,
     setNewNoteText,
+    noteShareParent,
+    setNoteShareParent,
+    noteShareStudent,
+    setNoteShareStudent,
+    editNoteShareParent,
+    setEditNoteShareParent,
+    editNoteShareStudent,
+    setEditNoteShareStudent,
     savingNote,
     handleAddNoteFromDetail,
     studentNotesList,
@@ -413,6 +421,44 @@ export function StudentDetailAndGradeModals({ ctx }: { ctx: ClassDetailCtx }) {
                     multiline
                     style={styles.customNoteInput}
                   />
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                    <TouchableOpacity
+                      onPress={() => setNoteShareParent?.((v: boolean) => !v)}
+                      activeOpacity={0.7}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 16,
+                        borderWidth: 1,
+                        borderColor: noteShareParent ? '#4F46E5' : '#CBD5E1',
+                        backgroundColor: noteShareParent ? '#EEF2FF' : '#F8FAFC',
+                      }}
+                    >
+                      <Ionicons name={noteShareParent ? 'radio-button-on' : 'radio-button-off'} size={15} color={noteShareParent ? '#4F46E5' : '#94A3B8'} />
+                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: noteShareParent ? '#3730A3' : '#475569' }}>Veli Görsün</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => setNoteShareStudent?.((v: boolean) => !v)}
+                      activeOpacity={0.7}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 16,
+                        borderWidth: 1,
+                        borderColor: noteShareStudent ? '#059669' : '#CBD5E1',
+                        backgroundColor: noteShareStudent ? '#ECFDF5' : '#F8FAFC',
+                      }}
+                    >
+                      <Ionicons name={noteShareStudent ? 'radio-button-on' : 'radio-button-off'} size={15} color={noteShareStudent ? '#059669' : '#94A3B8'} />
+                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: noteShareStudent ? '#065F46' : '#475569' }}>Öğrenci Görsün</Text>
+                    </TouchableOpacity>
+                  </View>
                   <Button
                     title="Görüşü Kaydet"
                     icon="add-circle"
@@ -539,6 +585,45 @@ export function StudentDetailAndGradeModals({ ctx }: { ctx: ClassDetailCtx }) {
               numberOfLines={4}
               style={{ minHeight: 90, textAlignVertical: 'top' }}
             />
+
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              <TouchableOpacity
+                onPress={() => setEditNoteShareParent?.((v: boolean) => !v)}
+                activeOpacity={0.7}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 16,
+                  borderWidth: 1,
+                  borderColor: editNoteShareParent ? '#4F46E5' : '#CBD5E1',
+                  backgroundColor: editNoteShareParent ? '#EEF2FF' : '#F8FAFC',
+                }}
+              >
+                <Ionicons name={editNoteShareParent ? 'radio-button-on' : 'radio-button-off'} size={15} color={editNoteShareParent ? '#4F46E5' : '#94A3B8'} />
+                <Text style={{ fontSize: 12, fontWeight: '700', color: editNoteShareParent ? '#3730A3' : '#475569' }}>Veli Görsün</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setEditNoteShareStudent?.((v: boolean) => !v)}
+                activeOpacity={0.7}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 16,
+                  borderWidth: 1,
+                  borderColor: editNoteShareStudent ? '#059669' : '#CBD5E1',
+                  backgroundColor: editNoteShareStudent ? '#ECFDF5' : '#F8FAFC',
+                }}
+              >
+                <Ionicons name={editNoteShareStudent ? 'radio-button-on' : 'radio-button-off'} size={15} color={editNoteShareStudent ? '#059669' : '#94A3B8'} />
+                <Text style={{ fontSize: 12, fontWeight: '700', color: editNoteShareStudent ? '#065F46' : '#475569' }}>Öğrenci Görsün</Text>
+              </TouchableOpacity>
+            </View>
 
             <View style={[styles.modalActions, { marginTop: 16 }]}>
               <Button

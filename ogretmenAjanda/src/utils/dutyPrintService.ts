@@ -1,6 +1,7 @@
 /**
  * Nöbetçi Öğretmen Ders Telafi & Görevlendirme Çizelgesi Yazdırma Servisi
  * Resmî MEB formatında, A4 boyutunda baskı ve PDF kaydetme çıktısı üretir.
+ * Tekil ders saatinde görevlendirme yapıldığında o ders saatine giren tüm öğretmen ve şubeleri de gösterir.
  */
 
 export interface DutyPrintSlot {
@@ -13,6 +14,12 @@ export interface DutyPrintSlot {
     teacherName: string;
     dutyPlace: string;
   }[];
+  // O ders saatindeki diğer normal ders ve öğretmenler
+  otherClassesInHour?: {
+    className: string;
+    lessonName: string;
+    teacherName: string;
+  }[];
 }
 
 export interface DutyPrintOptions {
@@ -21,12 +28,15 @@ export interface DutyPrintOptions {
   dateStr?: string;
   slots: DutyPrintSlot[];
   directorName?: string;
+  showAllClassesInHour?: boolean;
+  teacherColTitle?: string; // Örn: 'Öğretmen' veya 'Gelmeyen / İzinli Öğretmen'
 }
 
 export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
   const escapeHtml = (s?: string) =>
     String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const { schoolName, dayName, slots, dateStr, directorName } = options;
+  const { schoolName, dayName, slots, dateStr, directorName, showAllClassesInHour, teacherColTitle } = options;
+  const colTeacherHeader = teacherColTitle || 'Gelmeyen / İzinli Öğretmen';
   const todayStr = dateStr || new Date().toLocaleDateString('tr-TR', {
     day: '2-digit',
     month: '2-digit',
@@ -35,25 +45,67 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
 
   const rowsHtml = slots.length === 0
     ? `<tr><td colspan="7" style="text-align: center; padding: 24px; color: #64748B;">Seçilen günde görevlendirme yapılacak ders bulunmamaktadır.</td></tr>`
-    : slots.map((slot, index) => {
-        const assignedNames = slot.assignedTeachers.length > 0
-          ? slot.assignedTeachers.map(t => t.teacherName).join(', ')
-          : '<span style="color:#DC2626; font-style:italic;">Görevli Seçilmedi</span>';
+    : slots.map((slot) => {
+        const isAssigned = slot.assignedTeachers.length > 0;
+        const assignedNames = isAssigned
+          ? slot.assignedTeachers.map(t => `<span class="assigned-tag">🛡️ ${escapeHtml(t.teacherName)}</span>`).join(' ')
+          : '<span style="color:#64748B; font-style:italic;">—</span>';
 
-        const dutyPlaces = slot.assignedTeachers.length > 0
+        const dutyPlaces = isAssigned
           ? slot.assignedTeachers.map(t => t.dutyPlace).filter(Boolean).join(', ')
           : '—';
 
+        // O ders saatinde o saatte derste olan diğer tüm şube ve öğretmenler
+        let otherClassesHtml = '';
+        if (showAllClassesInHour && slot.otherClassesInHour && slot.otherClassesInHour.length > 0) {
+          otherClassesHtml = `
+            <div class="other-classes-box">
+              <div class="other-classes-title">📌 ${slot.lessonHour}. Ders Saatinde Derse Giren Diğer Şubeler ve Öğretmenler (${slot.otherClassesInHour.length} Sınıf):</div>
+              <div class="other-classes-grid">
+                ${slot.otherClassesInHour.map(c => `
+                  <div class="other-class-item">
+                    <span class="c-badge">${escapeHtml(c.className)}</span>
+                    <span class="c-teacher">${escapeHtml(c.teacherName)}</span>
+                    <span class="c-lesson">(${escapeHtml(c.lessonName)})</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        }
+
         return `
-          <tr>
-            <td style="text-align: center; font-weight: bold; width: 60px;">${slot.lessonHour}. Ders</td>
-            <td style="text-align: center; font-weight: 600; width: 80px;">${slot.className || '—'}</td>
-            <td style="text-align: left; font-weight: 500;">${slot.lessonName || '—'}</td>
-            <td style="text-align: left; color: #991B1B; font-weight: 600;">${escapeHtml(slot.absentTeacherName)}${slot.absenceReason ? `<div style="font-size: 10px; font-weight: 500; color: #475569; font-style: italic; margin-top: 2px;">(${escapeHtml(slot.absenceReason)})</div>` : ''}</td>
-            <td style="text-align: left; font-weight: 700; color: #0F172A;">${assignedNames}</td>
-            <td style="text-align: center; font-size: 11px;">${dutyPlaces}</td>
-            <td style="text-align: center; width: 100px;"></td>
+          <tr class="${isAssigned ? 'assigned-row' : ''}">
+            <td style="text-align: center; font-weight: 800; width: 65px; font-size: 12px; background: #F8FAFC;">
+              ${slot.lessonHour}. Ders
+            </td>
+            <td style="text-align: center; font-weight: 800; width: 90px; color: #1E293B; font-size: 13px;">
+              ${escapeHtml(slot.className || '—')}
+            </td>
+            <td style="text-align: left; font-weight: 600; color: #334155;">
+              ${escapeHtml(slot.lessonName || '—')}
+            </td>
+            <td style="text-align: left; color: ${isAssigned ? '#991B1B' : '#0F172A'}; font-weight: 700;">
+              <span class="${isAssigned ? 'absent-badge' : 'normal-teacher-badge'}">
+                ${isAssigned ? '❌ ' : ''}${escapeHtml(slot.absentTeacherName)}
+              </span>
+              ${slot.absenceReason ? `<div style="font-size: 10.5px; font-weight: 600; color: #64748B; font-style: italic; margin-top: 3px;">Mazeret: ${escapeHtml(slot.absenceReason)}</div>` : ''}
+            </td>
+            <td style="text-align: left; font-weight: 800; background: #F0FDF4;">
+              ${assignedNames}
+            </td>
+            <td style="text-align: center; font-size: 11px; font-weight: 600; color: #15803D;">
+              ${escapeHtml(dutyPlaces)}
+            </td>
+            <td style="text-align: center; width: 85px;"></td>
           </tr>
+          ${otherClassesHtml ? `
+            <tr>
+              <td colspan="7" style="padding: 0; border-top: none; background: #FAFAFA;">
+                ${otherClassesHtml}
+              </td>
+            </tr>
+          ` : ''}
         `;
       }).join('');
 
@@ -66,7 +118,7 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
   <style>
     @page {
       size: A4 portrait;
-      margin: 12mm 15mm;
+      margin: 10mm 12mm;
     }
     * {
       box-sizing: border-box;
@@ -79,11 +131,11 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
       padding: 16px;
       color: #0F172A;
       background: #FFFFFF;
-      font-size: 12px;
-      line-height: 1.4;
+      font-size: 11.5px;
+      line-height: 1.35;
     }
     .print-actions {
-      margin-bottom: 20px;
+      margin-bottom: 16px;
       display: flex;
       justify-content: flex-end;
       gap: 10px;
@@ -109,9 +161,6 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
       background: #F1F5F9;
       color: #334155;
     }
-    .btn-secondary:hover {
-      background: #E2E8F0;
-    }
 
     @media print {
       .print-actions {
@@ -125,11 +174,11 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
     .header-box {
       text-align: center;
       border-bottom: 2px solid #0F172A;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
     }
     .header-box .tc {
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 700;
       letter-spacing: 1px;
     }
@@ -141,9 +190,9 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
       letter-spacing: 0.5px;
     }
     .header-box .title {
-      font-size: 14px;
+      font-size: 13.5px;
       font-weight: 800;
-      margin-top: 6px;
+      margin-top: 4px;
       color: #1E1B4B;
       text-transform: uppercase;
     }
@@ -151,12 +200,12 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
     .meta-bar {
       display: flex;
       justify-content: space-between;
-      margin-bottom: 12px;
-      font-size: 12px;
-      padding: 6px 8px;
+      margin-bottom: 10px;
+      font-size: 11.5px;
+      padding: 6px 10px;
       background: #F8FAFC;
-      border: 1px solid #E2E8F0;
-      border-radius: 4px;
+      border: 1px solid #CBD5E1;
+      border-radius: 6px;
     }
     .meta-item {
       font-weight: 600;
@@ -169,33 +218,104 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
     table.schedule-table {
       width: 100%;
       border-collapse: collapse;
-      margin-bottom: 16px;
+      margin-bottom: 12px;
     }
     table.schedule-table th,
     table.schedule-table td {
-      border: 1px solid #334155;
-      padding: 6px 8px;
+      border: 1px solid #475569;
+      padding: 6px 7px;
       font-size: 11px;
     }
     table.schedule-table th {
-      background-color: #F1F5F9;
-      color: #0F172A;
+      background-color: #EDE9FE;
+      color: #312E81;
       font-weight: 800;
       text-align: center;
       text-transform: uppercase;
       font-size: 10.5px;
     }
 
+    .assigned-row {
+      background-color: #FFFFFF;
+    }
+    .assigned-tag {
+      display: inline-block;
+      background: #15803D;
+      color: #FFFFFF;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 800;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+    }
+    .absent-badge {
+      display: inline-block;
+      color: #991B1B;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .normal-teacher-badge {
+      display: inline-block;
+      color: #1E293B;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    /* O saatte derse giren diğer öğretmen ve şubeler */
+    .other-classes-box {
+      padding: 6px 10px 8px 10px;
+      background: #F8FAFC;
+      border-left: 4px solid #6366F1;
+      border-bottom: 1px solid #E2E8F0;
+    }
+    .other-classes-title {
+      font-size: 10px;
+      font-weight: 800;
+      color: #4338CA;
+      text-transform: uppercase;
+      margin-bottom: 5px;
+      letter-spacing: 0.3px;
+    }
+    .other-classes-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px 12px;
+    }
+    .other-class-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .other-class-item .c-badge {
+      font-weight: 800;
+      color: #1E293B;
+      background: #E2E8F0;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    .other-class-item .c-teacher {
+      font-weight: 700;
+      color: #0F172A;
+    }
+    .other-class-item .c-lesson {
+      color: #64748B;
+    }
+
     .footer-note {
-      font-size: 11px;
+      font-size: 10.5px;
       color: #475569;
       font-style: italic;
-      margin-top: 8px;
-      line-height: 1.5;
+      margin-top: 6px;
+      line-height: 1.4;
     }
 
     .sign-section {
-      margin-top: 36px;
+      margin-top: 28px;
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
@@ -203,11 +323,11 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
     }
     .sign-box {
       text-align: center;
-      width: 220px;
+      width: 200px;
     }
     .sign-title {
-      font-weight: 700;
-      font-size: 12px;
+      font-weight: 800;
+      font-size: 11.5px;
       color: #0F172A;
     }
     .sign-name {
@@ -216,7 +336,7 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
       font-size: 11px;
     }
     .sign-line {
-      margin-top: 40px;
+      margin-top: 36px;
       border-top: 1px dashed #64748B;
       font-size: 10px;
       color: #64748B;
@@ -248,7 +368,7 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
         <th>Saat</th>
         <th>Şube</th>
         <th>Ders Adı</th>
-        <th>Gelmeyen / İzinli Öğretmen</th>
+        <th>${escapeHtml(colTeacherHeader)}</th>
         <th>Görevlendirilen Nöbetçi Öğretmen</th>
         <th>Nöbet Yeri</th>
         <th>İmza</th>
@@ -260,7 +380,7 @@ export function generateDutyAssignmentHtml(options: DutyPrintOptions): string {
   </table>
 
   <div class="footer-note">
-    * Yukarıda adı geçen nöbetçi öğretmenler, ilgili ders saatinde boşta olmaları sebebiyle ilgili sınıflarda dersin telafisini ve sınıf düzenini sağlamak üzere okul idaresi tarafından görevlendirilmiştir.
+    * Görevlendirilen nöbetçi öğretmenler belirgin olarak yeşil arka plan ve simgeyle gösterilmiştir. İlgili ders saatinde görevli nöbetçi öğretmenler sınıflarda dersin düzenini ve telafisini sağlamak üzere görevlendirilmiştir.
   </div>
 
   <div class="sign-section">
@@ -298,7 +418,7 @@ export function printDutyAssignments(options: DutyPrintOptions): boolean {
           try {
             printWin.print();
           } catch (e) {
-            // console.warn('Otomatik print çağrısı engellendi, kullanıcı butona basabilir.', e);
+            // popup/print engellenirse
           }
         }, 500);
         return true;

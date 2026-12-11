@@ -32,11 +32,26 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 });
 
 // 2. Bağımlılıklar (Services)
+builder.Services.AddMemoryCache();
 builder.Services.AddScoped<ITokenService, TokenService>();
 builder.Services.AddSingleton<IAuditLogService, AuditLogService>();
 builder.Services.AddScoped<ISchoolPurgeService, SchoolPurgeService>();
 builder.Services.AddSingleton<IBackupService, BackupService>();
 builder.Services.AddHostedService<BackupSchedulerService>();
+
+// mgtest Modülü (Ayrı Veritabanı: mgtest.db)
+var mgtestDbPath = Path.Combine(AppContext.BaseDirectory, "db");
+if (!Directory.Exists(mgtestDbPath)) Directory.CreateDirectory(mgtestDbPath);
+var mgtestConn = builder.Configuration.GetConnectionString("MgtestConnection")
+    ?? $"Data Source={Path.Combine(mgtestDbPath, "mgtest.db")}";
+builder.Services.AddDbContext<mgtest.Data.ServerDbContext>(options => options.UseSqlite(mgtestConn));
+builder.Services.AddScoped<mgtest.Services.IEncryptionService, mgtest.Services.EncryptionService>();
+builder.Services.AddScoped<mgtest.Services.ISqliteFileService, mgtest.Services.SqliteFileService>();
+builder.Services.AddScoped<mgtest.Services.IExportService, mgtest.Services.ExportService>();
+builder.Services.AddScoped<mgtest.Services.IFileLogService, mgtest.Services.FileLogService>();
+builder.Services.AddScoped<mgtest.Services.IBankaDonusturucuService, mgtest.Services.BankaDonusturucuService>();
+builder.Services.AddScoped<mgtest.Services.IOptikOmrService, mgtest.Services.OptikOmrService>();
+builder.Services.AddScoped<IMgtestSyncService, MgtestSyncService>();
 
 // 3. JWT Kimlik Doğrulama
 var jwtKey = builder.Configuration["Jwt:Key"] ?? "OgretmenAjandaUltraSecureJWTSecretKey2026!MehmetG!XYZ987";
@@ -72,7 +87,12 @@ builder.Services.AddCors(options =>
     });
 });
 
-builder.Services.AddControllers();
+builder.Services.AddHttpClient();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddControllers(options =>
+{
+    options.Filters.Add<OgretmenAjanda.Api.Filters.AuditActionFilter>();
+});
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -101,7 +121,81 @@ using (var scope = app.Services.CreateScope())
         Console.WriteLine($"[Startup Safety Backup] Uyarı: {ex.Message}");
     }
 
+    foreach (var colSql in new[]
+    {
+        "ALTER TABLE OptikSinavlar ADD COLUMN MgtestSablonKodu TEXT NULL;",
+        "ALTER TABLE OptikSinavlar ADD COLUMN MgtestSablonJson TEXT NULL;",
+        "ALTER TABLE Schools ADD COLUMN CanUseMgtest INTEGER NOT NULL DEFAULT 1;"
+    })
+    {
+        try { await context.Database.ExecuteSqlRawAsync(colSql); } catch { }
+    }
+
     await DbInitializer.InitializeAsync(context);
+
+    // mgtest.db ilklendirme
+    try
+    {
+        var mgDb = scope.ServiceProvider.GetRequiredService<mgtest.Data.ServerDbContext>();
+        await mgDb.Database.EnsureCreatedAsync();
+        await mgDb.Database.ExecuteSqlRawAsync(@"
+            CREATE TABLE IF NOT EXISTS OptikSablonlar (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                KullaniciId INTEGER NULL,
+                SablonKodu TEXT NOT NULL,
+                Ad TEXT NOT NULL,
+                Preset TEXT NOT NULL DEFAULT 'custom',
+                SablonJson TEXT NOT NULL,
+                OlusturmaTarihi TEXT NOT NULL,
+                GuncellemeTarihi TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS KayitliTestler (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                KullaniciId INTEGER NOT NULL DEFAULT 0,
+                TestAdi TEXT NOT NULL,
+                DersAdi TEXT NULL,
+                SoruSayisi INTEGER NOT NULL DEFAULT 20,
+                GrupSayisi INTEGER NOT NULL DEFAULT 1,
+                CevapAnahtariA TEXT NOT NULL,
+                CevapAnahtariB TEXT NULL,
+                CevapAnahtariC TEXT NULL,
+                CevapAnahtariD TEXT NULL,
+                OlusturmaTarihi TEXT NOT NULL,
+                GuncellemeTarihi TEXT NOT NULL
+            );
+        ");
+        foreach (var colSql in new[]
+        {
+            "ALTER TABLE Kullanicilar ADD COLUMN SoruBankasiYetkisi INTEGER NOT NULL DEFAULT 1;",
+            "ALTER TABLE Kullanicilar ADD COLUMN OptikTasarimYetkisi INTEGER NOT NULL DEFAULT 1;",
+            "ALTER TABLE Kullanicilar ADD COLUMN OptikOkumaYetkisi INTEGER NOT NULL DEFAULT 1;"
+        })
+        {
+            try { await mgDb.Database.ExecuteSqlRawAsync(colSql); } catch { }
+        }
+        if (!await mgDb.Kullanicilar.AnyAsync(k => k.KullaniciAdi == "mg"))
+        {
+            var now = DateTime.Now;
+            mgDb.Kullanicilar.Add(new mgtest.Models.Kullanici
+            {
+                KullaniciAdi = "mg",
+                Ad = "Mehmet",
+                Soyad = "Gültekin",
+                Email = "mg@example.com",
+                Sifre = "123456",
+                KayitTarihi = now,
+                SonKullanmaTarihi = now.AddYears(10),
+                AktifMi = true,
+                KullaniciTuru = mgtest.Models.KullaniciTuru.admin,
+                VeriTabanSifresi = $"mg_{now:yyyy_MM_dd_HH_mm_ss}"
+            });
+            await mgDb.SaveChangesAsync();
+        }
+    }
+    catch (Exception mgEx)
+    {
+        Console.WriteLine($"[mgtest.db Init] Uyarı: {mgEx.Message}");
+    }
 }
 
 // 6. Statik Dosyalar (Fotoğrafların wwwroot/uploads üzerinden sunulması)
@@ -116,11 +210,18 @@ var contentTypeProvider = new Microsoft.AspNetCore.StaticFiles.FileExtensionCont
 contentTypeProvider.Mappings[".apk"] = "application/vnd.android.package-archive";
 contentTypeProvider.Mappings[".wasm"] = "application/wasm";
 
-app.UseDefaultFiles(); // index.html varsa kök dizinde otomatik aç
+var webRootDir = app.Environment.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+if (!Directory.Exists(webRootDir)) Directory.CreateDirectory(webRootDir);
+
+app.UseDefaultFiles(new DefaultFilesOptions
+{
+    FileProvider = new PhysicalFileProvider(webRootDir)
+});
 app.UseStaticFiles(new StaticFileOptions
 {
+    FileProvider = new PhysicalFileProvider(webRootDir),
     ContentTypeProvider = contentTypeProvider
-});  // wwwroot ve wwwroot/uploads sunumu
+});
 
 // Swagger geliştirme ve testte açık
 app.UseSwagger();
@@ -146,7 +247,8 @@ app.MapGet("/health", () => Results.Ok(new
     docs = "/swagger"
 }));
 
-// SPA Yönlendirmesi: API veya dosya bulunamayan istekleri index.html'e yönlendirir
+// SPA Yönlendirmesi: /mgtest alt yolu ve ana uygulama
+app.MapFallbackToFile("/mgtest/{*path:nonfile}", "mgtest/index.html");
 app.MapFallbackToFile("index.html");
 
 app.Run();

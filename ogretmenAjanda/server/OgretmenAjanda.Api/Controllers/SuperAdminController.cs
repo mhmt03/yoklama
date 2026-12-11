@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -16,13 +18,19 @@ namespace OgretmenAjanda.Api.Controllers
     [Authorize(Roles = UserRoles.SuperAdmin)]
     public class SuperAdminController : ControllerBase
     {
+        private const int MaxAdminsPerSchool = 5;
         private readonly AppDbContext _context;
         private readonly Services.ISchoolPurgeService _purgeService;
+        private readonly Services.IMgtestSyncService _mgtestSync;
 
-        public SuperAdminController(AppDbContext context, Services.ISchoolPurgeService purgeService)
+        public SuperAdminController(
+            AppDbContext context,
+            Services.ISchoolPurgeService purgeService,
+            Services.IMgtestSyncService mgtestSync)
         {
             _context = context;
             _purgeService = purgeService;
+            _mgtestSync = mgtestSync;
         }
 
         [HttpGet("stats")]
@@ -144,6 +152,7 @@ namespace OgretmenAjanda.Api.Controllers
                     s.RelationId,
                     s.CreatedAt,
                     s.LicenseExpiresAt,
+                    s.CanUseMgtest,
                     s.IsActive,
                     TeacherCount = _context.Users.Count(u => u.IsActive && u.Role == UserRoles.Teacher && (u.SchoolId == s.Id || (u.AssignedSchoolIdsJson != null && u.AssignedSchoolIdsJson.Contains(s.Id.ToString())))),
                     StudentCount = _context.Students.Count(st => st.SchoolId == s.Id)
@@ -207,6 +216,11 @@ namespace OgretmenAjanda.Api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                if (adminCustomer.LicenseExpiresAt.HasValue)
+                {
+                    var names = customerTeachers.Select(t => t.Username).Append(adminCustomer.Username);
+                    try { await _mgtestSync.SyncUsersExpiryAsync(names, adminCustomer.LicenseExpiresAt.Value); } catch { }
+                }
                 return Ok(new { message = $"Müşteri ({adminCustomer.CustomerId}) ve bağlı {customerSchools.Count} okulun lisansı uzatıldı. Yeni Bitiş: {adminCustomer.LicenseExpiresAt:dd.MM.yyyy}" });
             }
 
@@ -253,6 +267,11 @@ namespace OgretmenAjanda.Api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                if (school.LicenseExpiresAt.HasValue)
+                {
+                    var names = teachers.Select(t => t.Username).ToList();
+                    try { await _mgtestSync.SyncUsersExpiryAsync(names, school.LicenseExpiresAt.Value); } catch { }
+                }
                 return Ok(new { message = $"Lisans başarıyla uzatıldı. Yeni bitiş: {school.LicenseExpiresAt:dd.MM.yyyy}" });
             }
 
@@ -454,10 +473,17 @@ namespace OgretmenAjanda.Api.Controllers
                     s.Address,
                     s.DailyLessonHours,
                     s.LicenseExpiresAt,
+                    s.CanUseMgtest,
                     s.IsActive,
                     s.CreatedAt,
                     TeacherCount = teachers.Count(t => t.SchoolId == s.Id),
-                    StudentCount = _context.Students.Count(st => st.SchoolId == s.Id)
+                    StudentCount = _context.Students.Count(st => st.SchoolId == s.Id),
+                    AdminCount = _context.Users.Count(u =>
+                        u.IsActive &&
+                        (u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin) &&
+                        (u.SchoolId == s.Id ||
+                         s.AdminUserId == u.Id ||
+                         (u.AssignedSchoolIdsJson != null && u.AssignedSchoolIdsJson.Contains(s.Id.ToString()))))
                 }).ToList(),
                 teachers,
                 students,
@@ -625,6 +651,11 @@ namespace OgretmenAjanda.Api.Controllers
                     u.LicenseExpiresAt = inst.LicenseExpiresAt;
                     if (request.IsActive.HasValue) u.IsActive = request.IsActive.Value;
                 }
+                if (inst.LicenseExpiresAt.HasValue)
+                {
+                    var names = usersToSync.Select(u => u.Username).ToList();
+                    try { await _mgtestSync.SyncUsersExpiryAsync(names, inst.LicenseExpiresAt.Value); } catch { }
+                }
             }
 
             // Yönetici Şifresi ve Kullanıcı Adı Güncellemesi
@@ -664,6 +695,31 @@ namespace OgretmenAjanda.Api.Controllers
             return Ok(new { message = $"Kurum ({inst.Name}) sistemden silindi." });
         }
 
+        public class ToggleSchoolMgtestDto
+        {
+            public bool CanUseMgtest { get; set; }
+        }
+
+        [HttpPut("schools/{schoolId}/mgtest-access")]
+        public async Task<IActionResult> ToggleSchoolMgtestAccess(Guid schoolId, [FromBody] ToggleSchoolMgtestDto req)
+        {
+            var school = await _context.Schools.FindAsync(schoolId);
+            if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            school.CanUseMgtest = req.CanUseMgtest;
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                ok = true,
+                schoolId = school.Id,
+                canUseMgtest = school.CanUseMgtest,
+                message = school.CanUseMgtest
+                    ? $"{school.Name} için mgtest kullanımı açıldı."
+                    : $"{school.Name} ve öğretmenleri için mgtest kullanımı kapatıldı."
+            });
+        }
+
         [HttpDelete("schools/{id}")]
         public async Task<IActionResult> DeleteSchool(Guid id)
         {
@@ -681,5 +737,414 @@ namespace OgretmenAjanda.Api.Controllers
                 details = purgeResult
             });
         }
+
+        // ==================== OKUL ÇOKLU ADMİN YÖNETİMİ (SUPERADMIN) ====================
+
+        [HttpGet("schools/{schoolId}/admins")]
+        public async Task<IActionResult> GetSchoolAdmins(Guid schoolId)
+        {
+            var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == schoolId);
+            if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            var schoolIdStr = schoolId.ToString();
+
+            // Kurumun ana sahibi (varsa)
+            var institutionOwnerIds = await _context.Institutions
+                .Where(i => i.AdminUserId.HasValue &&
+                            ((!string.IsNullOrEmpty(school.CustomerId) && i.Code.ToLower() == school.CustomerId.ToLower()) ||
+                             i.AdminUserId == school.AdminUserId))
+                .Select(i => i.AdminUserId!.Value)
+                .ToListAsync();
+
+            var rawAdmins = await _context.Users
+                .AsNoTracking()
+                .Where(u => u.IsActive &&
+                    (u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin) &&
+                    (u.SchoolId == schoolId ||
+                     school.AdminUserId == u.Id ||
+                     (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr))))
+                .OrderBy(u => u.FullName)
+                .Select(u => new
+                {
+                    u.Id,
+                    u.FullName,
+                    u.Username,
+                    u.Role,
+                    u.Phone,
+                    u.Email,
+                    u.Branch,
+                    u.LastLoginAt,
+                    u.SchoolId,
+                    u.PermissionsJson,
+                    isPrimaryOwner = institutionOwnerIds.Contains(u.Id) || school.AdminUserId == u.Id
+                })
+                .ToListAsync();
+
+            var admins = rawAdmins.Select(u => new
+            {
+                u.Id,
+                u.FullName,
+                u.Username,
+                u.Role,
+                u.Phone,
+                u.Email,
+                u.Branch,
+                u.LastLoginAt,
+                u.SchoolId,
+                u.isPrimaryOwner,
+                adminCapabilities = ParseAdminCapabilities(u.PermissionsJson)
+            }).ToList();
+
+            // Okulun kayıtlı öğretmenleri (henüz SCHOOL_ADMIN olmayanlar)
+            var teachers = await _context.Users
+                .AsNoTracking()
+                .Where(u => u.IsActive &&
+                    u.Role == UserRoles.Teacher &&
+                    (u.SchoolId == schoolId ||
+                     (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr))))
+                .OrderBy(u => u.FullName)
+                .Select(u => new
+                {
+                    u.Id,
+                    u.FullName,
+                    u.Username,
+                    u.Branch,
+                    u.Phone,
+                    u.Email,
+                    u.LastLoginAt
+                })
+                .ToListAsync();
+
+            return Ok(new
+            {
+                school = new { school.Id, school.Name, school.Code, school.CustomerId },
+                admins,
+                teachers,
+                maxAdmins = MaxAdminsPerSchool
+            });
+        }
+
+        [HttpPost("schools/{schoolId}/admins")]
+        public async Task<IActionResult> AssignSchoolAdmins(Guid schoolId, [FromBody] AssignSchoolAdminsRequest request)
+        {
+            var school = await _context.Schools.FirstOrDefaultAsync(s => s.Id == schoolId);
+            if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            if (request == null) return BadRequest(new { message = "Geçersiz istek." });
+
+            var schoolIdStr = schoolId.ToString();
+            var assignedList = new List<string>();
+
+            var currentAdminCount = await _context.Users.CountAsync(u =>
+                u.IsActive &&
+                (u.Role == UserRoles.SchoolAdmin || u.Role == UserRoles.InstitutionAdmin) &&
+                (u.SchoolId == schoolId ||
+                 school.AdminUserId == u.Id ||
+                 (!string.IsNullOrEmpty(u.AssignedSchoolIdsJson) && u.AssignedSchoolIdsJson.Contains(schoolIdStr))));
+
+            // 1. Kayıtlı öğretmenlerden seçim (tekil veya çoklu)
+            var teacherIds = new List<Guid>();
+            if (request.TeacherUserId.HasValue && request.TeacherUserId.Value != Guid.Empty)
+                teacherIds.Add(request.TeacherUserId.Value);
+            if (request.TeacherUserIds != null)
+            {
+                foreach (var tid in request.TeacherUserIds)
+                {
+                    if (tid != Guid.Empty && !teacherIds.Contains(tid))
+                        teacherIds.Add(tid);
+                }
+            }
+
+            if (teacherIds.Count > 0)
+            {
+                var targetTeachers = await _context.Users
+                    .Where(u => teacherIds.Contains(u.Id) && u.IsActive)
+                    .ToListAsync();
+
+                if (targetTeachers.Count == 0)
+                    return NotFound(new { message = "Seçilen öğretmen kaydı bulunamadı." });
+
+                var newPromotionsCount = targetTeachers.Count(u =>
+                    u.Role != UserRoles.SchoolAdmin && u.Role != UserRoles.InstitutionAdmin);
+                if (currentAdminCount + newPromotionsCount > MaxAdminsPerSchool)
+                {
+                    return BadRequest(new
+                    {
+                        message = $"Bir okulda en fazla {MaxAdminsPerSchool} admin bulunabilir (Mevcut: {currentAdminCount}, Seçilen: {newPromotionsCount})."
+                    });
+                }
+
+                foreach (var user in targetTeachers)
+                {
+                    user.Role = UserRoles.SchoolAdmin;
+                    if (!user.SchoolId.HasValue) user.SchoolId = schoolId;
+                    if (string.IsNullOrEmpty(user.CustomerId)) user.CustomerId = school.CustomerId;
+                    if (string.IsNullOrEmpty(user.RelationId)) user.RelationId = school.RelationId;
+                    if (!user.LicenseExpiresAt.HasValue) user.LicenseExpiresAt = school.LicenseExpiresAt;
+
+                    var schoolIds = new List<string>();
+                    if (!string.IsNullOrEmpty(user.AssignedSchoolIdsJson))
+                    {
+                        try
+                        {
+                            var parsed = JsonSerializer.Deserialize<List<string>>(user.AssignedSchoolIdsJson);
+                            if (parsed != null) schoolIds.AddRange(parsed);
+                        }
+                        catch { }
+                    }
+                    if (user.SchoolId.HasValue && !schoolIds.Contains(user.SchoolId.Value.ToString(), StringComparer.OrdinalIgnoreCase))
+                        schoolIds.Add(user.SchoolId.Value.ToString());
+                    if (!schoolIds.Contains(schoolIdStr, StringComparer.OrdinalIgnoreCase))
+                        schoolIds.Add(schoolIdStr);
+                    user.AssignedSchoolIdsJson = JsonSerializer.Serialize(schoolIds);
+                    SetSuperAdminProtectedFlag(user, true);
+
+                    assignedList.Add($"{user.FullName} (@{user.Username})");
+                }
+
+                await _context.SaveChangesAsync();
+                return Ok(new
+                {
+                    message = $"{assignedList.Count} öğretmen ({string.Join(", ", assignedList)}) okul admini olarak atandı."
+                });
+            }
+
+            // 2. Yeni admin hesabı oluşturma
+            var username = (request.Username ?? "").Trim().ToLowerInvariant();
+            var fullName = (request.FullName ?? "").Trim();
+            var password = (request.Password ?? "").Trim();
+
+            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(fullName) || string.IsNullOrEmpty(password))
+                return BadRequest(new { message = "Öğretmen seçimi yapılmadıysa Ad Soyad, Kullanıcı Adı ve Şifre zorunludur." });
+
+            var exists = await _context.Users.AnyAsync(u => u.Username.ToLower() == username);
+            if (exists)
+                return Conflict(new { message = $"'{username}' kullanıcı adı sistemde zaten kayıtlı." });
+
+            if (currentAdminCount >= MaxAdminsPerSchool)
+            {
+                return BadRequest(new
+                {
+                    message = $"Bu okulda en fazla {MaxAdminsPerSchool} admin bulunabilir (Mevcut: {currentAdminCount})."
+                });
+            }
+
+            var newAdmin = new User
+            {
+                Id = Guid.NewGuid(),
+                Username = username,
+                FullName = fullName,
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword(password),
+                Role = UserRoles.SchoolAdmin,
+                SchoolId = schoolId,
+                AssignedSchoolIdsJson = JsonSerializer.Serialize(new List<string> { schoolIdStr }),
+                CustomerId = school.CustomerId,
+                RelationId = school.RelationId,
+                Phone = string.IsNullOrWhiteSpace(request.Phone) ? null : request.Phone.Trim(),
+                Email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim(),
+                LicenseExpiresAt = school.LicenseExpiresAt,
+                IsActive = true,
+                PermissionsJson = JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["superAdminProtected"] = true,
+                    ["yetki.manage"] = true,
+                    ["sistem.log_backup"] = true
+                }),
+                CreatedAt = DateTime.UtcNow
+            };
+
+            _context.Users.Add(newAdmin);
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                message = $"{newAdmin.FullName} (@{newAdmin.Username}) okul admini olarak oluşturuldu ve atandı.",
+                admin = new
+                {
+                    newAdmin.Id,
+                    newAdmin.FullName,
+                    newAdmin.Username,
+                    newAdmin.Role
+                }
+            });
+        }
+
+        [HttpDelete("schools/{schoolId}/admins/{userId}")]
+        public async Task<IActionResult> RemoveSchoolAdmin(Guid schoolId, Guid userId, [FromQuery] bool demoteToTeacher = true)
+        {
+            var school = await _context.Schools.AsNoTracking().FirstOrDefaultAsync(s => s.Id == schoolId);
+            if (school == null) return NotFound(new { message = "Okul bulunamadı." });
+
+            var isInstitutionOwner = await _context.Institutions.AnyAsync(i => i.AdminUserId == userId) || school.AdminUserId == userId;
+            if (isInstitutionOwner)
+                return BadRequest(new { message = "Kurumun ana yöneticisi bu ekrandan kaldırılamaz." });
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user == null) return NotFound(new { message = "Kullanıcı bulunamadı." });
+
+            var schoolIdStr = schoolId.ToString();
+            var schoolIds = new List<string>();
+            if (!string.IsNullOrEmpty(user.AssignedSchoolIdsJson))
+            {
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<List<string>>(user.AssignedSchoolIdsJson);
+                    if (parsed != null)
+                        schoolIds = parsed.Where(id => !string.Equals(id, schoolIdStr, StringComparison.OrdinalIgnoreCase)).ToList();
+                }
+                catch { }
+            }
+
+            user.AssignedSchoolIdsJson = JsonSerializer.Serialize(schoolIds);
+
+            if (user.SchoolId == schoolId)
+            {
+                if (schoolIds.Count > 0 && Guid.TryParse(schoolIds[0], out var nextSchoolId))
+                {
+                    user.SchoolId = nextSchoolId;
+                }
+                else if (demoteToTeacher)
+                {
+                    user.Role = UserRoles.Teacher;
+                    user.AssignedSchoolIdsJson = JsonSerializer.Serialize(new List<string> { schoolIdStr });
+                }
+                else
+                {
+                    user.Role = UserRoles.Teacher;
+                    user.SchoolId = null;
+                    user.IsActive = false;
+                }
+            }
+            else if (schoolIds.Count == 0 && demoteToTeacher)
+            {
+                user.Role = UserRoles.Teacher;
+            }
+
+            SetSuperAdminProtectedFlag(user, false);
+            await _context.SaveChangesAsync();
+            var actionText = demoteToTeacher ? "öğretmen rolüne döndürüldü" : "okul adminliğinden çıkarıldı";
+            return Ok(new { message = $"{user.FullName} (@{user.Username}) {actionText}." });
+        }
+
+        [HttpPut("admins/{userId}/capabilities")]
+        public async Task<IActionResult> UpdateAdminCapabilities(Guid userId, [FromBody] UpdateAdminCapabilitiesRequest request)
+        {
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user == null) return NotFound(new { message = "Admin kullanıcısı bulunamadı." });
+
+            if (user.Role != UserRoles.SchoolAdmin && user.Role != UserRoles.InstitutionAdmin)
+                return BadRequest(new { message = "Kritik admin yetkileri yalnızca Okul/Kurum Admini hesaplarında düzenlenebilir." });
+
+            var dict = new Dictionary<string, object>();
+            if (!string.IsNullOrWhiteSpace(user.PermissionsJson))
+            {
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(user.PermissionsJson);
+                    if (parsed != null) dict = parsed;
+                }
+                catch { }
+            }
+
+            if (request.ManageAdmins.HasValue) dict["adminCap.manageAdmins"] = request.ManageAdmins.Value;
+            if (request.ManagePermissions.HasValue)
+            {
+                dict["adminCap.managePermissions"] = request.ManagePermissions.Value;
+                dict["yetki.manage"] = request.ManagePermissions.Value;
+            }
+            if (request.Backups.HasValue)
+            {
+                dict["adminCap.backups"] = request.Backups.Value;
+                dict["sistem.log_backup"] = request.Backups.Value;
+            }
+            if (request.AuditLogs.HasValue) dict["adminCap.auditLogs"] = request.AuditLogs.Value;
+            if (request.Impersonate.HasValue) dict["adminCap.impersonate"] = request.Impersonate.Value;
+            if (request.YearTransition.HasValue) dict["adminCap.yearTransition"] = request.YearTransition.Value;
+
+            user.PermissionsJson = JsonSerializer.Serialize(dict);
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                message = $"{user.FullName} (@{user.Username}) için kritik admin yetkileri güncellendi.",
+                adminCapabilities = ParseAdminCapabilities(user.PermissionsJson)
+            });
+        }
+
+        private static object ParseAdminCapabilities(string? permissionsJson)
+        {
+            bool GetCap(string key)
+            {
+                if (string.IsNullOrWhiteSpace(permissionsJson)) return true;
+                try
+                {
+                    using var doc = JsonDocument.Parse(permissionsJson);
+                    if (doc.RootElement.TryGetProperty(key, out var prop))
+                    {
+                        if (prop.ValueKind == JsonValueKind.False) return false;
+                        if (prop.ValueKind == JsonValueKind.True) return true;
+                    }
+                }
+                catch { }
+                return true;
+            }
+
+            return new
+            {
+                manageAdmins = GetCap("adminCap.manageAdmins"),
+                managePermissions = GetCap("adminCap.managePermissions"),
+                backups = GetCap("adminCap.backups"),
+                auditLogs = GetCap("adminCap.auditLogs"),
+                impersonate = GetCap("adminCap.impersonate"),
+                yearTransition = GetCap("adminCap.yearTransition")
+            };
+        }
+
+        private static void SetSuperAdminProtectedFlag(User user, bool isProtected)
+        {
+            var dict = new Dictionary<string, object>();
+            if (!string.IsNullOrWhiteSpace(user.PermissionsJson))
+            {
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(user.PermissionsJson);
+                    if (parsed != null) dict = parsed;
+                }
+                catch { }
+            }
+
+            if (isProtected)
+            {
+                dict["superAdminProtected"] = true;
+                dict["yetki.manage"] = true;
+            }
+            else
+            {
+                dict.Remove("superAdminProtected");
+            }
+
+            user.PermissionsJson = JsonSerializer.Serialize(dict);
+        }
+    }
+
+    public class UpdateAdminCapabilitiesRequest
+    {
+        public bool? ManageAdmins { get; set; }
+        public bool? ManagePermissions { get; set; }
+        public bool? Backups { get; set; }
+        public bool? AuditLogs { get; set; }
+        public bool? Impersonate { get; set; }
+        public bool? YearTransition { get; set; }
+    }
+
+    public class AssignSchoolAdminsRequest
+    {
+        public Guid? TeacherUserId { get; set; }
+        public List<Guid>? TeacherUserIds { get; set; }
+        public string? FullName { get; set; }
+        public string? Username { get; set; }
+        public string? Password { get; set; }
+        public string? Phone { get; set; }
+        public string? Email { get; set; }
     }
 }
